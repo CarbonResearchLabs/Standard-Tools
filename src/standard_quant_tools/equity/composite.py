@@ -63,8 +63,8 @@ def _spearman_mean(a: np.ndarray, b: np.ndarray) -> Optional[float]:
             continue
         ra = pd.Series(a[i][both]).rank(method="average").to_numpy()
         rb = pd.Series(b[i][both]).rank(method="average").to_numpy()
-        ra -= ra.mean()
-        rb -= rb.mean()
+        ra = ra - ra.mean()  # a new array: to_numpy() may be read-only
+        rb = rb - rb.mean()
         denom = math.sqrt(float(np.sum(ra * ra)) * float(np.sum(rb * rb)))
         if not denom > 0.0:
             continue

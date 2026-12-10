@@ -848,4 +848,8 @@ class TestARefusedBuildFallsBackEverywhere:
         assert len(got["warned"]) == 1 and _sqt_core.__file__ in got["warned"][0]
         assert got["has_cpp"] == [False, False, False]
         assert got["cpp_available"] is False
-        assert got["rsi"] == pytest.approx(expected, rel=1e-9)
+        # The undefined bars first, then the values: approx takes no None.
+        assert [v is None for v in got["rsi"]] == [v is None for v in expected]
+        assert [v for v in got["rsi"] if v is not None] == pytest.approx(
+            [v for v in expected if v is not None], rel=1e-9
+        )

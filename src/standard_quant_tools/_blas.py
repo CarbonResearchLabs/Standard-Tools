@@ -153,12 +153,27 @@ def blas_thread_limit() -> Optional[int]:
     return None if value == 0 else value
 
 
+def _set_threads(library: Any, threads: int) -> None:
+    """Set one library's thread count from whichever thread asks.
+
+    threadpoolctl 3.8 made OpenBLAS's `set_num_threads` obey only the first
+    Python thread that ever set it and ignore every other thread silently,
+    so a limit entered on a worker thread -- a pool's fold, a concurrent
+    caller -- left BLAS on its full count and the bits varied again. This
+    library counts its users across threads itself, so it calls the setter
+    beneath that policy, `_real_set_num_threads`, which is exactly what
+    `set_num_threads` was in threadpoolctl 3.7 and earlier.
+    """
+    setter = getattr(library, "_real_set_num_threads", None) or library.set_num_threads
+    setter(threads)
+
+
 def _restore(saved: List[Tuple[Any, Optional[int]]]) -> None:
     for library, threads in saved:
         if threads is None:
             continue
         try:
-            library.set_num_threads(threads)
+            _set_threads(library, threads)
         except Exception as exc:  # noqa: BLE001 - never fail the caller
             logger.debug("BLAS thread count not restored: %s", exc)
 
@@ -175,7 +190,7 @@ def _apply(controller: Any, limit: int) -> Optional[List[Tuple[Any, Optional[int
     try:
         for library in controller.lib_controllers:
             saved.append((library, library.get_num_threads()))
-            library.set_num_threads(limit)
+            _set_threads(library, limit)
     except Exception as exc:  # noqa: BLE001 - never fail the caller
         logger.debug("BLAS thread limit not applied: %s", exc)
         _restore(saved)

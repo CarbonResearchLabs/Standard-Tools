@@ -1,5 +1,21 @@
 # Changelog
 
+## The BLAS thread limit holds under threadpoolctl 3.8, and the suite runs on pandas 3
+
+- **threadpoolctl 3.8 lets only the first Python thread that sets
+  OpenBLAS's thread count change it**, and ignores every other thread
+  without an error. A limit entered on a worker thread -- a pool's fold, a
+  concurrent caller -- left BLAS on its full count, so covariance products
+  gave thread-dependent bits again. `single_threaded_blas` already counts
+  its users across threads, so it now calls the setter beneath that
+  policy, which is what `set_num_threads` was in 3.7. Its tests pass under
+  3.7 and 3.8.
+- **`combine_factor_scores` wrote into an array pandas 3 returns
+  read-only**, and failed on every call there; it now makes a new one.
+- **A provenance test compared a list holding None with `approx`**, which
+  newer pytest refuses; it checks where the undefined bars are, then the
+  values.
+
 ## A thirteenth runtime, `equity`, ranks stocks across a universe and reads one company's accounts, and the modeling runtime gains trailing-twelve-month fundamentals dated by their filings
 
 - **Eight tools for which stocks, and why**, in their own runtime and
