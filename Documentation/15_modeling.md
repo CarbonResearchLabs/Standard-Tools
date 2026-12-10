@@ -7,7 +7,7 @@
 
 # <img src="assets/chip-15.svg" height="28" alt=""> Modeling Runtime (`standard_quant_tools.modeling`)
 
-A second, independent runtime alongside the 217-tool
+A second, independent runtime alongside the 232-tool
 `standard_quant_tools.agent` analysis/backtest surface — not tool #190.
 This document explains why that split exists, what is built, and what is
 deliberately deferred.
@@ -19,7 +19,7 @@ deliberately deferred.
 `agent/tools.py`'s `TOOL_CATEGORY` router and `Multi_Agent_Implementation/`'s
 worker split (see
 [Documentation/13_agent_orchestration.md](13_agent_orchestration.md))
-exist specifically because handing an LLM 217 similarly-shaped tools on
+exist specifically because handing an LLM 232 similarly-shaped tools on
 every call causes selection ambiguity. Fitting/validating/registering a
 statistical model doesn't fit that surface's shape at all — it isn't a
 point-in-time snapshot (`analyze_stock_risk`) or a single backtest run
@@ -41,7 +41,7 @@ core stays one thing; only the agent-facing vocabulary is separate.
            ┌──────────────┴──────────────┐
            │                              │
      agent.get_agent_tools()      modeling.agent.get_modeling_tools()
-    (217 tools, 10 runtimes)     (38 tools, one pipeline)
+    (232 tools, 11 runtimes)     (38 tools, one pipeline)
            │                              │
            └──────────────┬───────────────┘
                           │
@@ -162,7 +162,7 @@ own worker for the same reason.
 
 `Implementation/{Anthropic,OpenAI,Gemini}/Agent_Model_Builder.py` runs the
 whole pipeline as a single agent, on all three providers. It is the one
-example script that does not use the 217-tool surface: it passes
+example script that does not use the 232-tool surface: it passes
 `registry="modeling"` to `run_agent()`, which loads all thirty-eight
 schemas and `modeling_dispatch` together.
 
@@ -3377,13 +3377,45 @@ the observation that encoding is waiting on.
 Its definition names the `frame_kind` it reads and the `fields` it needs,
 its `default_params` carry `max_staleness_days`, and its `fn(records,
 context, **params)` returns a value series in the record schema with a
-`value` column. Three ship:
+`value` column. Ten ship. Three read quarterly filings alone:
 
 | Feature | Reads | Transform |
 |---|---|---|
 | `fundamental.diluted_eps` | diluted EPS | as filed, every version |
 | `fundamental.net_margin` | net income, revenues | a ratio within one filing; NaN without positive revenue |
 | `fundamental.revenue_growth_yoy` | revenues, fiscal keys | against the same fiscal period a year earlier |
+
+Seven read quarterly **and** annual filings (`record_timeframes=["quarterly",
+"annual"]` on the definition), because each sums four quarters or reads a
+fiscal year-end balance sheet. All seven also need `fiscal_year` and
+`fiscal_period`:
+
+| Feature | Definition | Polygon fields (Financials vX) |
+|---|---|---|
+| `fundamental.roa_ttm` | NI<sub>ttm</sub> / assets | `income_statement.net_income_loss`, `balance_sheet.assets` |
+| `fundamental.gross_margin_ttm` | gross profit<sub>ttm</sub> / revenues<sub>ttm</sub> | `income_statement.gross_profit`, `income_statement.revenues` |
+| `fundamental.accruals` | (NI<sub>ttm</sub> − CFO<sub>ttm</sub>) / assets | `income_statement.net_income_loss`, `cash_flow_statement.net_cash_flow_from_operating_activities`, `balance_sheet.assets` |
+| `fundamental.fcf_to_assets_ttm` | (CFO<sub>ttm</sub> + CFI<sub>ttm</sub>) / assets | `cash_flow_statement.net_cash_flow_from_operating_activities`, `cash_flow_statement.net_cash_flow_from_investing_activities`, `balance_sheet.assets` |
+| `fundamental.leverage` | liabilities / assets | `balance_sheet.liabilities`, `balance_sheet.assets` |
+| `fundamental.asset_growth_yoy` | assets / assets a year earlier − 1 | `balance_sheet.assets` |
+| `fundamental.net_issuance_yoy` | basic average shares / a year earlier − 1 | `income_statement.basic_average_shares` |
+
+`assets` is the latest balance sheet known at the row's date, not an
+average, and every ratio is NaN where its denominator is not positive.
+Financials vX carries no capital-expenditure line, so the free cash flow
+here is operating plus *investing* cash flow, which also nets acquisitions
+and securities trades: a proxy, not capex-only FCF. It carries no
+shares-outstanding count either, so net issuance compares basic weighted-
+average shares, which trail a buyback made inside the quarter.
+
+**Live field coverage is unmeasured.** The field names are Polygon's
+documented Financials vX keys, and this repository holds no API key, so
+how often a live pull carries each one (gross profit is absent for banks
+and insurers, for example) has not been probed. A filing that omits a field
+gives NaN for that version. Whether Polygon's quarterly cash-flow figures
+are the quarter's own or the 10-Q's year-to-date total is part of the
+same unmeasured question. Every one of these definitions says so in its
+description.
 
 The third is the one that is easy to get wrong. Its value at *t* depends
 on the version of this quarter's filing known at *t* **and** the version of
@@ -3392,16 +3424,87 @@ has a version at every time at which either input changed: a prior year
 restated in September is read from September, not from whenever the
 current quarter next files. The planted test is exactly that case.
 
+**Trailing twelve months, and the quarter nobody files.** A company files
+three 10-Qs and a 10-K, so Polygon's quarterly records carry no fourth
+quarter and four quarterly records in a row never span a fiscal year end.
+`modeling/features/ttm.py` holds the rule, as pure functions over the
+record schema:
+
+- **Q4 is derived.** For a flow, Q4 = FY − Q1 − Q2 − Q3, from the version
+  of each known at *t*. It becomes available when its last input did,
+  which in practice is the 10-K's filing date, and it changes whenever any
+  input is restated. A source that reports a Q4 record directly has it
+  used as it is.
+- **TTM at *t*** is the sum of the four consecutive fiscal quarters ending
+  at the latest quarter reported by *t* (an annual record reports its Q4),
+  each at its version known at *t*, anchored at that quarter's period end.
+  A missing quarter anywhere in the window, including a Q4 whose annual
+  record or first three quarters are missing, gives **NaN, never a
+  three-quarter sum** and never a quietly older window.
+- **A balance-sheet item is a stock**, never summed: its value at *t* is
+  the one reported for the latest period known at *t*, the annual record's
+  being the fiscal year end's. Year-over-year on a stock compares it with
+  the same fiscal period a year earlier, both as known at *t*.
+- **No lookahead, by construction.** The state at *t* is built by walking
+  rows in availability order, so a record filed after *t* changes nothing
+  at or before it. `tests/modeling/test_ttm.py` perturbs every such record
+  and checks every transform; `test_pit_fundamentals_ttm.py` does the
+  same through a full dataset build.
+
+`PolygonProvider.get_point_in_time_records` takes `timeframes`, which
+defaults to `("quarterly",)` (exactly the request it always made), and
+asks for `("quarterly", "annual")` when a requested feature declares
+annual records. Each row's `timeframe` column says which it answered.
+Polygon's `ttm` timeframe is refused: it is computed from several filings
+and has no single date it became knowable. A provider whose method takes
+no `timeframes` is called as before, with a warning that a TTM window
+crossing a fiscal year end will be NaN unless its records carry Q4. A
+feature that does not declare annual records never sees an annual row,
+even when another feature in the same build asked for them, so
+`diluted_eps` can never read a year's EPS as a quarter's.
+
+One consequence of Polygon's missing Q4 applies to the three
+quarterly-only features: between a Q3 filing (early November) and the next
+Q1 filing (early May) is about six months, longer than the default
+120-day staleness, so their rows go NaN for part of each spring. The
+annual-reading features update on the 10-K's date and do not have that
+gap.
+
+**Your own filings as the source.** `DatasetSpec.pit_source` takes an
+`sqt://event_panel/...` reference minted by
+`register_external_dataset(kind="event_panel")`. When it is set, the
+point-in-time features read their records from that file instead of the
+provider, and the bars still come from `provider`, so a yfinance-bars
+dataset can carry fundamentals from a vendor file. The file goes through
+the **same** gate, the same `validate_pit_frame` refusal of a row
+available before its period ended, the same transforms and the same
+as-of join: `pit_features.EventPanelRecords` answers the builder's two
+questions, the contract and the records, and reimplements nothing. It
+needs `entity` (symbols or full asset keys), `event_time`,
+`available_time`, each field a requested feature reads as a column under
+its `<statement>.<key>` name, and `fiscal_year`/`fiscal_period`
+(`Q1`..`Q4`, `FY` for an annual row; a `timeframe` column is optional) for
+a feature that sums or compares filings. A file without `entity`, or
+without a requested field, is refused before any bar is fetched. Its
+contract says `revisions="unknown"`; whether the file kept a restatement
+as a second row is reported by the same `observed_revisions` note. The
+file is read whole, under `handoff.resolve_frame`'s row ceiling, and its
+rows are filtered to the universe and the record window. A spec without
+`pit_source` hashes exactly as before the field existed.
+
 **What the builder does with one.**
 
 1. **Gate first.** Before a single bar is fetched, the provider's contract
    for each requested frame kind is checked with `data.temporal.require_pit`;
    a provider that does not stamp availability — every shipped provider
    but Polygon — is refused by name, naming the features, for the price of
-   one method call. A provider with no contract at all is refused too.
+   one method call, unless `pit_source` names a registered event panel,
+   whose contract is checked instead. A provider with no contract at all
+   is refused too.
 2. **Fetch once per frame kind**, for the union of fields, from
    `max_staleness_days + 400` days before the panel starts so the first
-   rows have a prior filing to read.
+   rows have a prior filing to read, with annual records too when a
+   requested feature declares them.
 3. **Transform and join** each feature onto the *stacked* panel with
    `asof_join`, bounded by its `max_staleness_days` (120 by default: a
    quarterly figure older than that has been superseded, and a feed that
@@ -3420,7 +3523,18 @@ of filings for every entity. Request the prior period as its own feature.
 A custom point-in-time feature registers like any other, with
 `scope=FeatureScope.POINT_IN_TIME`, `frame_kind`, `fields` and
 `default_params={"max_staleness_days": ...}`; the definition refuses one
-that omits any of them, and `requires`/`lookback` do not apply.
+that omits any of them, and `requires`/`lookback` do not apply. One that
+sums quarters declares `record_timeframes=["quarterly", "annual"]` and can
+build on `features.ttm` (`ttm_flow`, `latest_stock`, `stock_growth_yoy`,
+`combine`).
+
+**What is not here.** A price-relative fundamental such as earnings yield
+(EPS<sub>ttm</sub> / close) is not shipped: a point-in-time transform sees
+the record set and a `FeatureContext` that carries no prices, and no
+registered feature exposes the raw close for a derived feature to divide
+by. Return on invested capital and incremental ROIC are not shipped either:
+invested capital needs debt and cash lines whose live coverage on
+Polygon is less certain than the fields above.
 
 
 ---
@@ -4287,7 +4401,7 @@ three-block calibration make one "fit" of the spec cost seven.
 `run_model_experiment` answers "how did this model do out-of-sample."
 It doesn't answer "does this work as a trading strategy" — that requires
 an actual backtest, and this codebase already has one
-(`run_signal_panel_backtest`, in the *other* 217-tool surface).
+(`run_signal_panel_backtest`, in the *other* 232-tool surface).
 `modeling.bridge.oos_predictions_to_signal_panel` connects the two, and
 `backtest_model_signal` is the tool over it: given a `model_id` and
 nothing else about the task, it publishes a `signal_panel` reference that
@@ -4852,13 +4966,13 @@ own `ValidationError`).
 
 Every modeling tool call routed through
 `modeling.agent.modeling_dispatch` writes a `DecisionRecord`, using the
-same `audit._run_and_record` the 217-tool surface uses — no parallel audit
+same `audit._run_and_record` the 232-tool surface uses — no parallel audit
 implementation.
 
 `audit.verify_replay` covers **both** surfaces: it resolves a record's tool
 against the agent registry and then the modeling registry. (Each is looked
 up lazily, since both tool packages import the audit package, and the
-modeling runtime is deliberately independent of the 217-tool surface rather
+modeling runtime is deliberately independent of the 232-tool surface rather
 than importable from it.)
 
 Replay comparison for modeling is **semantic**, not literal. Modeling mints
@@ -4992,13 +5106,15 @@ Not built here, and not accidentally half-built either:
 - **Semantic feature search** — `list_features` is a plain catalog
   lookup. A catalog of thirty entries doesn't need ranking; revisited
   only if the catalog grows large enough that it does.
-- **Point-in-time fundamentals beyond Polygon** — Polygon's quarterly
-  financials are the shipped point-in-time source (see [A point-in-time
-  fundamentals source](#a-point-in-time-fundamentals-source)); yfinance and
-  Bloomberg still report `point_in_time=False`, and `get_financial_ratios`
-  takes no `as_of`. Polygon's contract stays `revisions="unknown"` until a
-  live pull is measured with `observed_revisions`, which needs an API key
-  this repository does not carry.
+- **Point-in-time fundamentals beyond Polygon** — Polygon's quarterly and
+  annual financials are the shipped point-in-time source, and a registered
+  `event_panel` can stand in for it (see [A point-in-time fundamentals
+  source](#a-point-in-time-fundamentals-source)); yfinance and Bloomberg
+  still report `point_in_time=False`, and `get_financial_ratios` takes no
+  `as_of`. Polygon's contract stays `revisions="unknown"` until a live pull
+  is measured with `observed_revisions`, and the field coverage of the
+  trailing-twelve-month features is unmeasured for the same reason: both
+  need an API key this repository does not carry.
 - **Sequence and graph models** — every adapter takes a flat `(n_rows,
   n_features)` matrix through `SampleIndex`. A sequence model wanting
   `(entity, time, feature)` tensors needs a sequence estimator to measure

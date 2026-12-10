@@ -411,6 +411,47 @@ class TestRoutingAccuracyEval:
             "What growth rate does a $40bn valuation imply in a DCF at 9%?",
             "finance",
         ),
+        # stock_selection -- ranking names across a universe
+        (
+            "Rank these 200 stocks by 12-1 momentum and low volatility and "
+            "give me the top twenty.",
+            "stock_selection",
+        ),
+        (
+            "Does my value score predict next month's stock returns? Give me "
+            "the information coefficient and the quintile spread.",
+            "stock_selection",
+        ),
+        (
+            "What were the abnormal returns of these stocks in the five days "
+            "around their earnings dates?",
+            "stock_selection",
+        ),
+        (
+            "Combine momentum, quality and low beta into one score and show "
+            "me why NVDA ranks where it does.",
+            "stock_selection",
+        ),
+        # fundamentals -- one company's accounts
+        (
+            "What are Apple's EV/EBITDA, free cash flow yield and ROIC from "
+            "its latest annual statements?",
+            "fundamentals",
+        ),
+        (
+            "Give me the Piotroski F-score and Altman Z-score for Ford.",
+            "fundamentals",
+        ),
+        (
+            "How do Microsoft's margins and P/E compare with Oracle, SAP and "
+            "Salesforce?",
+            "fundamentals",
+        ),
+        (
+            "When is NVIDIA's next earnings date, and what were its last "
+            "earnings surprises?",
+            "fundamentals",
+        ),
         # allocation -- a fund with deposits and withdrawals
         (
             "My fund had deposits and withdrawals this year: what were its "

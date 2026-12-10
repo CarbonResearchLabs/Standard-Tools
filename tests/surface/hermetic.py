@@ -89,6 +89,12 @@ def _master(symbol: str) -> pd.DataFrame:
     return frame
 
 
+def _quarter_ends(last: str, count: int) -> list:
+    """`count` calendar quarter ends up to `last`, newest first."""
+    end = pd.Timestamp(last)
+    return [end - pd.offsets.QuarterEnd(i) for i in range(count)]
+
+
 class FakeTicker:
     """`yfinance.Ticker`, answered from `_master`."""
 
@@ -178,7 +184,195 @@ class FakeTicker:
             "profitMargins": 0.02 + (h % 25) / 100,
             "dividendYield": (h % 40) / 1000,
             "marketCap": 1e9 * (1 + h % 2000),
+            "financialCurrency": "USD",
         }
+
+    # ── fundamentals: statements, actions, earnings dates ───────────────
+    #
+    # Shaped as yfinance serves them: statements with Yahoo's titled row
+    # labels and one period-end column each, newest first (four annual,
+    # five quarterly); `actions` with a row per event and 0 in the other
+    # column; earnings dates newest first, indexed in the exchange's zone.
+    # Every figure is a function of the symbol and the period, and each
+    # statement adds up (gross profit is revenue less cost, free cash flow
+    # is operating cash flow plus the negative capex Yahoo presents).
+
+    def _ok(self) -> bool:
+        return bool(_TICKER_OK.match(str(self.symbol)))
+
+    def _hash(self) -> int:
+        return zlib.crc32(self.symbol.upper().encode())
+
+    def _statement_rows(self, end: pd.Timestamp, months: int) -> Dict[str, Dict]:
+        h = self._hash()
+        years = (end - pd.Timestamp("2020-01-01")).days / 365.25
+        growth = 0.02 + (h % 15) / 100
+        revenue = round(1e9 * (1 + h % 50) * np.exp(growth * years) * months / 12, -3)
+        cost = round(revenue * (0.40 + (h % 30) / 100), -3)
+        gross = revenue - cost
+        sga = round(revenue * 0.12, -3)
+        rnd = round(revenue * 0.04, -3)
+        operating = gross - sga - rnd
+        dna = round(revenue * 0.04, -3)
+        interest = round(revenue * 0.01, -3)
+        pretax = operating - interest
+        tax = round(pretax * 0.21, -3)
+        net = pretax - tax
+        shares = 1e8 * (1 + h % 20)
+        assets = round(revenue * 12 / months * 1.5, -3)
+        liabilities = round(assets * 0.55, -3)
+        equity = assets - liabilities
+        ocf = net + dna
+        capex = -round(revenue * 0.06, -3)
+        income = {
+            "Total Revenue": revenue,
+            "Cost Of Revenue": cost,
+            "Gross Profit": gross,
+            "Selling General And Administration": sga,
+            "Research And Development": rnd,
+            "Operating Income": operating,
+            "EBIT": operating,
+            "EBITDA": operating + dna,
+            "Interest Expense": interest,
+            "Pretax Income": pretax,
+            "Tax Provision": tax,
+            "Net Income": net,
+            "Net Income Common Stockholders": net,
+            "Diluted EPS": round(net / shares, 2),
+            "Diluted Average Shares": shares,
+            "Total Unusual Items": 0.0,
+        }
+        annual_revenue = revenue * 12 / months
+        balance = {
+            "Total Assets": assets,
+            "Current Assets": round(annual_revenue * 0.6, -3),
+            "Cash And Cash Equivalents": round(annual_revenue * 0.2, -3),
+            "Accounts Receivable": round(annual_revenue * 0.15, -3),
+            "Inventory": round(annual_revenue * 0.1, -3),
+            "Net PPE": round(annual_revenue * 0.5, -3),
+            "Total Liabilities Net Minority Interest": liabilities,
+            "Current Liabilities": round(annual_revenue * 0.35, -3),
+            "Long Term Debt": round(annual_revenue * 0.3, -3),
+            "Total Debt": round(annual_revenue * 0.4, -3),
+            "Stockholders Equity": equity,
+            "Retained Earnings": round(equity * 0.6, -3),
+            "Ordinary Shares Number": shares,
+            "Working Capital": round(annual_revenue * 0.25, -3),
+        }
+        cash_flow = {
+            "Operating Cash Flow": ocf,
+            "Capital Expenditure": capex,
+            "Free Cash Flow": ocf + capex,
+            "Depreciation And Amortization": dna,
+            "Cash Dividends Paid": -round(net * 0.3, -3),
+            "Repurchase Of Capital Stock": -round(net * 0.2, -3),
+            "Issuance Of Capital Stock": round(revenue * 0.005, -3),
+            "Changes In Cash": round(net * 0.1, -3),
+        }
+        return {"income": income, "balance": balance, "cash_flow": cash_flow}
+
+    def _statement(self, kind: str, quarterly: bool) -> pd.DataFrame:
+        if not self._ok():
+            return pd.DataFrame()
+        if quarterly:
+            ends = _quarter_ends("2026-06-30", 5)
+        else:
+            ends = [pd.Timestamp(f"{year}-12-31") for year in (2025, 2024, 2023, 2022)]
+        columns = {
+            end: self._statement_rows(end, 3 if quarterly else 12)[kind] for end in ends
+        }
+        return pd.DataFrame(columns, dtype=float)
+
+    @property
+    def income_stmt(self) -> pd.DataFrame:
+        return self._statement("income", quarterly=False)
+
+    @property
+    def quarterly_income_stmt(self) -> pd.DataFrame:
+        return self._statement("income", quarterly=True)
+
+    @property
+    def balance_sheet(self) -> pd.DataFrame:
+        return self._statement("balance", quarterly=False)
+
+    @property
+    def quarterly_balance_sheet(self) -> pd.DataFrame:
+        return self._statement("balance", quarterly=True)
+
+    @property
+    def cashflow(self) -> pd.DataFrame:
+        return self._statement("cash_flow", quarterly=False)
+
+    @property
+    def quarterly_cashflow(self) -> pd.DataFrame:
+        return self._statement("cash_flow", quarterly=True)
+
+    @property
+    def dividends(self) -> pd.Series:
+        empty = pd.Series(
+            [], dtype=float, index=pd.DatetimeIndex([], tz="America/New_York")
+        )
+        h = self._hash() if self._ok() else 0
+        if not self._ok() or h % 4 == 0:
+            return empty.rename("Dividends")
+        dates = pd.date_range("2022-02-10", _LAST_DAY, freq="QS-FEB") + pd.Timedelta(
+            days=9
+        )
+        amounts = [
+            round(0.20 + (h % 50) / 100 + 0.01 * i, 4) for i in range(len(dates))
+        ]
+        return pd.Series(
+            amounts, index=dates.tz_localize("America/New_York"), name="Dividends"
+        )
+
+    @property
+    def splits(self) -> pd.Series:
+        index = pd.DatetimeIndex([], tz="America/New_York")
+        if self._ok() and self._hash() % 5 == 0:
+            index = pd.DatetimeIndex(["2024-06-10"]).tz_localize("America/New_York")
+            return pd.Series([4.0], index=index, name="Stock Splits")
+        return pd.Series([], dtype=float, index=index, name="Stock Splits")
+
+    @property
+    def actions(self) -> pd.DataFrame:
+        frame = pd.concat([self.dividends, self.splits], axis=1).fillna(0.0)
+        if frame.empty:
+            return pd.DataFrame()
+        return frame.sort_index()[["Dividends", "Stock Splits"]]
+
+    def get_earnings_dates(
+        self, limit: int = 12, **_kwargs: Any
+    ) -> Optional[pd.DataFrame]:
+        if not self._ok():
+            return None  # what yfinance returns when Yahoo lists none
+        h = self._hash()
+        quarters = _quarter_ends("2027-06-30", 24)
+        rows, index = [], []
+        for quarter in quarters[: min(limit, 100)]:
+            stamp = (quarter + pd.Timedelta(days=28, hours=16, minutes=30)).tz_localize(
+                "America/New_York"
+            )
+            estimate = round(0.5 + (h % 40) / 20 + 0.01 * quarter.quarter, 2)
+            reported = surprise = np.nan
+            if stamp.tz_localize(None) <= pd.Timestamp(_LAST_DAY):
+                reported = round(
+                    estimate * (1 + ((h + quarter.year) % 11 - 5) / 100), 2
+                )
+                surprise = round((reported / estimate - 1) * 100, 2)
+            rows.append(
+                {
+                    "EPS Estimate": estimate,
+                    "Reported EPS": reported,
+                    "Surprise(%)": surprise,
+                    "Event Type": "Earnings",
+                }
+            )
+            index.append(stamp)
+        return pd.DataFrame(rows, index=pd.DatetimeIndex(index, name="Earnings Date"))
+
+    @property
+    def earnings_dates(self) -> Optional[pd.DataFrame]:
+        return self.get_earnings_dates()
 
 
 class FakeYFinance:
@@ -726,6 +920,39 @@ def _hand_written(
         return {"returns": _fetched_returns()}
     if tool == "construct_weights_from_scores":
         return {"scores_ref": refs.get("score_panel")}
+    # The equity tools: a fixture universe of six names, so the IC and
+    # Fama-MacBeth floors are set to what six names can clear, and panels
+    # keyed by name take the fixture score panel.
+    if tool == "map_ticker_sectors":
+        return {"tickers": list(SYMBOLS)}
+    if tool == "normalize_score_panel":
+        return {"steps": ["winsorize", "zscore"]}
+    if tool == "combine_factor_scores":
+        scores = refs.get("score_panel")
+        return {
+            "factors": {"value": scores, "quality": scores} if scores else None,
+            "weights": {"value": 0.5, "quality": 0.5},
+            "explain_date": _DELETE,
+        }
+    if tool == "evaluate_factor_panel":
+        return {"min_names": 5, "n_quantiles": 3, "groups": _DELETE}
+    if tool == "run_fama_macbeth":
+        scores = refs.get("score_panel")
+        return {
+            "characteristics": {"value": scores} if scores else None,
+            "min_names": _DELETE,
+        }
+    if tool == "run_event_study":
+        return {
+            "events": [
+                {"ticker": SYMBOLS[0], "date": "2020-03-02"},
+                {"ticker": SYMBOLS[1], "date": "2020-02-03"},
+                {"ticker": SYMBOLS[2], "date": "2020-04-01"},
+            ],
+            "benchmark": _DELETE,
+        }
+    if tool in ("compute_price_factors", "rank_relative_strength"):
+        return {"benchmark": _DELETE, "groups": _DELETE}
     if tool == "run_futures_backtest":
         prices = _date_series()
         return {"prices": prices, "target_contracts": {d: 1.0 for d in prices}}

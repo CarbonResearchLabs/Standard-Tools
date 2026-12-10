@@ -32,8 +32,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 UNKNOWN = "Unknown"
 
 
+#: The two classification levels a provider's `TickerInfo` carries.
+LEVELS = ("sector", "industry")
+
+
 def sector_groups(
-    symbols: Sequence[str], provider: Any = None
+    symbols: Sequence[str], provider: Any = None, level: str = "sector"
 ) -> Tuple[Dict[str, str], List[str]]:
     """
     `({symbol: sector}, warnings)` for the names a provider can classify.
@@ -48,11 +52,23 @@ def sector_groups(
     `provider` defaults to the configured one. Failures per symbol are
     collected rather than raised: one unclassifiable name should not stop
     a universe being mapped, and the count is in the warnings.
-    """
-    if provider is None:
-        from standard_quant_tools.data import get_provider
 
-        provider = get_provider()
+    `level` is "sector" (the default) or "industry", the finer of the two
+    fields a provider reports. Providers differ in what they put there:
+    Polygon reports one SIC description in both, so its industry map is
+    its sector map.
+    """
+    if level not in LEVELS:
+        from standard_quant_tools.error import ValidationError
+
+        raise ValidationError(
+            f"level={level!r} is not a classification this library reads; "
+            f"pass one of {list(LEVELS)}."
+        )
+    if provider is None:
+        from standard_quant_tools.data.factory import DataFactory
+
+        provider = DataFactory.get_provider()
 
     mapped: Dict[str, str] = {}
     unknown: List[str] = []
@@ -63,7 +79,7 @@ def sector_groups(
         except Exception:
             failed.append(str(symbol))
             continue
-        sector = str(getattr(info, "sector", "") or "").strip()
+        sector = str(getattr(info, level, "") or "").strip()
         if not sector or sector == UNKNOWN:
             unknown.append(str(symbol))
             continue
@@ -128,6 +144,7 @@ def singleton_warning(groups: Dict[str, str]) -> Optional[str]:
 
 
 __all__ = [
+    "LEVELS",
     "UNKNOWN",
     "group_sizes",
     "sector_groups",

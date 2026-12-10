@@ -70,10 +70,10 @@ dependencies = [
 requires-python = ">=3.10"
 
 [project.urls]
-Homepage = "https://github.com/karanvora2599/Standard-Tools"
-Repository = "https://github.com/karanvora2599/Standard-Tools"
-Issues = "https://github.com/karanvora2599/Standard-Tools/issues"
-Changelog = "https://github.com/karanvora2599/Standard-Tools/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/CarbonResearchLabs/Standard-Tools"
+Repository = "https://github.com/CarbonResearchLabs/Standard-Tools"
+Issues = "https://github.com/CarbonResearchLabs/Standard-Tools/issues"
+Changelog = "https://github.com/CarbonResearchLabs/Standard-Tools/blob/main/CHANGELOG.md"
 
 [project.scripts]
 sqt = "standard_quant_tools.cli:main"

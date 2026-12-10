@@ -420,6 +420,15 @@ class TestFeatureRegistry:
             "fundamental.diluted_eps",
             "fundamental.net_margin",
             "fundamental.revenue_growth_yoy",
+            # Trailing twelve months and the balance sheet: quarterly AND
+            # annual records, the fourth quarter derived from the 10-K.
+            "fundamental.roa_ttm",
+            "fundamental.gross_margin_ttm",
+            "fundamental.accruals",
+            "fundamental.fcf_to_assets_ttm",
+            "fundamental.leverage",
+            "fundamental.asset_growth_yoy",
+            "fundamental.net_issuance_yoy",
         }
         assert expected_ids <= set(FEATURE_REGISTRY.keys())
         assert expected_ids == set(FEATURE_REGISTRY.keys())

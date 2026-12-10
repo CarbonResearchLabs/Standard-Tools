@@ -59,6 +59,7 @@ from .leakage import check_point_in_time_safety
 from .missing import forward_fill_bounded
 from .panel_features import compute_panel_features
 from .pit_features import (
+    EventPanelRecords,
     gate_point_in_time,
     join_point_in_time_features,
     point_in_time_requests,
@@ -336,8 +337,14 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
     # been built is refused for that price rather than after a universe
     # has been downloaded.
     pit_requests = point_in_time_requests(spec.features, feature_defs, resolved_params)
+    # The records come from the provider unless the spec names a registered
+    # event_panel; either way they pass the same gate and the same join.
+    record_source: Any = provider
+    if spec.pit_source is not None and pit_requests:
+        record_source = EventPanelRecords(spec.pit_source)
+        record_source.require_fields(pit_requests)
     pit_contracts = gate_point_in_time(
-        provider,
+        record_source,
         pit_requests,
         contract_getter=_provider_contract,
         purpose="build_model_dataset",
@@ -673,7 +680,7 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
         long_panel, pit_attribution, pit_warnings, pit_frames = (
             join_point_in_time_features(
                 long_panel,
-                provider,
+                record_source,
                 spec,
                 pit_requests,
                 pit_contracts,
@@ -696,7 +703,11 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
                 frame_kind,
                 entry["records"],
                 entry["contract"],
-                source=spec.provider,
+                source=(
+                    spec.provider
+                    if spec.pit_source is None
+                    else f"event_panel:{spec.pit_source}"
+                ),
                 entity_scoped=True,
             )
         bundle_verdict = validate_bundle(bundle, require_pit=False)

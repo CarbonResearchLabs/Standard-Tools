@@ -224,6 +224,8 @@ class TestToolCategoryCoverage:
             "delta_one",
             "allocation",
             "finance",
+            "stock_selection",
+            "fundamentals",
         }
         assert set(TOOL_CATEGORY.values()) <= known_categories
 

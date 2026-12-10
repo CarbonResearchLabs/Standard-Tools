@@ -78,6 +78,7 @@ DEEP_DOCS = {
     "delta_one": "[28_delta_one.md](28_delta_one.md)",
     "allocation": "[31_allocation.md](31_allocation.md)",
     "finance": "[32_finance.md](32_finance.md)",
+    "equity": "[33_equity.md](33_equity.md)",
     "meta": "[27_meta.md](27_meta.md), [10_auditability.md](10_auditability.md)",
     "modeling": "[15_modeling.md](15_modeling.md)",
     "feature_lab": "[15_modeling.md](15_modeling.md)",

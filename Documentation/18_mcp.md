@@ -170,15 +170,15 @@ that most often causes the disconnect.
 
 ## Choosing what to serve
 
-The 266 tools cost about **727 KB of schema, ~186,000 tokens**, held for the
+The 281 tools cost about **744 KB of schema, ~190,000 tokens**, held for the
 whole session. That is the constraint the whole design manages, so this is
 the first decision, not a tuning knob.
 
 That wall has already been hit and passed. Over the wire, at full detail, a
-tool averages 3,132 bytes, and the session ceiling that used to be 180,000
-would buy about 57 tools. There are 266. **In registry order the whole
-surface crosses that ceiling at its 57th tool, and taken smallest first only
-127 of the 266 fit.** No amount of schema-shrinking brings it back — which
+tool averages 3,041 bytes, and the session ceiling that used to be 180,000
+would buy about 59 tools. There are 281. **In registry order the whole
+surface crosses that ceiling at its 59th tool, and taken smallest first only
+133 of the 281 fit.** No amount of schema-shrinking brings it back — which
 is why scoping stopped being an optimization and became the way the server
 is meant to be run. Serving `--runtime all` is a diagnostic, not a deployment.
 
@@ -194,7 +194,7 @@ sqt-mcp --print-budget
 
 ```
 runtime              tools    bytes   ~tokens
-modeling                38  218,231    54,557
+modeling                38  219,082    54,770
 backtest                35  104,806    26,201
 research                46   76,380    19,095
 portfolio               23   58,108    14,527
@@ -206,12 +206,13 @@ microstructure          17   31,693     7,923
 derivatives             13   26,355     6,588
 meta                    25   25,374     6,343
 finance                  9   23,772     5,943
-all                    266  744,271   186,067
+equity                  15   16,519     4,129
+all                    281  761,641   190,410
 
-  a client is served ONE runtime: modeling is the most expensive at 218,231 bytes (29% of the total).
+  a client is served ONE runtime: modeling is the most expensive at 219,082 bytes (29% of the total).
 
 category             tools    bytes   ~tokens
-modeling                38  218,231    54,557
+modeling                38  219,082    54,770
 portfolio_risk          23   58,108    14,527
 feature_lab             11   51,242    12,810
 backtest_execution      12   49,737    12,434
@@ -225,13 +226,15 @@ analysis                14   28,912     7,228
 derivatives             13   26,355     6,588
 finance                  9   23,772     5,943
 discovery               17   17,442     4,360
+stock_selection          8   10,432     2,608
 custom_signal            2    8,156     2,039
 provenance               8    7,932     1,983
+fundamentals             7    6,087     1,521
 screener                 2    3,018       754
 ```
 
 **The total is a number nobody pays.** The row that matters is the runtime
-a client is actually served, and the most expensive of those is 213 KB at
+a client is actually served, and the most expensive of those is 214 KB at
 full detail — 29% of the whole surface.
 
 There is deliberately **no fixed per-runtime limit**. There was one, at
@@ -251,7 +254,7 @@ having to pick a threshold: `backtest` serves at 43 KB against 111 KB full.
 know when picking. `analysis` carries 14 tools for 28.2 KB; `custom_signal`
 carries 2 for 8.0 KB — a seventh of the tools for over a quarter of the
 bytes. `modeling` and `backtest_validation` are two categories out of
-seventeen and more than a third of the surface between them. Choosing by how
+nineteen and more than a third of the surface between them. Choosing by how
 many tools a category holds gets the budget almost exactly backwards.
 
 The default — `screener,analysis,quant_research,discovery`, 62 tools,
@@ -276,6 +279,7 @@ sqt-mcp --runtime derivatives                 # 13 tools, 30 KB served
 sqt-mcp --runtime microstructure              # 17 tools, 36 KB served
 sqt-mcp --runtime allocation                  # 10 tools, 31 KB served
 sqt-mcp --runtime finance                     # 9 tools, 27 KB served
+sqt-mcp --runtime equity                      # 15 tools, 20 KB served
 sqt-mcp --runtime research+meta               # research plus discovery/provenance
 sqt-mcp --runtime research --categories screener
 sqt-mcp --runtime all                         # ~35k tokens served, and it says so
@@ -305,7 +309,7 @@ A **thinned** tool is still listed and still callable. What it loses is its
 argument schema: the listing carries the name, the first sentence of the
 description, and an instruction to call `describe_tool` for the rest. Every
 tool's first sentence is written to stand alone in 180 characters or fewer,
-and a test holds all 266 to it. The cut used to fall at the first ". " or
+and a test holds all 281 to it. The cut used to fall at the first ". " or
 the 180th character: the first split "vs." and the second stopped 43 longer
 first sentences mid-clause, 46 tools in all — `run_portfolio_optimization`
 and `estimate_trade_cost` among them, both thinned by `auto` in
@@ -317,7 +321,7 @@ stops as soon as the runtime fits `--detail-budget` (32 KB by default):
 
 | runtime | full | `auto` | thinned by `auto` | thin |
 |---|---:|---:|---:|---:|
-| `modeling` | 227 KB | 43 KB | 20 | 21 KB |
+| `modeling` | 228 KB | 43 KB | 20 | 21 KB |
 | `backtest` | 111 KB | 43 KB | 16 | 19 KB |
 | `research` | 86 KB | 46 KB | 16 | 24 KB |
 | `portfolio` | 64 KB | 40 KB | 6 | 13 KB |
@@ -329,6 +333,7 @@ stops as soon as the runtime fits `--detail-budget` (32 KB by default):
 | `meta` | 31 KB | 31 KB | 0 | 14 KB |
 | `derivatives` | 30 KB | 30 KB | 0 | 8 KB |
 | `finance` | 27 KB | 27 KB | 0 | 6 KB |
+| `equity` | 20 KB | 20 KB | 0 | 9 KB |
 
 **`auto` is the default now, not an option.** At full detail `modeling`
 is the most expensive runtime by a wide margin, and paying that on every
@@ -372,7 +377,7 @@ flag describes.
 ```
 
 Categories come from `TOOL_CATEGORY`, the same taxonomy behind
-[the router and the eighteen workers](13_agent_orchestration.md), plus
+[the router and the twenty workers](13_agent_orchestration.md), plus
 `modeling` for the modeling runtime.
 
 ### Categories, runtimes, and what the server enforces
@@ -424,6 +429,7 @@ invented a name to go and widen a scope that could never contain it.
 | `portfolio` | `portfolio_risk` |
 | `allocation` | `allocation` |
 | `finance` | `finance` |
+| `equity` | `stock_selection`, `fundamentals` |
 | `data` | `data` |
 | `microstructure` | `microstructure` |
 | `delta_one` | `delta_one` |
@@ -484,7 +490,7 @@ the record of its own decisions is not audited by it.
 
 ### Why `--output-schemas` is off
 
-Every one of the 266 tools has a typed Pydantic return, so the server can
+Every one of the 281 tools has a typed Pydantic return, so the server can
 declare an output schema for all of them — and does return
 `structuredContent` on every call regardless. Declaring the schemas as well
 roughly doubles the surface. That was assumed to be free before it was
@@ -637,7 +643,7 @@ establish. Set `SQT_AUDIT_ENABLED=0` to turn record writing off.
 
 ## Safety
 
-Every one of the 266 tools declares `readOnlyHint: true` and
+Every one of the 281 tools declares `readOnlyHint: true` and
 `destructiveHint: false`, and a test asserts it. This library does not place
 orders, hold positions, or mutate anything outside its own artifact store.
 
@@ -671,15 +677,15 @@ rate limit whether or not anything is mutated. See
 
 ## Architecture notes
 
-**Twelve runtimes, one server.** Fifteen of the seventeen categories come
-from the 217-tool analysis surface, spread across ten runtimes; the other two
+**Thirteen runtimes, one server.** Seventeen of the nineteen categories come
+from the 232-tool analysis surface, spread across eleven runtimes; the other two
 are the separate 38-tool `modeling` and 11-tool `feature_lab` runtimes. They
 stay apart inside — `dispatch_for(entry)` returns that tool's own RUNTIME's
 dispatcher (`modeling_dispatch` for modeling, the Runtime's `dispatch` for
 every other runtime, `feature_lab` included), so schemas and executor are
 never chosen separately, and a tool served from `research` is executed by a
 table holding only research tools — but a user configures one server, not
-twelve.
+thirteen.
 
 **Schemas are dereferenced.** Thirty-six tools carry `$ref`/`$defs`
 upstream — every one of them a tool with a nested spec. The server inlines

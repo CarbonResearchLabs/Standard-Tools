@@ -222,6 +222,30 @@ TOOL_CATEGORIES: Dict[str, Dict[str, str]] = {
             "with terminal value. Every rate is supplied by the caller."
         ),
     },
+    "stock_selection": {
+        "label": "Stock Selection",
+        "description": (
+            "Pick and rank individual stocks across a universe: momentum, "
+            "reversal, low-volatility, low-beta and 52-week-high factors, "
+            "relative strength against a benchmark or sector, sector maps, "
+            "winsorizing and sector-neutralizing scores, a weighted "
+            "multi-factor composite that explains each name's rank, whether "
+            "a stock score predicts returns (information coefficient, "
+            "quintile spreads, Fama-MacBeth), and event studies of abnormal "
+            "returns around earnings or other dates."
+        ),
+    },
+    "fundamentals": {
+        "label": "Company Fundamentals",
+        "description": (
+            "One company's accounts: its income statement, balance sheet and "
+            "cash flow, valuation multiples like P/E and EV/EBITDA, margins, "
+            "ROIC, leverage and growth, Piotroski F, Altman Z and Beneish M "
+            "scores, how its ratios compare with named peer companies, its "
+            "dividends, splits and earnings announcement dates, and a "
+            "one-page tearsheet of the stock."
+        ),
+    },
 }
 
 _CATEGORY_KEY_RE = re.compile(r"[a-z_]+")

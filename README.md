@@ -4,10 +4,10 @@
 </picture>
 
 <p>
-  <a href="https://github.com/karanvora2599/Standard-Tools/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/karanvora2599/Standard-Tools/ci.yml?branch=main&style=flat-square&labelColor=1a1a1a&label=CI"></a>
+  <a href="https://github.com/CarbonResearchLabs/Standard-Tools/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/CarbonResearchLabs/Standard-Tools/ci.yml?branch=main&style=flat-square&labelColor=1a1a1a&label=CI"></a>
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-5bbff4?style=flat-square&labelColor=1a1a1a">
-  <img alt="266 tools" src="https://img.shields.io/badge/tools-266-74f2d6?style=flat-square&labelColor=1a1a1a">
-  <img alt="12 runtimes" src="https://img.shields.io/badge/runtimes-12-79ee5f?style=flat-square&labelColor=1a1a1a">
+  <img alt="281 tools" src="https://img.shields.io/badge/tools-281-74f2d6?style=flat-square&labelColor=1a1a1a">
+  <img alt="13 runtimes" src="https://img.shields.io/badge/runtimes-13-79ee5f?style=flat-square&labelColor=1a1a1a">
   <img alt="C++17, optional" src="https://img.shields.io/badge/C%2B%2B17-optional-f2b43c?style=flat-square&labelColor=1a1a1a">
   <img alt="MCP: sqt-mcp" src="https://img.shields.io/badge/MCP-sqt--mcp-d6352a?style=flat-square&labelColor=1a1a1a">
   <a href="LICENSE"><img alt="license: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-5bbff4?style=flat-square&labelColor=1a1a1a"></a>
@@ -17,13 +17,13 @@
 
 Every number in these pages is measured rather than projected: the speedups by timing both paths of the same call, and the tool and runtime counts against the live registry, by tests that fail when the prose goes stale.
 
-Maintained by [Karan Vora](mailto:kv2154@nyu.edu). Source: [github.com/karanvora2599/Standard-Tools](https://github.com/karanvora2599/Standard-Tools).
+Maintained by [Karan Vora](mailto:kv2154@nyu.edu). Source: [github.com/CarbonResearchLabs/Standard-Tools](https://github.com/CarbonResearchLabs/Standard-Tools).
 
 ## <img src="Documentation/assets/chip-01.svg" height="22" alt=""> At a glance
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="Documentation/assets/glance-dark.svg">
-  <img src="Documentation/assets/glance-light.svg" alt="At a glance: 274× for rolling Hurst with the C++ extension; 1.7 min to test all 1,999,000 pairs of 2,000 names for cointegration at 500 bars; ~58× for the backtest kernel; 12 runtimes; 9 test layers; 21 of 21 planted mutations killed" width="100%">
+  <img src="Documentation/assets/glance-light.svg" alt="At a glance: 274× for rolling Hurst with the C++ extension; 1.7 min to test all 1,999,000 pairs of 2,000 names for cointegration at 500 bars; ~58× for the backtest kernel; 13 runtimes; 9 test layers; 21 of 21 planted mutations killed" width="100%">
 </picture>
 
 The speedups are from [Documentation/16_performance.md](Documentation/16_performance.md), each measured by toggling the same module's `HAS_CPP` flag and timing both paths back to back. The test layers and the mutations are in [Documentation/25_testing.md](Documentation/25_testing.md).
@@ -45,7 +45,7 @@ The runtimes and the references between them are in [Documentation/19_runtimes.m
 
 ## <img src="Documentation/assets/chip-03.svg" height="22" alt=""> Key Features
 - **High performance** — an optional C++ extension (`_sqt_core`) accelerates the CPU-bound paths, behind an identical API with an automatic pure-Python fallback. Headline measured figures: rolling Hurst **274×**, Engle-Granger cointegration **25–41×**, a 2 000-name pair scan, both orders of all 1,999,000 pairs, in **1.7 min** at 500 bars (a per-pair statsmodels loop of one order took 61.7 min), whole-universe indicator panels **11.9×**, the binomial option lattice **28×** at 200 steps, the backtest kernel **~58×**, the modeling layer's preprocessing kernels **5.5–53.6×**. Several ports are worth less than that and are reported as such — RSI, ADX and Wilder's ATR tie with *warm* numba (0.92–1.05×) and the GARCH recursion is slightly slower (0.8×); they exist for the ~200 ms–1.1 s JIT cold start they remove, not for steady-state speed. Every number is measured by toggling the same module's own `HAS_CPP` flag and timing both paths back-to-back. Full tables, methodology, and the ports that did not pay off: **[Documentation/16_performance.md](Documentation/16_performance.md)**.
-- **Agent-first design** — every tool returns a Pydantic model. **266 LLM-callable tools** with OpenAI/Anthropic function-calling schemas, split across **twelve parallel runtimes** whose dispatch tables refuse what they do not own, so a tool an agent was never given is unroutable rather than merely unlikely. Bulk values cross between runtimes as typed references, never through the conversation. Unknown arguments are rejected rather than silently ignored, every Sharpe-reporting tool takes the risk-free rate it is measured against, and errors are written to be self-correcting rather than merely accurate.
+- **Agent-first design** — every tool returns a Pydantic model. **281 LLM-callable tools** with OpenAI/Anthropic function-calling schemas, split across **thirteen parallel runtimes** whose dispatch tables refuse what they do not own, so a tool an agent was never given is unroutable rather than merely unlikely. Bulk values cross between runtimes as typed references, never through the conversation. Unknown arguments are rejected rather than silently ignored, every Sharpe-reporting tool takes the risk-free rate it is measured against, and errors are written to be self-correcting rather than merely accurate.
 - **A client is served one runtime, not the whole surface** — `sqt-mcp --runtime research` costs 75 KB, and there is no session ceiling -- `CONTEXT_CEILING_BYTES` is `None`, because a cap was the wrong control, and the heaviest runtime, `modeling`, is 213 KB at full detail — there is no fixed per-runtime cap, because what a client can afford is a property of the client. `--tool-detail auto` is the DEFAULT: it thins the most expensive schemas until a runtime fits its budget and injects `describe_tool` so the full schema is one call away rather than gone — which brings `modeling` from 227 KB served to 43 KB, `backtest` from 111 to 43 and `research` from 86 to 46. Those are SERVED bytes — the envelope the server actually sends — while the per-runtime table above and `--print-budget` report bare schema bytes, so the two are not the same instrument and are not comparable line for line. The whole surface at full detail is 727 KB of schema (~186k tokens), which does not fit and is not meant to — that constraint is what the scoping exists to answer, not a regression. The schema figures are what `sqt-mcp --print-budget` reports; the served figures come from the server's own `context_bytes()`.
 
 | runtime | tools | schema cost | what it answers |
@@ -57,6 +57,7 @@ The runtimes and the references between them are in [Documentation/19_runtimes.m
 | `portfolio` | 23 | 57 KB | turn a view into a position and price what it costs |
 | `allocation` | 10 | 43 KB | how much capital each strategy, sleeve or model deserves, from its return stream |
 | `finance` | 9 | 23 KB | what holding a book costs, and what a stream of cash is worth |
+| `equity` | 15 | 16 KB | which stocks, and why: factors, composites, whether a score predicted anything, and one company's fundamentals |
 | `derivatives` | 13 | 26 KB | what an option is worth and what holding it does to you |
 | `delta_one` | 18 | 46 KB | which instrument is the cheapest way to hold this exposure |
 | `microstructure` | 17 | 31 KB | what the market will charge you to trade |
@@ -124,7 +125,7 @@ print(f"VaR(95%): {var_historical(returns, 0.95):.4f}")
 | `data.temporal` | The temporal contract: what a source can say about *when* its facts became knowable, and whether a past decision can be reproduced from it | [15](Documentation/15_modeling.md#the-temporal-contract) |
 | `data.bundle` | Several frames plus the contract each was fetched under, validated as a unit | [15](Documentation/15_modeling.md#the-temporal-contract) |
 | `data.comparison` | Two providers, the same field: telling a missed unit conversion apart from a genuine definition difference | [01](Documentation/01_data_fetching.md) |
-| `agent` | The LLM surface across twelve runtimes, its dispatch, the handoff interconnect, and orchestration patterns | [07](Documentation/07_agent_tools.md), [09](Documentation/09_advanced_agent_tools.md), [13](Documentation/13_agent_orchestration.md), [19](Documentation/19_runtimes.md) |
+| `agent` | The LLM surface across thirteen runtimes, its dispatch, the handoff interconnect, and orchestration patterns | [07](Documentation/07_agent_tools.md), [09](Documentation/09_advanced_agent_tools.md), [13](Documentation/13_agent_orchestration.md), [19](Documentation/19_runtimes.md) |
 | `modeling` | A separate 38-tool runtime for building walk-forward-validated statistical models — from this library's own features or a feature matrix computed elsewhere and registered without copying it — plus lagged feature windows, model ensembles, error-and-calibration diagnostics, registry browsing, pre-flight spec validation, lifecycle promotion and drift monitoring | [15](Documentation/15_modeling.md), [29](Documentation/29_modeling_reference.md) |
 | `audit` | Content-addressed decision records, replay verification, and the `sqt` CLI | [10](Documentation/10_auditability.md) |
 | `agent.runtimes.data` | The `data` RUNTIME: fetch OHLCV, returns panels, tick tapes and quotes, build continuous futures, and publish them as `sqt://` references every other runtime reads | [26](Documentation/26_data.md) |
@@ -132,6 +133,7 @@ print(f"VaR(95%): {var_historical(returns, 0.95):.4f}")
 | `agent.runtimes.derivatives` | Option pricing, greeks, smile and term structure, parity, delta-hedge simulation | [21](Documentation/21_derivatives.md), [12](Documentation/12_options.md) |
 | `allocation` | Capital across return streams: aligning them, registered models as sleeves, allocating with bootstrap weight bands and an optional regime, a walk-forward test of the rule, choosing among rules as you go, Kelly leverage, risk overlays, capacity under impact, Brinson attribution, and time- and money-weighted book returns | [31](Documentation/31_allocation.md) |
 | `finance` | Positions in a base currency, their financing, margin, currency exposure, carry and FX forward hedge, and the time value of cash flows: NPV, every IRR, duration, cost of capital and DCF | [32](Documentation/32_finance.md) |
+| `equity` | Cross-sectional stock selection: price factors, relative strength, sector maps, cleaning and combining score panels with each name's contribution, factor IC and quantile spreads, Fama-MacBeth, event studies, and one company's statements, ratios, accounting scores and peers | [33](Documentation/33_equity.md) |
 | `agent.runtimes.microstructure` | Spreads measured from ticks, the bar-based estimators for when there is no tick feed, and depth-book statistics | [22](Documentation/22_microstructure.md) |
 | `agent.runtimes.feature_lab` | Feature profiling, drift, regime stability and permutation testing | [15](Documentation/15_modeling.md) |
 | `mcp` | The whole library over the Model Context Protocol, with category-gated tool exposure, `sqt://` resources and workflow prompts | [18](Documentation/18_mcp.md) |
@@ -278,7 +280,7 @@ The guides are grouped by subject on the [documentation page](Documentation/READ
 | [04_backtesting.md](Documentation/04_backtesting.md) | Vectorized engine, trade log, custom signals, grid search |
 | [05_portfolio.md](Documentation/05_portfolio.md) | Multi-asset metrics, correlation, optimization |
 | [06_screener.md](Documentation/06_screener.md) | Filter reference, large-universe screening, example screens |
-| [07_agent_tools.md](Documentation/07_agent_tools.md) | Core 14 LLM tools, the full 217-tool analysis registry, Pydantic models, end-to-end agent loop |
+| [07_agent_tools.md](Documentation/07_agent_tools.md) | Core 14 LLM tools, the full 232-tool analysis registry, Pydantic models, end-to-end agent loop |
 | [08_analysis.md](Documentation/08_analysis.md) | Multi-factor regression, cointegration, PCA, Hurst exponent (incl. C++ acceleration) |
 | [09_advanced_agent_tools.md](Documentation/09_advanced_agent_tools.md) | 35 advanced/supplementary/custom-signal/analytics/options/diagnostic tools: regime-adaptive (full-sample and leakage-free walk-forward), pair scanner, walk-forward, risk attribution, portfolio optimization, constrained optimization with shadow prices, factor and tail risk decomposition, position sizer, fundamentals, optimization, advanced indicators, rolling beta, extended risk, backtest diagnostics, true portfolio simulation, pair trade backtest, robustness diagnostics, capacity report, data quality report, compact backtest result, volatility estimators, correlation analysis, Monte Carlo simulation, stress test, liquidity metrics, GARCH volatility forecast, Kalman hedge ratio, EVT tail risk, option pricing/Greeks, implied volatility |
 | [10_auditability.md](Documentation/10_auditability.md) | Decision-record audit trail, replay verification (both tool registries), correlated logging, `sqt` CLI |
@@ -290,8 +292,8 @@ The guides are grouped by subject on the [documentation page](Documentation/READ
 | [16_performance.md](Documentation/16_performance.md) | Every measured C++ and Python-level performance figure, with methodology and the ports that did not pay off |
 | [17_correctness.md](Documentation/17_correctness.md) | The correctness audits and the backend-parity contract between the Python and C++ tiers |
 | [18_mcp.md](Documentation/18_mcp.md) | The MCP server: install, runtime and category scoping, the context budget, resources, prompts, and the audit trail over the protocol |
-| [19_runtimes.md](Documentation/19_runtimes.md) | The twelve parallel runtimes and why scoping is enforced at dispatch rather than advertised; the typed handoff references that carry bulk values between them; pre-flight tool validation |
-| [20_tool_index.md](Documentation/20_tool_index.md) | **Generated** index of all 266 tools by runtime, with the description the model sees and every argument name |
+| [19_runtimes.md](Documentation/19_runtimes.md) | The thirteen parallel runtimes and why scoping is enforced at dispatch rather than advertised; the typed handoff references that carry bulk values between them; pre-flight tool validation |
+| [20_tool_index.md](Documentation/20_tool_index.md) | **Generated** index of all 281 tools by runtime, with the description the model sees and every argument name |
 | [21_derivatives.md](Documentation/21_derivatives.md) | The derivatives runtime: second-order greeks, multi-leg payoffs, smile and term-structure fitting with arbitrage checks, put-call parity, delta-hedge simulation, revaluation grids |
 | [22_microstructure.md](Documentation/22_microstructure.md) | The microstructure runtime: spreads measured from ticks, and the eight bar-based estimators (Roll, Corwin-Schultz, Amihud, Kyle, order flow, VPIN, volume profile, implementation shortfall) for when there is no tick feed |
 | [23_inference.md](Documentation/23_inference.md) | Error bars and diagnostics: block bootstrap intervals, distribution comparison, normality and tail index, Sharpe stability, drawdown profile, seasonality, lead-lag, structural breaks |
@@ -304,6 +306,7 @@ The guides are grouped by subject on the [documentation page](Documentation/READ
 | [30_build_guide.md](Documentation/30_build_guide.md) | C++ extension build instructions (Windows / Linux / macOS) |
 | [31_allocation.md](Documentation/31_allocation.md) | The allocation runtime: return streams on one calendar, allocating across sleeves with how much of the split the sample chose, the walk-forward test of an allocation rule, Kelly leverage, volatility-target and CPPI overlays, the capacity curve, Brinson attribution and time- against money-weighted returns |
 | [32_finance.md](Documentation/32_finance.md) | The finance runtime: financing and borrow on positions, Reg T and FINRA 4210 margin and the margin runway under a stress path, currency exposure after hedges, carry, the FX forward by covered interest parity, and NPV, IRR, duration, cost of capital and DCF |
+| [33_equity.md](Documentation/33_equity.md) | The equity runtime: price factors, relative strength, sector maps, winsorizing, neutralizing and combining score panels, whether a score predicted forward returns (IC, quantiles, Fama-MacBeth), event studies, and one company's statements, 25 ratios, Piotroski/Altman/Beneish scores and peer comparison, each with what its universe, sector map and restated figures cannot promise |
 
 ## <img src="Documentation/assets/chip-12.svg" height="22" alt=""> Contributing
 
@@ -341,4 +344,4 @@ limitations under the License.
 
 ---
 
-<sub>Standard Quant Tools · by Karan Vora · Apache 2.0 · <a href="https://github.com/karanvora2599/Standard-Tools">github.com/karanvora2599/Standard-Tools</a></sub>
+<sub>Standard Quant Tools · by Karan Vora · Apache 2.0 · <a href="https://github.com/CarbonResearchLabs/Standard-Tools">github.com/CarbonResearchLabs/Standard-Tools</a></sub>

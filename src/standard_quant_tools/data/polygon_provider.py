@@ -572,6 +572,11 @@ _PIT_EVENT_TIME = "event_time"
 _PIT_AVAILABLE_TIME = "available_time"
 _PIT_PERIOD_COLUMNS = ("fiscal_year", "fiscal_period", "timeframe")
 
+#: The filing timeframes `get_point_in_time_records` can request. Each is a
+#: filing with its own `filing_date`; Polygon's `ttm` timeframe is computed
+#: from several and has no single date it became knowable, so it is not one.
+_PIT_TIMEFRAMES = ("quarterly", "annual")
+
 
 def _polygon_pages(
     path: str, params: Dict[str, Any], api_key: str
@@ -910,16 +915,24 @@ class PolygonProvider(DataProvider):
         fields: Sequence[str],
         start_date: str,
         end_date: str,
+        timeframes: Sequence[str] = ("quarterly",),
     ) -> pd.DataFrame:
         """
-        Quarterly filings for `symbols` whose period ends fall in
-        [start_date, end_date], one row per filing, stamped with the
-        filing date. See `DataProvider.get_point_in_time_records`.
+        Filings for `symbols` whose period ends fall in [start_date,
+        end_date], one row per filing, stamped with the filing date. See
+        `DataProvider.get_point_in_time_records`.
 
         Only `frame_kind='fundamentals'` is served: Polygon's financials
         endpoint is the one source here that dates each record's
         publication. `fields` are `<statement>.<key>` paths into a filing's
         `financials` object.
+
+        `timeframes` defaults to quarterly records alone, as this method
+        always served. Polygon's quarterly records carry no fourth quarter
+        -- it is filed only inside the 10-K -- so a trailing-twelve-month
+        flow asks for `("quarterly", "annual")` and derives Q4 as the year
+        less its first three quarters, available from the 10-K's filing
+        date. Each row's `timeframe` column says which request it answered.
         """
         if frame_kind != "fundamentals":
             raise NotImplementedError(
@@ -933,6 +946,16 @@ class PolygonProvider(DataProvider):
                 "get_point_in_time_records needs at least one field, e.g. "
                 "'income_statement.revenues'."
             )
+        if isinstance(timeframes, str):
+            timeframes = (timeframes,)
+        requested = list(dict.fromkeys(str(t) for t in timeframes))
+        unknown = [t for t in requested if t not in _PIT_TIMEFRAMES]
+        if not requested or unknown:
+            raise ValidationError(
+                f"get_point_in_time_records: timeframes {requested!r} must be "
+                f"drawn from {list(_PIT_TIMEFRAMES)}. Polygon's 'ttm' records "
+                "carry no filing of their own to date them by."
+            )
         start = _norm_date(start_date)
         end = _norm_date(end_date)
         frames: List[pd.DataFrame] = []
@@ -940,19 +963,23 @@ class PolygonProvider(DataProvider):
             entity = str(symbol).strip()
             if not entity:
                 raise InvalidSymbolError("Symbol cannot be empty.")
-            params = {
-                "ticker": entity.upper(),
-                "timeframe": "quarterly",
-                "period_of_report_date.gte": start,
-                "period_of_report_date.lte": end,
-                "limit": _FINANCIALS_PAGE,
-                "sort": "period_of_report_date",
-                "order": "asc",
-            }
-            results: List[Dict[str, Any]] = []
-            for page in _polygon_pages(_FINANCIALS_PATH, params, self._api_key):
-                results.extend(page.get("results") or [])
-            frames.append(_parse_financials_records(results, entity, list(fields)))
+            for timeframe in requested:
+                params = {
+                    "ticker": entity.upper(),
+                    "timeframe": timeframe,
+                    "period_of_report_date.gte": start,
+                    "period_of_report_date.lte": end,
+                    "limit": _FINANCIALS_PAGE,
+                    "sort": "period_of_report_date",
+                    "order": "asc",
+                }
+                results: List[Dict[str, Any]] = []
+                for page in _polygon_pages(_FINANCIALS_PATH, params, self._api_key):
+                    results.extend(page.get("results") or [])
+                frame = _parse_financials_records(results, entity, list(fields))
+                # The record's own label, else the request it answered.
+                frame["timeframe"] = frame["timeframe"].fillna(timeframe)
+                frames.append(frame)
         dropped = sum(
             f.attrs.get("n_dropped_without_available_time", 0) for f in frames
         )

@@ -379,14 +379,14 @@ class TestTheCatalogNamesTheRecordSet:
     point-in-time features existed and `list_features` dropped both, so
     the one thing an agent could not learn from the catalog was that
     `fundamental.*` reads a record set a bars-only provider does not
-    serve. Exactly three features declare them, and the null case is every
+    serve. Exactly ten features declare them, and the null case is every
     other entry.
     """
 
     def test_the_fundamentals_name_their_frame_and_fields(self):
         catalog = list_features(ListFeaturesInput()).features
         fundamentals = [e for e in catalog if e.id.startswith("fundamental.")]
-        assert len(fundamentals) == 3
+        assert len(fundamentals) == 10
         for entry in fundamentals:
             assert entry.frame_kind == "fundamentals"
             assert entry.fields

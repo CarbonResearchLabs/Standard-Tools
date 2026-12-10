@@ -6,7 +6,7 @@ project, so the process is intentionally lightweight.
 ## Getting Set Up
 
 ```bash
-git clone https://github.com/karanvora2599/Standard-Tools.git
+git clone https://github.com/CarbonResearchLabs/Standard-Tools.git
 cd Standard-Tools
 pip install -e ".[test,dev]"
 ```
@@ -169,7 +169,7 @@ counts as one.
 
 ## Reporting Bugs
 
-Open a [GitHub issue](https://github.com/karanvora2599/Standard-Tools/issues)
+Open a [GitHub issue](https://github.com/CarbonResearchLabs/Standard-Tools/issues)
 with:
 - A minimal reproduction (ideally a short script against synthetic data,
   not a specific ticker/date range that depends on live market data).

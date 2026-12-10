@@ -60,6 +60,7 @@ from .bar_hygiene import (
 )
 from .base import DataProvider, FinancialRatios, TickerInfo
 from .metadata import DataSetMetadata
+from .statements import FinancialStatements, StatementPeriod
 
 _VALID_INTERVALS = frozenset(
     (
@@ -680,6 +681,256 @@ def _not_found(message: str, errors: list) -> str:
     )
 
 
+# ── Financial statements: Yahoo's row labels onto the canonical items ────
+#
+# One table, by statement, in order of preference: the first label with a
+# value for a period wins, so a fallback fills only the periods the
+# preferred line leaves empty. A label is matched with its spaces and case
+# removed, so yfinance's titled labels ("Total Revenue", what
+# `ticker.income_stmt` serves) and its raw keys ("TotalRevenue", what
+# `get_income_stmt(pretty=False)` serves) both map.
+#
+# `net_income` is Yahoo's "Net Income" -- the bottom line attributable to
+# the company, the 10-K's "net income" and the figure other providers
+# report under that name -- with "Net Income Common Stockholders" (after
+# preferred dividends) only as a fallback. The two differ only for a
+# company with preferred stock, and a score comparing providers must read
+# the same line from each.
+_YAHOO_STATEMENT_LABELS: "dict[str, dict[str, tuple]]" = {
+    "income": {
+        "revenue": ("Total Revenue",),
+        "cost_of_revenue": ("Cost Of Revenue",),
+        "gross_profit": ("Gross Profit",),
+        "sga_expense": ("Selling General And Administration",),
+        "research_and_development": ("Research And Development",),
+        "operating_income": ("Operating Income",),
+        "ebit": ("EBIT",),
+        "ebitda": ("EBITDA",),
+        "interest_expense": ("Interest Expense",),
+        "pretax_income": ("Pretax Income",),
+        "income_tax": ("Tax Provision",),
+        "net_income": ("Net Income", "Net Income Common Stockholders"),
+        "eps_diluted": ("Diluted EPS",),
+        "shares_diluted": ("Diluted Average Shares",),
+    },
+    "balance": {
+        "total_assets": ("Total Assets",),
+        "current_assets": ("Current Assets",),
+        "cash_and_equivalents": ("Cash And Cash Equivalents",),
+        "receivables": ("Accounts Receivable", "Receivables"),
+        "inventory": ("Inventory",),
+        "ppe_net": ("Net PPE",),
+        "total_liabilities": ("Total Liabilities Net Minority Interest",),
+        "current_liabilities": ("Current Liabilities",),
+        "long_term_debt": ("Long Term Debt",),
+        "total_debt": ("Total Debt",),
+        "total_equity": ("Stockholders Equity",),
+        "retained_earnings": ("Retained Earnings",),
+        "shares_outstanding": ("Ordinary Shares Number",),
+    },
+    "cash_flow": {
+        "operating_cash_flow": ("Operating Cash Flow",),
+        "capital_expenditure": ("Capital Expenditure",),
+        "free_cash_flow": ("Free Cash Flow",),
+        "depreciation_amortization": ("Depreciation And Amortization",),
+        "dividends_paid": ("Cash Dividends Paid",),
+        "share_repurchases": ("Repurchase Of Capital Stock",),
+        "share_issuance": ("Issuance Of Capital Stock",),
+    },
+}
+
+#: The canonical outflows Yahoo presents with the cash-flow statement's sign
+#: (money out negative), negated when mapped. `interest_expense`, the
+#: fourth of `POSITIVE_OUTFLOWS`, Yahoo already presents as a positive
+#: expense, so it passes through.
+_YAHOO_PRESENTED_NEGATIVE = frozenset(
+    {"capital_expenditure", "dividends_paid", "share_repurchases"}
+)
+#: The ticker attributes each statement is read from, by frequency.
+_YAHOO_STATEMENT_ATTRIBUTES = {
+    "annual": {
+        "income": "income_stmt",
+        "balance": "balance_sheet",
+        "cash_flow": "cashflow",
+    },
+    "quarterly": {
+        "income": "quarterly_income_stmt",
+        "balance": "quarterly_balance_sheet",
+        "cash_flow": "quarterly_cashflow",
+    },
+}
+
+_NOT_POINT_IN_TIME = (
+    "Not point in time: these are Yahoo's latest restated figures for each "
+    "period, with no filing date. A period's numbers were not knowable at "
+    "its period end, and a later restatement is read into the past; do not "
+    "place them on a timeline without a filing lag."
+)
+
+
+def _label_key(label: object) -> str:
+    """A row label with its spaces, punctuation and case removed."""
+    return re.sub(r"[^a-z0-9]", "", str(label).lower())
+
+
+def _period_end(column: object) -> Optional[pd.Timestamp]:
+    """A statement column as a naive period-end date, or None."""
+    try:
+        stamp = pd.Timestamp(column)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(stamp):
+        return None
+    if stamp.tzinfo is not None:
+        stamp = stamp.tz_localize(None)
+    return stamp.normalize()
+
+
+def _is_frame(value: object) -> bool:
+    return isinstance(value, pd.DataFrame) and not value.empty
+
+
+def _map_yahoo_statements(frames: dict) -> tuple:
+    """
+    ({period_end: {item: value}}, unmapped labels) from Yahoo's three
+    statement frames (rows labels, columns period ends). Only finite values
+    are kept: a NaN cell is an absent item, never zero.
+    """
+    import math
+
+    periods: "dict[pd.Timestamp, dict]" = {}
+    unmapped: "dict[str, None]" = {}
+    for kind, frame in frames.items():
+        if not _is_frame(frame):
+            continue
+        table = _YAHOO_STATEMENT_LABELS[kind]
+        known = {_label_key(label) for labels in table.values() for label in labels}
+        rows: "dict[str, dict]" = {}
+        for position, label in enumerate(frame.index):
+            key = _label_key(label)
+            if key not in known:
+                unmapped[str(label)] = None
+                continue
+            if key in rows:
+                continue  # a repeated label: the first one Yahoo lists
+            values = pd.to_numeric(frame.iloc[position], errors="coerce")
+            cells = {}
+            for column, value in zip(frame.columns, values):
+                end = _period_end(column)
+                if end is not None and value is not None and math.isfinite(value):
+                    cells[end] = float(value)
+            rows[key] = cells
+        for column in frame.columns:
+            end = _period_end(column)
+            if end is None:
+                continue
+            items = periods.setdefault(end, {})
+            for item, labels in table.items():
+                for label in labels:
+                    value = rows.get(_label_key(label), {}).get(end)
+                    if value is not None:
+                        if item in _YAHOO_PRESENTED_NEGATIVE:
+                            value = 0.0 - value
+                        items[item] = value
+                        break
+    return periods, sorted(unmapped)
+
+
+def _derive_missing(periods: "dict[pd.Timestamp, dict]") -> list:
+    """Gross profit and free cash flow, where Yahoo served neither line but
+    both inputs, filled in; a warning per derivation."""
+    derivations = (
+        ("gross_profit", "revenue", "cost_of_revenue", "Gross Profit"),
+        (
+            "free_cash_flow",
+            "operating_cash_flow",
+            "capital_expenditure",
+            "Free Cash Flow",
+        ),
+    )
+    warnings_out = []
+    for item, minuend, subtrahend, label in derivations:
+        derived = []
+        for end in sorted(periods):
+            items = periods[end]
+            if item in items or minuend not in items or subtrahend not in items:
+                continue
+            items[item] = items[minuend] - items[subtrahend]
+            derived.append(end.strftime("%Y-%m-%d"))
+        if derived:
+            warnings_out.append(
+                f"{item} derived as {minuend} - {subtrahend} for "
+                f"{', '.join(derived)}: Yahoo served no {label!r} line there."
+            )
+    return warnings_out
+
+
+def _vendor_failures(record: _YahooRequests) -> list:
+    """The requests in `record` that got no answer from Yahoo -- a transport
+    error, a non-JSON page, a timeout, a rate limit or a 5xx -- as (status,
+    text). yfinance's statement and dividend readers swallow these into an
+    empty frame."""
+    return [
+        (status, text)
+        for status, text in record.failures()
+        if status is None or _is_vendor_status(status)
+    ]
+
+
+def _optional_date(value: object, name: str) -> Optional[pd.Timestamp]:
+    if value is None:
+        return None
+    try:
+        stamp = pd.Timestamp(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{name}={value!r} is not a date.") from exc
+    if pd.isna(stamp):
+        raise ValidationError(f"{name}={value!r} is not a date.")
+    if stamp.tzinfo is not None:
+        stamp = stamp.tz_localize(None)
+    return stamp
+
+
+def _naive_dates(index: pd.Index) -> pd.DatetimeIndex:
+    """`index` as naive local dates (Yahoo stamps actions in the exchange's
+    zone; the date there is the one that means something)."""
+    stamps = pd.DatetimeIndex(pd.to_datetime(index))
+    if stamps.tz is not None:
+        stamps = stamps.tz_localize(None)
+    return stamps
+
+
+def _number(value: object) -> Optional[float]:
+    """
+    A cell as a plain float, or None when it is not a finite number.
+
+    The finiteness test is the shared one (`agent.runtimes._json_safe`),
+    imported here rather than at the top because importing the agent
+    package loads this module. The coercion stays local: the shared helper
+    passes a non-number through by design, and a Yahoo cell may be a string.
+    """
+    from standard_quant_tools.agent.runtimes._json_safe import finite_or_none
+
+    number = pd.to_numeric(pd.Series([value], dtype=object), errors="coerce")[0]
+    number = finite_or_none(float(number)) if pd.notna(number) else None
+    return None if number is None else float(number)
+
+
+def _vendor_unavailable(
+    symbol: str, what: str, exc: "_YahooUnreachable"
+) -> VendorUnavailableError:
+    return VendorUnavailableError(
+        f"Yahoo Finance failed on its side for {symbol!r} ({what}) on all "
+        f"{_ATTEMPTS} attempts: {exc} This is a network or service failure, "
+        "not an answer about the symbol -- it does not mean the symbol is "
+        f"wrong or has no {what}. Asking again later may succeed, or ask "
+        "another provider (source=...).",
+        status=exc.status,
+        dataset=None,
+        original_exception=exc,
+    )
+
+
 class YFinanceProvider(DataProvider):
 
     SUPPORTED_INTERVALS = _VALID_INTERVALS
@@ -1106,3 +1357,300 @@ class YFinanceProvider(DataProvider):
             return ratios
         except Exception as e:
             raise APIError(f"{failed}: {e}") from e
+
+    # ── statements, corporate actions, earnings dates ────────────────────
+
+    @retry(times=_ATTEMPTS, delay=1)
+    def _ticker_attempts(self, symbol: str, what: str, read) -> tuple:
+        """
+        `read(yf.Ticker(symbol))` and the requests Yahoo refused or did not
+        answer, as (status, text).
+
+        yfinance's statement and dividend readers catch their own request
+        errors and return an empty frame, so a failure is read from its data
+        layer as well as from what is raised: any request that got no answer
+        from Yahoo raises `_YahooUnreachable`, which the retry layer asks
+        again, even when the other requests of the read did answer -- a
+        cash-flow statement lost to a 503 is not a company without one.
+        """
+        record = _YahooRequests()
+        with _recording(record):
+            try:
+                value = read(yf.Ticker(symbol))
+            except Exception as exc:  # noqa: BLE001 - sorted below
+                failure = _yahoo_failure(exc, record)
+                if failure is not None:
+                    cause, status = failure
+                    _forget_memoized_answers(record)
+                    raise _YahooUnreachable(
+                        f"yfinance could not get an answer from Yahoo for "
+                        f"'{symbol}': {cause}.",
+                        status=status,
+                    ) from exc
+                if isinstance(exc, _yahoo_answer_types()) or (_http_status(exc) == 404):
+                    raise DataNotFoundError(
+                        _not_found(
+                            f"No {what} found for '{symbol}'. (Yahoo: {exc})",
+                            record.failures()[:1],
+                        )
+                    ) from exc
+                raise APIError(
+                    f"Error fetching {what} for '{symbol}' from yfinance: {exc}"
+                ) from exc
+        unanswered = _vendor_failures(record)
+        if unanswered:
+            status, text = unanswered[0]
+            _forget_memoized_answers(record)
+            raise _YahooUnreachable(
+                f"yfinance could not get an answer from Yahoo for '{symbol}': "
+                f"a request could not reach Yahoo ({text}), and yfinance "
+                "returned what was left.",
+                status=status,
+            )
+        return value, record.failures()
+
+    def _ticker_read(self, symbol: str, what: str, read) -> tuple:
+        """`_ticker_attempts` after the retry layer, with a failure to reach
+        Yahoo named as the vendor's."""
+        if not symbol or not isinstance(symbol, str):
+            raise InvalidSymbolError(f"Invalid symbol: {symbol!r}")
+        try:
+            return self._ticker_attempts(symbol, what, read)
+        except _YahooUnreachable as exc:
+            raise _vendor_unavailable(symbol, what, exc) from exc
+
+    def get_financial_statements(
+        self, symbol: str, frequency: str = "annual"
+    ) -> FinancialStatements:
+        """
+        Yahoo's income statement, balance sheet and cash flow, merged by
+        period end and mapped onto `data.statements.LINE_ITEMS` through
+        `_YAHOO_STATEMENT_LABELS`.
+
+        Yahoo serves about four annual or five quarterly periods. The set is
+        NOT point in time (`point_in_time=False`, `filed=None`): the figures
+        are Yahoo's latest restated values. Capital expenditure, dividends
+        paid and repurchases are stored as positive amounts spent. Gross
+        profit and free cash flow are derived only for a period where Yahoo
+        served no such line but both inputs, and each derivation is named in
+        `warnings`. Labels the table does not map are listed in `unmapped`.
+
+        Raises:
+            ValidationError: `frequency` is not "annual" or "quarterly".
+            DataNotFoundError: Yahoo has no statements for the symbol.
+            VendorUnavailableError: Yahoo could not be reached.
+        """
+        if frequency not in _YAHOO_STATEMENT_ATTRIBUTES:
+            raise ValidationError(
+                f"frequency={frequency!r} is not supported. Valid: "
+                f"{sorted(_YAHOO_STATEMENT_ATTRIBUTES)}"
+            )
+        attributes = _YAHOO_STATEMENT_ATTRIBUTES[frequency]
+        what = f"{frequency} financial statements"
+
+        def read(ticker) -> dict:
+            return {kind: getattr(ticker, name) for kind, name in attributes.items()}
+
+        frames, refused = self._ticker_read(symbol, what, read)
+        missing = [kind for kind, frame in frames.items() if not _is_frame(frame)]
+        if len(missing) == len(frames):
+            raise DataNotFoundError(
+                _not_found(f"No {what} found for '{symbol}'.", refused[:1])
+            )
+        periods, unmapped = _map_yahoo_statements(frames)
+        notes = [_NOT_POINT_IN_TIME]
+        notes += _derive_missing(periods)
+        if missing:
+            notes.append(
+                f"Yahoo served no {', '.join(missing)} statement for '{symbol}'; "
+                "its items are absent from every period."
+            )
+        kept = {end: items for end, items in periods.items() if items}
+        if not kept:
+            raise DataNotFoundError(
+                f"No {what} found for '{symbol}': Yahoo's statements hold no "
+                "line this provider maps."
+            )
+        currency = None
+        try:
+            info = yf.Ticker(symbol).info or {}
+            currency = info.get("financialCurrency") or None
+        except Exception as exc:  # noqa: BLE001 - the figures stand without it
+            logger.debug("[yfinance:%s] currency not read: %s", symbol, exc)
+        if currency is None:
+            notes.append(
+                "Reporting currency unknown: Yahoo's info carried no "
+                "financialCurrency."
+            )
+        return FinancialStatements(
+            symbol=symbol,
+            frequency=frequency,  # type: ignore[arg-type]
+            source="yfinance",
+            point_in_time=False,
+            periods=[
+                StatementPeriod(
+                    period_end=end.strftime("%Y-%m-%d"), items=kept[end], filed=None
+                )
+                for end in sorted(kept)
+            ],
+            currency=currency,
+            unmapped=unmapped,
+            warnings=notes,
+        )
+
+    def get_corporate_actions(
+        self,
+        symbol: str,
+        start: Optional[Union[str, datetime]] = None,
+        end: Optional[Union[str, datetime]] = None,
+    ) -> dict:
+        """
+        Yahoo's dividends and splits, oldest first, between `start` and
+        `end` inclusive (either open when None).
+
+        A dividend's date is its ex-date and its amount is per share as
+        Yahoo holds it now, adjusted for later splits; a split's ratio is
+        new shares per old (4.0 for a 4-for-1). An empty list is Yahoo's
+        answer that there were none in the window.
+
+        Raises:
+            ValidationError: `start` or `end` is not a date, or start > end.
+            DataNotFoundError: Yahoo does not know the symbol.
+            VendorUnavailableError: Yahoo could not be reached.
+        """
+        begin = _optional_date(start, "start")
+        stop = _optional_date(end, "end")
+        if begin is not None and stop is not None and begin > stop:
+            raise ValidationError(f"start={start!r} is after end={end!r}.")
+
+        def read(ticker) -> tuple:
+            actions = ticker.actions
+            if isinstance(actions, pd.DataFrame) and {
+                "Dividends",
+                "Stock Splits",
+            } <= set(actions.columns):
+                return actions["Dividends"], actions["Stock Splits"]
+            return ticker.dividends, ticker.splits
+
+        (dividends, splits), refused = self._ticker_read(
+            symbol, "corporate actions", read
+        )
+        if any(status == 404 for status, _ in refused):
+            raise DataNotFoundError(
+                _not_found(f"No corporate actions found for '{symbol}'.", refused)
+            )
+
+        def events(series: object, field: str) -> list:
+            if not isinstance(series, pd.Series) or series.empty:
+                return []
+            values = pd.to_numeric(series, errors="coerce")
+            dates = _naive_dates(series.index)
+            out = []
+            for date, value in sorted(zip(dates, values), key=lambda pair: pair[0]):
+                number = _number(value)
+                if number is None or number == 0.0:
+                    continue  # yfinance's actions frame fills non-events with 0
+                if begin is not None and date < begin.normalize():
+                    continue
+                if stop is not None and date > stop:
+                    continue
+                out.append({"date": date.strftime("%Y-%m-%d"), field: number})
+            return out
+
+        result = {
+            "dividends": events(dividends, "amount"),
+            "splits": events(splits, "ratio"),
+            "warnings": [
+                "Dividend dates are ex-dates; amounts are per share as Yahoo "
+                "holds them now, adjusted for every later split, so an amount "
+                "before a split is not the cash paid per share held then.",
+                "Split ratios are new shares per old share (4.0 is 4-for-1).",
+            ],
+        }
+        if not result["dividends"] and not result["splits"]:
+            result["warnings"].append(
+                f"Yahoo holds no dividends or splits for '{symbol}' in the "
+                "window requested."
+            )
+        return result
+
+    def get_earnings_dates(self, symbol: str, limit: int = 12) -> dict:
+        """
+        Yahoo's earnings announcements, past and scheduled, oldest first:
+        at most `limit` (1 to 100, Yahoo's cap).
+
+        Each event's `date` is the announcement as Yahoo stamps it, in the
+        exchange's zone; whether it fell before or after the session is not
+        normalized. `eps_estimate` is the consensus as Yahoo stores it NOW,
+        not the consensus on the day; `surprise_pct` is in percent (5.0 is
+        5%). A scheduled event has no `eps_reported`.
+
+        Raises:
+            ValidationError: `limit` is not an integer from 1 to 100.
+            DataNotFoundError: Yahoo has no earnings dates for the symbol.
+            VendorUnavailableError: Yahoo could not be reached.
+        """
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not (1 <= limit <= 100)
+        ):
+            raise ValidationError(
+                f"limit={limit!r} must be an integer from 1 to 100 (Yahoo's cap)."
+            )
+
+        def read(ticker):
+            reader = getattr(ticker, "get_earnings_dates", None)
+            if callable(reader):
+                return reader(limit=limit)
+            return ticker.earnings_dates
+
+        frame, refused = self._ticker_read(symbol, "earnings dates", read)
+        if not _is_frame(frame):
+            raise DataNotFoundError(
+                _not_found(f"No earnings dates found for '{symbol}'.", refused[:1])
+            )
+        columns = {_label_key(column): column for column in frame.columns}
+        notes = [
+            "eps_estimate is the consensus as Yahoo stores it now, not the "
+            "point-in-time consensus before the announcement.",
+            "date is the announcement as Yahoo stamps it; whether it fell "
+            "before or after the session is not normalized, so the first "
+            "session that could trade on it is not read from the date alone.",
+            "surprise_pct is in percent (5.0 is 5%).",
+        ]
+        if "eventtype" in columns:
+            kinds = frame[columns["eventtype"]].astype(str)
+            earnings = kinds.str.lower().isin({"earnings", "2"})
+            dropped = int((~earnings).sum())
+            if dropped:
+                notes.append(
+                    f"{dropped} non-earnings event(s) Yahoo lists (calls, "
+                    "meetings) left out."
+                )
+            frame = frame[earnings.to_numpy()]
+
+        def column(*names: str):
+            for name in names:
+                if name in columns:
+                    return frame[columns[name]]
+            return pd.Series([None] * len(frame), index=frame.index)
+
+        estimate = column("epsestimate")
+        reported = column("reportedeps", "epsactual")
+        surprise = column("surprise", "surprisepct")
+        stamps = pd.DatetimeIndex(pd.to_datetime(frame.index))
+        events = [
+            {
+                "date": stamp.isoformat(),
+                "eps_estimate": _number(e),
+                "eps_reported": _number(r),
+                "surprise_pct": _number(s),
+            }
+            for stamp, e, r, s in zip(stamps, estimate, reported, surprise)
+            if pd.notna(stamp)
+        ]
+        events.sort(key=lambda event: pd.Timestamp(event["date"]))
+        if not events:
+            raise DataNotFoundError(f"No earnings dates found for '{symbol}'.")
+        return {"events": events[-limit:], "warnings": notes}

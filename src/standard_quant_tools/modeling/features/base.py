@@ -115,9 +115,27 @@ class FeatureDefinition(BaseModel):
     #: `max_staleness_days`, the oldest record a panel row may still read.
     frame_kind: Optional[str] = None
     fields: List[str] = Field(default_factory=list)
+    #: POINT_IN_TIME scope only: the filing timeframes the transform reads
+    #: beyond the source's default quarterly records. A trailing-twelve-
+    #: month flow declares `["quarterly", "annual"]`, because the fourth
+    #: quarter is filed only inside the annual report and is derived from
+    #: it. Empty means quarterly records only, and the builder hands such a
+    #: feature no annual row even when another feature asked for them.
+    record_timeframes: List[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _point_in_time_fields_agree_with_scope(self) -> "FeatureDefinition":
+        unknown = sorted(set(self.record_timeframes) - {"quarterly", "annual"})
+        if unknown:
+            raise ValueError(
+                f"feature {self.id!r}: record_timeframes {unknown} are not "
+                "filing timeframes; use 'quarterly' and/or 'annual'."
+            )
+        if self.record_timeframes and self.scope != FeatureScope.POINT_IN_TIME:
+            raise ValueError(
+                f"feature {self.id!r}: record_timeframes is read for "
+                "scope=POINT_IN_TIME only."
+            )
         if self.scope == FeatureScope.POINT_IN_TIME:
             if not self.frame_kind or not self.fields:
                 raise ValueError(

@@ -100,6 +100,7 @@ RUNTIME_CATEGORIES: Dict[str, Tuple[str, ...]] = {
     "delta_one": ("delta_one",),
     "allocation": ("allocation",),
     "finance": ("finance",),
+    "equity": ("stock_selection", "fundamentals"),
 }
 
 #: category -> the ONE runtime that owns it. Derived, never written out,
@@ -149,6 +150,7 @@ RUNTIME_LABELS: Dict[str, str] = {
     "microstructure": "Microstructure",
     "allocation": "Capital Allocation",
     "finance": "Finance",
+    "equity": "Equity Selection",
     "modeling": "Modeling",
     "feature_lab": "Feature Lab",
 }
@@ -231,6 +233,16 @@ RUNTIME_DESCRIPTIONS: Dict[str, str] = {
         "it, and NPV, IRR, duration, a cost of capital and a discounted "
         "valuation. Every rate, FX rate and day count is the caller's; "
         "nothing is fetched."
+    ),
+    "equity": (
+        "Which stocks, and why: price factors and relative strength per "
+        "date, a sector map, cleaning and combining score panels with each "
+        "name's contribution, whether a score predicted forward returns "
+        "(IC, quantile spreads, Fama-MacBeth), and event studies; and per "
+        "company, its statements, 25 fundamental ratios, accounting-quality "
+        "scores, a peer comparison, corporate actions, earnings dates and a "
+        "one-page tearsheet. Fundamentals are today's restated figures, not "
+        "point-in-time. Does not build portfolios or run backtests."
     ),
     "modeling": (
         "Build, validate and score a statistical model from this library's "

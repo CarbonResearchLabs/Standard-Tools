@@ -288,7 +288,7 @@ fixtures, with the unchanged baselines as the null case.
 **Inputs are synthesized from the schema**, not hand-written. A hand-written
 fixture list covers the tools that existed when it was written — which makes
 the newest tools, where the bugs are, precisely the ones never fuzzed. All
-266 tools get a valid baseline and ten mutation families per numeric
+281 tools get a valid baseline and ten mutation families per numeric
 argument: empty, single-element, all-identical, all-zero, NaN, infinity,
 1e300, 1e-300, negated, truncated.
 
@@ -303,7 +303,7 @@ six modeling tools. The floor guard that was supposed to notice asked for
 tools of headroom for the gap to grow in.
 
 `EXPECTED_UNSYNTHESIZABLE` declares every absence with its reason, and is at
-present EMPTY -- every one of the 266 tools is synthesizable, so every
+present EMPTY -- every one of the 281 tools is synthesizable, so every
 one is fuzzed. Two guards hold it that way: an undeclared gap fails, and a declared gap
 that has since been fixed also fails, so the list cannot become a place
 exemptions accumulate. The floor is expressed against the live surface

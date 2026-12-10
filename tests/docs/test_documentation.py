@@ -306,6 +306,7 @@ class TestCountsInProseAreReal:
         "28_delta_one.md": "delta_one",
         "31_allocation.md": "allocation",
         "32_finance.md": "finance",
+        "33_equity.md": "equity",
     }
 
     #: Enough to name any runtime this library will plausibly have. A count

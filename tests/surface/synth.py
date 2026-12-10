@@ -605,6 +605,13 @@ def _value(annotation: Any, info: Any, name: str, length: int, salt: int = 0) ->
             # how every modeling spec carries estimator parameters. An
             # empty mapping is the valid "use the defaults" case.
             return _mapping_for(name)
+        if value_type is str:
+            # A label per key: a ticker -> sector map, or a name -> reference
+            # map. Two labels, so a grouping has groups of more than one
+            # name; a reference made of a label names nothing and is
+            # refused, which the published baseline then replaces.
+            labels = ("Technology", "Energy")
+            return {k: labels[index % 2] for index, k in enumerate(keys)}
         raise Unsynthesizable(f"{name}: dict of {value_type!r}")
 
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):

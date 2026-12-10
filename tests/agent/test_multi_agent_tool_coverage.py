@@ -158,6 +158,8 @@ class TestWorkerToolCoverage:
             "portfolio_risk",
             "allocation",
             "finance",
+            "stock_selection",
+            "fundamentals",
             "discovery",
             "provenance",
             "microstructure",

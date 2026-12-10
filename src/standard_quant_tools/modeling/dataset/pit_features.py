@@ -28,6 +28,7 @@ provider's `unknown` revisions encoding is waiting on.
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
@@ -37,6 +38,7 @@ from standard_quant_tools.error import ValidationError
 
 from ..assets import fetch_plan
 from ..features.base import FeatureContext, FeatureDefinition, FeatureScope
+from ..features.ttm import is_annual
 from .point_in_time import (
     AVAILABLE_TIME,
     ENTITY,
@@ -58,6 +60,130 @@ RECORD_HISTORY_DAYS = 400
 #: One requested point-in-time feature: its spec, definition and resolved
 #: parameters.
 PitRequest = Tuple[Any, FeatureDefinition, Dict[str, Any]]
+
+
+class EventPanelRecords:
+    """
+    A registered `event_panel` standing in for the provider as the source
+    of point-in-time records.
+
+    `register_external_dataset(kind="event_panel")` checks a file carries
+    `event_time` and `available_time`; this is what lets a dataset build
+    read fundamentals from one. It answers the two questions the builder
+    asks a provider -- the temporal contract, and the records -- so the
+    records go through the SAME gate, the same `validate_pit_frame`
+    refusal of a row available before its period ended, the same
+    transforms and the same as-of join as a provider's. Nothing about the
+    join is reimplemented here.
+
+    What the file must carry: `entity` (the universe's symbols or keys),
+    `event_time`, `available_time`, every field a requested feature reads
+    as a column under its `<statement>.<key>` name, and `fiscal_year` /
+    `fiscal_period` ('Q1'..'Q4', 'FY' for an annual row) for a feature
+    that compares or sums filings. A `timeframe` column is optional.
+
+    The contract says `revisions="unknown"`: whether the file keeps a
+    restated value as a second row is a fact about whoever wrote it, and
+    the builder's `observed_revisions` note reports what it actually holds.
+    The file is read whole, through `handoff.resolve_frame`'s row ceiling.
+    """
+
+    def __init__(self, ref: str, *, purpose: str = "build_model_dataset") -> None:
+        # Lazy: the runtime's handoff layer imports the modeling package.
+        from standard_quant_tools.agent.runtimes import handoff
+        from standard_quant_tools.data.external import ExternalDataset
+
+        self.ref = str(ref)
+        self._purpose = purpose
+        try:
+            handle = handoff.resolve(self.ref, expect="event_panel")
+        except Exception as exc:  # noqa: BLE001 -- one refusal, by name
+            raise ValidationError(
+                f"{purpose}: pit_source {self.ref!r} could not be resolved as "
+                f"an 'event_panel' reference -- {exc} register_external_dataset "
+                "with kind='event_panel' mints one."
+            ) from exc
+        if isinstance(handle, ExternalDataset):
+            self.columns = tuple(str(c) for c in handle.columns)
+        elif isinstance(handle, pd.DataFrame):
+            self.columns = tuple(str(c) for c in handle.columns)
+        else:
+            raise ValidationError(
+                f"{purpose}: pit_source {self.ref!r} resolved to a "
+                f"{type(handle).__name__}, not a table of records."
+            )
+        if ENTITY not in self.columns:
+            raise ValidationError(
+                f"{purpose}: pit_source {self.ref!r} has no {ENTITY!r} column. "
+                "A point-in-time feature is joined per entity, so its records "
+                "must say which entity each row is about."
+            )
+
+    def require_fields(self, requests: Sequence["PitRequest"]) -> None:
+        """Refuse, before any bar is fetched, a feature whose fields the
+        file does not carry."""
+        missing: Dict[str, List[str]] = {}
+        for spec, definition, _params in requests:
+            absent = [f for f in definition.fields if f not in self.columns]
+            if absent:
+                missing[spec.output_name] = absent
+        if missing:
+            raise ValidationError(
+                f"{self._purpose}: pit_source {self.ref!r} carries no column(s) "
+                f"for {missing}. Each field is read under its "
+                "'<statement>.<key>' name, e.g. 'income_statement.revenues'."
+            )
+
+    def get_temporal_contract(self, frame_kind: str = "bars") -> TemporalContract:
+        return TemporalContract(
+            source=f"event_panel:{self.ref}",
+            frame_kind=frame_kind,
+            has_event_time=True,
+            has_available_time=True,
+            entity_scoped=True,
+            revisions="unknown",
+            notes=[
+                "Records read from a registered event_panel. Registration "
+                "checked that `event_time` and `available_time` are present; "
+                "every row is checked again before the join, and a row "
+                "available before its period ended is refused."
+            ],
+        )
+
+    def get_point_in_time_records(
+        self,
+        symbols: Sequence[str],
+        frame_kind: str,
+        fields: Sequence[str],
+        start_date: str,
+        end_date: str,
+        timeframes: Optional[Sequence[str]] = None,
+    ) -> pd.DataFrame:
+        """The file's rows for `symbols` whose period ends fall in
+        [start_date, end_date]. `timeframes` is accepted and ignored: the
+        file holds whatever rows its author wrote, annual ones included."""
+        from standard_quant_tools.agent.runtimes import handoff
+
+        frame = handoff.resolve_frame(
+            self.ref,
+            expect="event_panel",
+            who=self._purpose,
+            produced_by="register_external_dataset with kind='event_panel' "
+            "mints one.",
+        )
+        frame = validate_pit_frame(frame, name=f"pit_source {self.ref!r}")
+        wanted = {str(s) for s in symbols}
+        keep = frame[ENTITY].astype(str).isin(wanted)
+        start, end = pd.Timestamp(start_date), pd.Timestamp(end_date)
+        event = frame[EVENT_TIME]
+        if getattr(event.dtype, "tz", None) is not None:
+            event = event.dt.tz_convert("UTC").dt.tz_localize(None)
+        keep &= (event >= start) & (event <= end)
+        out = frame.loc[keep].copy()
+        out[ENTITY] = out[ENTITY].astype(str)
+        return out.sort_values([AVAILABLE_TIME, ENTITY], kind="stable").reset_index(
+            drop=True
+        )
 
 
 def point_in_time_requests(
@@ -113,6 +239,22 @@ def gate_point_in_time(
     return contracts
 
 
+def _takes_timeframes(provider: Any) -> bool:
+    """Whether the provider's record method accepts `timeframes`: a
+    parameter of that name or a `**kwargs`. The base class's signature
+    does not, and a provider written against it is called as before."""
+    try:
+        parameters = inspect.signature(
+            provider.get_point_in_time_records
+        ).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == "timeframes" or p.kind is inspect.Parameter.VAR_KEYWORD
+        for p in parameters
+    )
+
+
 def _fetch_records(
     provider: Any,
     frame_kind: str,
@@ -121,10 +263,12 @@ def _fetch_records(
     start: str,
     end: str,
     purpose: str,
+    timeframes: Optional[List[str]] = None,
 ) -> pd.DataFrame:
+    kwargs = {"timeframes": list(timeframes)} if timeframes else {}
     try:
         records = provider.get_point_in_time_records(
-            list(universe), frame_kind, fields, start, end
+            list(universe), frame_kind, fields, start, end, **kwargs
         )
     except NotImplementedError as exc:
         raise ValidationError(
@@ -141,6 +285,24 @@ def _fetch_records(
     return validate_pit_frame(records, name=f"{frame_kind} records")
 
 
+def _records_for(definition: FeatureDefinition, records: pd.DataFrame) -> pd.DataFrame:
+    """
+    The records one feature reads: annual rows only for a feature that
+    declares them in `record_timeframes`.
+
+    A quarterly feature -- diluted EPS as filed, a margin within one filing
+    -- would otherwise read a fiscal year's figure as if it were a
+    quarter's the moment another feature in the same build asked for
+    annual records.
+    """
+    if "annual" in definition.record_timeframes:
+        return records
+    annual = is_annual(records)
+    if not annual.any():
+        return records
+    return records.loc[~annual].reset_index(drop=True)
+
+
 def _transform(
     definition: FeatureDefinition,
     output_name: str,
@@ -149,6 +311,7 @@ def _transform(
     params: Dict[str, Any],
 ) -> pd.DataFrame:
     """One feature's value series, in the record schema, named for the panel."""
+    records = _records_for(definition, records)
     transform_params = {k: v for k, v in params.items() if k != "max_staleness_days"}
     out = definition.fn(records, context, **transform_params)
     if not isinstance(out, pd.DataFrame):
@@ -205,8 +368,41 @@ def join_point_in_time_features(
         # Fetched by symbol, then re-keyed to the canonical entity the
         # panel carries, so a venue-qualified universe joins its records.
         plan = fetch_plan(list(spec.universe))
+        # Annual records only when a requested feature reads them, and only
+        # from a provider whose method takes the request; otherwise the call
+        # is the one every provider has always answered.
+        timeframes = sorted(
+            {t for _s, d, _p in kind_requests for t in d.record_timeframes}
+        )
+        wants_annual = "annual" in timeframes
+        if wants_annual and not _takes_timeframes(provider):
+            annual_ids = sorted(
+                s.output_name
+                for s, d, _p in kind_requests
+                if "annual" in d.record_timeframes
+            )
+            warnings.append(
+                f"WARNING: feature(s) {annual_ids} read annual records to derive the fourth quarter, and "
+                f"{type(provider).__name__}.get_point_in_time_records takes no "
+                "`timeframes`, so only its default records were fetched. A "
+                "trailing-twelve-month window that crosses a fiscal year end is "
+                "NaN unless those records carry Q4 themselves."
+            )
+            wants_annual = False
         records = _fetch_records(
-            provider, frame_kind, fields, list(plan.values()), start, spec.end, purpose
+            provider,
+            frame_kind,
+            fields,
+            # A file may name an entity by its symbol or by its full key.
+            (
+                list(dict.fromkeys([*plan.values(), *plan.keys()]))
+                if isinstance(provider, EventPanelRecords)
+                else list(plan.values())
+            ),
+            start,
+            spec.end,
+            purpose,
+            timeframes=["quarterly", "annual"] if wants_annual else None,
         )
         by_symbol = {symbol: entity for entity, symbol in plan.items()}
         if "entity" in records.columns and any(
@@ -257,6 +453,7 @@ def join_point_in_time_features(
 
 
 __all__ = [
+    "EventPanelRecords",
     "RECORD_HISTORY_DAYS",
     "VALUE",
     "gate_point_in_time",

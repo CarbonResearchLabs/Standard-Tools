@@ -23,10 +23,9 @@ import base64
 import io
 from pathlib import Path
 
+import hexlattice as hx
 from fontTools import subset
 from fontTools.ttLib import TTFont
-
-import hexlattice as hx
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE.parent / "assets"
@@ -57,7 +56,7 @@ FACES = {  # (family, weight) -> file
 _metrics = {}
 
 NAME = "Standard Quant Tools"
-SOURCE = "github.com/karanvora2599/Standard-Tools"
+SOURCE = "github.com/CarbonResearchLabs/Standard-Tools"
 
 
 def width(s, family, weight, size, spacing=0.0):
@@ -170,7 +169,14 @@ def bars(c, x, y, h, w=10, gap=11, step=9):
     last three a step further apart. Returns the x where the wordmark
     starts."""
     p = c.p
-    colours = [p["blue"], p["mint"], p["green"], p["amber"], p["signal_red"], p["red_deep"]]
+    colours = [
+        p["blue"],
+        p["mint"],
+        p["green"],
+        p["amber"],
+        p["signal_red"],
+        p["red_deep"],
+    ]
     for i, col in enumerate(colours):
         c.rect(x + i * (w + gap) + step * max(0, i - 2), y, w, h, col, rx=1.5)
     return x + 6 * (w + gap) + 3 * step + 2 * gap
@@ -180,7 +186,9 @@ def wordmark(c, x, baseline, size):
     """`Standard` in the regular face and `Quant Tools` in the light one.
     Returns the x where it ends."""
     p = c.p
-    first = c.text(x, baseline, "Standard", weight=400, size=size, spacing=-0.03, fill=p["ink"])
+    first = c.text(
+        x, baseline, "Standard", weight=400, size=size, spacing=-0.03, fill=p["ink"]
+    )
     gap = size * 0.24
     rest = c.text(
         x + first + gap, baseline, "Quant Tools", weight=300, size=size,
@@ -258,7 +266,9 @@ def banner(p, dark, *, meta, lines):
     sizes = [("Plex", 300, 32, p["ink"], 314), ("Plex", 400, 38, p["red"], 370),
              ("PlexMono", 400, 14, p["ink2"], 420)]  # fmt: skip
     for txt, (fam, wt, size, fill, y) in zip(lines, sizes):
-        c.text(80, y, txt, family=fam, weight=wt, size=size, fill=fill, box=(80, W - 80))
+        c.text(
+            80, y, txt, family=fam, weight=wt, size=size, fill=fill, box=(80, W - 80)
+        )
 
     layer_band(c, 80, 496, W - 160, 46)
     for txt, x, an, wt in (
@@ -378,14 +388,14 @@ GLANCE = [
     ("274×", "blue", "rolling Hurst with the C++ extension, against the same module's Python path"),
     ("1.7 min", "green", "to test 2,000 names for cointegration at 500 bars: both orders of all 1,999,000 pairs"),
     ("~58×", "signal_red", "the backtest kernel, timed by toggling HAS_CPP on the same call"),
-    ("12", "mint", "runtimes, each refusing every tool it does not own"),
+    ("13", "mint", "runtimes, each refusing every tool it does not own"),
     ("9", "amber", "test layers, each catching a class of defect the others cannot"),
     ("21 of 21", "ink", "planted mutations killed: the suite notices a bug, not only runs green"),
 ]  # fmt: skip
 GLANCE_LABEL = (
     "At a glance: 274× for rolling Hurst with the C++ extension; 1.7 min to "
     "test all 1,999,000 pairs of 2,000 names for cointegration at 500 bars; "
-    "~58× for the backtest kernel; 12 runtimes; 9 test layers; 21 of 21 "
+    "~58× for the backtest kernel; 13 runtimes; 9 test layers; 21 of 21 "
     "planted mutations killed"
 )
 

@@ -279,6 +279,73 @@ class DataProvider(ABC):
             "is why nothing here substitutes get_financial_ratios."
         )
 
+    # ── Company fundamentals beyond the ratio snapshot (optional) ───────
+    #
+    # Not abstract, for the reason the tick-level methods below are not:
+    # a provider that cannot serve them says so by name at the point of
+    # use. None of them substitutes another call's answer -- a ratio
+    # snapshot is not a statement history, and a price series with no
+    # dividend column is not a record of no dividends.
+
+    def get_financial_statements(self, symbol: str, frequency: str = "annual"):
+        """
+        Income statement, balance sheet and cash flow over several periods,
+        in the canonical vocabulary of `data.statements` (oldest first,
+        absent items absent, signs normalized, `point_in_time` stated).
+
+        Returns:
+            standard_quant_tools.data.statements.FinancialStatements
+
+        Raises:
+            NotImplementedError: this provider does not serve statements.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not serve financial statements. "
+            "YFinanceProvider does, from Yahoo's latest restated figures "
+            "(not point in time) -- use source='yfinance'. "
+            "get_financial_ratios is not a substitute: a ratio snapshot has "
+            "no line items and no history."
+        )
+
+    def get_corporate_actions(
+        self,
+        symbol: str,
+        start: Optional[Union[str, datetime]] = None,
+        end: Optional[Union[str, datetime]] = None,
+    ) -> Dict:
+        """
+        Dividends and splits: `{"dividends": [{"date", "amount"}],
+        "splits": [{"date", "ratio"}], "warnings": [...]}`, oldest first.
+
+        Raises:
+            NotImplementedError: this provider does not serve corporate
+                actions.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not serve corporate actions. "
+            "YFinanceProvider does, from Yahoo's dividend and split history "
+            "-- use source='yfinance'. Adjusted bars are not a substitute: "
+            "an adjustment factor folds every action into one number and "
+            "cannot say which was a dividend, which a split, or when."
+        )
+
+    def get_earnings_dates(self, symbol: str, limit: int = 12) -> Dict:
+        """
+        Earnings announcements: `{"events": [{"date", "eps_estimate",
+        "eps_reported", "surprise_pct"}], "warnings": [...]}`, oldest first.
+
+        Raises:
+            NotImplementedError: this provider does not serve earnings
+                dates.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not serve earnings dates. "
+            "YFinanceProvider does, from Yahoo's earnings calendar -- use "
+            "source='yfinance'. A statement's period end is not an "
+            "announcement date: results are announced weeks after the "
+            "period closes."
+        )
+
     @abstractmethod
     def get_metadata(self, symbol: str, interval: str = "1d") -> DataSetMetadata:
         """

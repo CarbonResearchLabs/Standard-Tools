@@ -1,0 +1,308 @@
+"""
+A weighted composite of several factor scores, and the per-name breakdown of
+what each factor contributed to it on one date.
+
+WHY STANDARDIZE FIRST. A weight means "this much of the ranking" only when
+the factors are on one scale. A raw book-to-price of 0.6 and a raw 12-month
+return of 40% are not, and a composite of them would be sorted by whichever
+has the wider spread that day. So each panel is standardized PER DATE before
+weighting -- `zscore` ((x - mean) / std, ddof=1; NaN with fewer than two
+names or no dispersion) or `rank` ((rank - 1) / (n - 1) - 0.5, ties
+averaged) -- or, with `none`, taken as already comparable.
+
+    weights        w_i / sum_j |w_j|, so sum |w| = 1 after normalising
+    require_all    C = sum_i w_i x_i            (NaN if any x_i is missing)
+    renormalize    C = s sum_{i present} w_i x_i,  s = 1 / sum_{i present} |w_i|
+    contribution   c_i = w_i x_i  (require_all)   or   s w_i x_i  (renormalize)
+
+A composite is BUILT as the sum of its contributions, in the weights' order,
+so the breakdown adds up to the composite exactly, not approximately. Under
+`renormalize` a name scored on some factors is put on the same footing as a
+fully scored one (its present weights rescaled to sum |w| = 1); a missing
+factor's contribution is None, never 0 -- a zero would claim the name was
+average on a factor nobody measured.
+
+A NEGATIVE WEIGHT USES A FACTOR INVERTED, which is legitimate (low
+volatility, say, from a volatility panel) and easily a sign error, so it is
+warned about.
+
+DOUBLE COUNTING. Two factors that rank names alike are one bet weighted
+twice. The mean per-date Spearman correlation of every pair is reported,
+and a pair whose correlation, signed by the product of their weights' signs,
+exceeds 0.7 is warned about: that is the share of the composite that two
+weights spend on one view.
+
+Refused, naming the argument: weights whose keys are not exactly the panels'
+keys (the missing and the extra are named), all-zero or non-finite weights,
+an unknown `standardize` or `missing`, panels that are not wide frames on an
+ascending DatetimeIndex, an `explain_date` the panels do not hold, and a
+`top_n` below 1.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Dict, List, Literal, Optional
+
+import numpy as np
+import pandas as pd
+
+from standard_quant_tools.equity.normalize import _check_panel, _rank_rows, _zscore_rows
+from standard_quant_tools.error import ValidationError
+
+__all__ = ["combine_scores"]
+
+_CORRELATION_WARNING = 0.7
+
+
+def _spearman_mean(a: np.ndarray, b: np.ndarray) -> Optional[float]:
+    corrs: List[float] = []
+    for i in range(a.shape[0]):
+        both = ~np.isnan(a[i]) & ~np.isnan(b[i])
+        if both.sum() < 3:
+            continue
+        ra = pd.Series(a[i][both]).rank(method="average").to_numpy()
+        rb = pd.Series(b[i][both]).rank(method="average").to_numpy()
+        ra -= ra.mean()
+        rb -= rb.mean()
+        denom = math.sqrt(float(np.sum(ra * ra)) * float(np.sum(rb * rb)))
+        if not denom > 0.0:
+            continue
+        corrs.append(float(np.sum(ra * rb)) / denom)
+    return float(np.mean(corrs)) if corrs else None
+
+
+def combine_scores(
+    panels: Dict[str, pd.DataFrame],
+    weights: Dict[str, float],
+    standardize: Literal["zscore", "rank", "none"] = "zscore",
+    missing: Literal["require_all", "renormalize"] = "require_all",
+    explain_date: Optional[str] = None,
+    top_n: int = 20,
+) -> Dict[str, Any]:
+    """
+    Weighted composite of `panels` ({factor: wide frame}) under `weights`
+    ({factor: weight}, the same keys).
+
+    The panels are aligned on the union of their dates and tickers; a cell
+    a panel does not hold is missing for that factor. `explain_date`
+    defaults to the last date with any composite.
+
+    Returns `{"composite", "weights", "breakdown", "factor_correlations",
+    "warnings"}`. `breakdown` is `{"date", "rows"}`, rows the `top_n` names
+    by composite (descending, ties by ticker) with `ticker`, `composite`,
+    `rank` (1 = best) and `contributions` ({factor: value or None}), whose
+    non-None values sum to `composite`.
+    """
+    if not isinstance(panels, dict) or not panels:
+        raise ValidationError(
+            "panels must be a non-empty dict of factor name -> wide DataFrame."
+        )
+    if not isinstance(weights, dict):
+        raise ValidationError(
+            f"weights is a {type(weights).__name__}; pass a dict of factor -> weight."
+        )
+    missing_keys = [k for k in panels if k not in weights]
+    extra_keys = [k for k in weights if k not in panels]
+    if missing_keys or extra_keys:
+        raise ValidationError(
+            "weights' keys must be exactly the panels' keys: "
+            f"no weight for {missing_keys}, weight with no panel for "
+            f"{extra_keys}."
+        )
+    if standardize not in ("zscore", "rank", "none"):
+        raise ValidationError(
+            f"standardize={standardize!r} is not one of 'zscore', 'rank', 'none'."
+        )
+    if missing not in ("require_all", "renormalize"):
+        raise ValidationError(
+            f"missing={missing!r} is not one of 'require_all', 'renormalize'."
+        )
+    if isinstance(top_n, bool) or not isinstance(top_n, (int, np.integer)) or top_n < 1:
+        raise ValidationError(f"top_n={top_n!r} is not a whole number of at least 1.")
+
+    factors = list(panels.keys())
+    raw_w: Dict[str, float] = {}
+    for f in factors:
+        try:
+            w = float(weights[f])
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(
+                f"weights[{f!r}]={weights[f]!r} is not a number."
+            ) from exc
+        if not math.isfinite(w):
+            raise ValidationError(f"weights[{f!r}]={weights[f]!r} is not finite.")
+        raw_w[f] = w
+    total = sum(abs(w) for w in raw_w.values())
+    if total == 0.0:
+        raise ValidationError(
+            f"weights={weights!r} are all zero; a composite needs at least one "
+            "non-zero weight."
+        )
+    w_norm = {f: raw_w[f] / total for f in factors}
+
+    checked = {f: _check_panel(panels[f], f"panels[{f!r}]") for f in factors}
+    index = checked[factors[0]].index
+    columns = checked[factors[0]].columns
+    for f in factors[1:]:
+        index = index.union(checked[f].index)
+        columns = columns.union(checked[f].columns, sort=False)
+    index = index.sort_values()
+
+    warnings: List[str] = []
+    negative = [f for f in factors if w_norm[f] < 0]
+    if negative:
+        warnings.append(
+            f"Factor(s) {negative} have a negative weight, so a HIGHER score on "
+            "them LOWERS the composite (the factor is used inverted). Intended "
+            "for, e.g., low volatility from a volatility panel; otherwise a "
+            "sign error."
+        )
+    zero = [f for f in factors if w_norm[f] == 0]
+    if zero:
+        warnings.append(
+            f"Factor(s) {zero} have weight 0 and contribute nothing, but under "
+            "require_all a name missing them is still NaN."
+        )
+
+    standardized: Dict[str, np.ndarray] = {}
+    raw_values: Dict[str, np.ndarray] = {}
+    for f in factors:
+        v = checked[f].reindex(index=index, columns=columns).to_numpy(dtype=np.float64)
+        raw_values[f] = v
+        if standardize == "zscore":
+            standardized[f] = _zscore_rows(v, 2)
+        elif standardize == "rank":
+            standardized[f] = _rank_rows(v)
+        else:
+            standardized[f] = v
+
+    shape = (len(index), len(columns))
+    present = {f: ~np.isnan(standardized[f]) for f in factors}
+    n_present = np.zeros(shape, dtype=np.int64)
+    present_abs = np.zeros(shape)
+    for f in factors:
+        n_present += present[f]
+        present_abs = present_abs + np.where(present[f], abs(w_norm[f]), 0.0)
+
+    if missing == "require_all":
+        scale = np.where(n_present == len(factors), 1.0, np.nan)
+    else:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            scale = np.where(present_abs > 0, 1.0 / present_abs, np.nan)
+        # A name present only on zero-weight factors has nothing to scale.
+
+    contributions: Dict[str, np.ndarray] = {}
+    composite = np.zeros(shape)
+    for f in factors:
+        c = scale * w_norm[f] * standardized[f]
+        contributions[f] = c
+        composite = composite + np.where(present[f], c, 0.0)
+    composite = np.where(np.isnan(scale), np.nan, composite)
+
+    composite_frame = pd.DataFrame(composite, index=index, columns=columns)
+
+    # ---- explain date ---------------------------------------------------
+    has_any = ~np.isnan(composite).all(axis=1)
+    if explain_date is None:
+        if has_any.any():
+            row = int(np.flatnonzero(has_any)[-1])
+        else:
+            row = None
+            warnings.append(
+                "No date has a composite for any name, so there is no breakdown. "
+                "Check that the panels overlap and, under require_all, that "
+                "some name has every factor."
+            )
+    else:
+        try:
+            when = pd.Timestamp(explain_date)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(
+                f"explain_date={explain_date!r} is not a date."
+            ) from exc
+        if when not in index:
+            raise ValidationError(
+                f"explain_date={explain_date!r} is not a date in the panels "
+                f"({index[0].date()} to {index[-1].date()}). Pass one of their "
+                "index dates."
+            )
+        row = int(index.get_loc(when))
+
+    rows: List[Dict[str, Any]] = []
+    date_str: Optional[str] = None
+    if row is not None:
+        date_str = str(index[row].date())
+        comp_row = composite[row]
+        order = [
+            j
+            for j in sorted(
+                range(len(columns)), key=lambda j: (-comp_row[j], str(columns[j]))
+            )
+            if not np.isnan(comp_row[j])
+        ]
+        for rank, j in enumerate(order[:top_n], start=1):
+            rows.append(
+                {
+                    "ticker": str(columns[j]),
+                    "composite": float(comp_row[j]),
+                    "rank": rank,
+                    "contributions": {
+                        f: (
+                            float(contributions[f][row, j])
+                            if present[f][row, j]
+                            else None
+                        )
+                        for f in factors
+                    },
+                }
+            )
+        scored_any = n_present[row] > 0
+        if missing == "renormalize":
+            partial = int(
+                (
+                    scored_any & (n_present[row] < len(factors)) & ~np.isnan(comp_row)
+                ).sum()
+            )
+            if partial:
+                warnings.append(
+                    f"On {date_str}, {partial} name(s) were scored on only some "
+                    "factors and their present weights were rescaled to sum "
+                    "|w| = 1 (renormalize). Their composite rests on fewer "
+                    "measurements than a fully scored name's."
+                )
+        else:
+            dropped = int((scored_any & (n_present[row] < len(factors))).sum())
+            if dropped:
+                warnings.append(
+                    f"On {date_str}, {dropped} name(s) had some factors but not "
+                    "all and have no composite (require_all). missing="
+                    "'renormalize' scores them on the factors they have."
+                )
+
+    # ---- factor correlations ---------------------------------------------
+    correlations: Dict[str, Optional[float]] = {}
+    for a_i, a in enumerate(factors):
+        for b in factors[a_i + 1 :]:
+            rho = _spearman_mean(raw_values[a], raw_values[b])
+            correlations[f"{a}|{b}"] = rho
+            if rho is None:
+                continue
+            signed = rho * np.sign(w_norm[a]) * np.sign(w_norm[b])
+            if signed > _CORRELATION_WARNING:
+                warnings.append(
+                    f"Factors {a!r} and {b!r} have mean per-date Spearman "
+                    f"correlation {rho:.2f}, and with their weights' signs they "
+                    f"push the composite the same way ({signed:.2f} > "
+                    f"{_CORRELATION_WARNING}). Much of their combined weight "
+                    f"({abs(w_norm[a]) + abs(w_norm[b]):.2f}) is one view "
+                    "counted twice."
+                )
+
+    return {
+        "composite": composite_frame,
+        "weights": w_norm,
+        "breakdown": {"date": date_str, "rows": rows},
+        "factor_correlations": correlations,
+        "warnings": warnings,
+    }

@@ -63,13 +63,13 @@ print(result)  # plain dict, JSON-ready
 
 ## Tool Registry
 
-`get_agent_tools()` returns **217 tool definitions** in the format both OpenAI and Anthropic expect. (That is the analysis surface; the separate `modeling` and `feature_lab` runtimes add 38 and 11 more, for 266 in total — see [15_modeling.md](15_modeling.md) and [19_runtimes.md](19_runtimes.md).) The schemas are derived automatically from Pydantic — no manual JSON authoring.
+`get_agent_tools()` returns **232 tool definitions** in the format both OpenAI and Anthropic expect. (That is the analysis surface; the separate `modeling` and `feature_lab` runtimes add 38 and 11 more, for 281 in total — see [15_modeling.md](15_modeling.md) and [19_runtimes.md](19_runtimes.md).) The schemas are derived automatically from Pydantic — no manual JSON authoring.
 
 ```python
 from standard_quant_tools.agent import get_agent_tools
 
 tools = get_agent_tools()
-print(len(tools))  # 217
+print(len(tools))  # 232
 
 # Each tool follows the OpenAI function-calling format:
 # {"type": "function", "function": {"name": ..., "description": ..., "parameters": <JSON Schema>}}
@@ -89,7 +89,7 @@ list beside it can only be wrong later. This guide covers the fourteen core
 tools in depth — what each is for, how to read its output, and how they
 chain; [09_advanced_agent_tools.md](09_advanced_agent_tools.md) does the same
 for the rest of the backtest/portfolio/analytics surface, and
-[19_runtimes.md](19_runtimes.md) explains the twelve execution boundaries the
+[19_runtimes.md](19_runtimes.md) explains the thirteen execution boundaries the
 tools are split across.
 
 ### Dispatch — the recommended wiring approach
@@ -105,7 +105,7 @@ result = dispatch("analyze_stock_risk", {"symbol": "AAPL", "benchmark": "SPY"})
 ```
 
 Errors:
-- **`ValueError`** — unknown tool name; message lists all 217 valid names.
+- **`ValueError`** — unknown tool name; message lists all 232 valid names.
 - **`pydantic.ValidationError`** — arguments don't match the tool's input schema (bad types, missing required fields).
 
 Every call through `dispatch()` can also produce an auditable decision record — inputs, data provenance, and an output hash, replayable later to check whether the result would still reproduce. See [10_auditability.md](10_auditability.md).
@@ -187,14 +187,14 @@ while True:
 Tell the model what tools are available and how to use them together.
 
 The list below is a working subset chosen for a single-agent loop, not the
-whole surface. A prompt that tries to enumerate all 217 stops being
+whole surface. A prompt that tries to enumerate all 232 stops being
 maintainable the day a tool is added; scope the model with a runtime instead
 (see [19_runtimes.md](19_runtimes.md)) and let
 [20_tool_index.md](20_tool_index.md) carry the full catalogue.
 
 ```python
 SYSTEM = """
-You are a quantitative analyst assistant with access to a 217-tool financial
+You are a quantitative analyst assistant with access to a 232-tool financial
 toolkit. The most commonly used are described below (see
 09_advanced_agent_tools.md, and the generated 20_tool_index.md, for the
 rest — execution/diagnostic tools like run_regime_adaptive_walkforward_backtest,

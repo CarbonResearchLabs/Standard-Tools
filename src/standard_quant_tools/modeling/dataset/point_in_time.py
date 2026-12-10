@@ -35,8 +35,10 @@ fundamental features (`pit_features`). No other provider does:
 `get_financial_ratios(symbol)` takes no `as_of` on any of them and answers
 with today's ratios, and a provider's `point_in_time=False` is a statement
 about its bars being restated, not about filings. Quarterly records carry no
-fourth quarter (it is in the annual 10-K), so trailing-twelve-month flows are
-not buildable from them as they stand. The join and its rules were written
+fourth quarter (it is in the annual 10-K), so a trailing-twelve-month
+feature also asks for the annual records and derives Q4 as the year less
+its first three quarters (`features/ttm.py`). A registered `event_panel`
+can stand in for the provider (`DatasetSpec.pit_source`). The join and its rules were written
 and tested before that source existed, so the leakage-critical part was not
 invented under deadline.
 

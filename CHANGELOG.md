@@ -1,5 +1,101 @@
 # Changelog
 
+## A thirteenth runtime, `equity`, ranks stocks across a universe and reads one company's accounts, and the modeling runtime gains trailing-twelve-month fundamentals dated by their filings
+
+- **Eight tools for which stocks, and why**, in their own runtime and
+  category (`stock_selection`), so the 46-tool `research` runtime and every
+  default MCP session pay nothing for them. They take a returns panel or
+  score panels and publish score panels, so their output goes straight into
+  `construct_weights_from_scores`, `optimize_portfolio` and a signal
+  backtest. The library functions are in `standard_quant_tools.equity`.
+  - `map_ticker_sectors`: the provider's sector or industry per ticker, as
+    the map the group-aware tools take. `sector_groups` gained a `level`
+    argument for the industry field.
+  - `compute_price_factors`: 12-1 momentum, one-month reversal, low
+    volatility, low beta, residual momentum and 52-week-high proximity, each
+    published as a score panel. A date's score reads only returns up to that
+    date: a test perturbs every later row and nothing moves. Residual
+    momentum keeps the fitted intercept in the residual, because removing it
+    makes the residuals sum to zero over the window and turns the score into
+    a one-month reversal; a leveraged name with no alpha in a rising market
+    wins raw momentum and does not win residual momentum.
+  - `rank_relative_strength`: excess return over a benchmark per window and
+    over the sector median, ranked.
+  - `normalize_score_panel`: winsorize, z-score, rank, demean within groups
+    or residualize on exposures, per date and in order. A planted sector
+    effect's R^2 falls from above 0.8 to under 1e-12; a planted exposure's
+    correlation falls under 1e-12 with an orthogonal signal's ranks kept.
+  - `combine_factor_scores`: a weighted composite whose per-factor
+    contributions add up to each name's composite bit for bit, with a
+    warning when two factors, signed by their weights, correlate above 0.7.
+    The weights are the caller's and are never searched for.
+  - `evaluate_factor_panel`: IC, ICIR, Newey-West t with lag horizon - 1,
+    `beats_null`, quantile returns, the long-short spread, monotonicity,
+    turnover and IC by group, on any score panel without building a dataset.
+    A score equal to the same day's return shows an IC of about zero and one
+    equal to the next day's an IC of one; on pure noise `beats_null` is true
+    in at most 20% of 20 seeds at alpha 0.05.
+  - `run_fama_macbeth`: per-date cross-sectional regressions and Newey-West
+    t-statistics of the average premia; a planted premium of 0.002 is
+    recovered within 0.0003 and an irrelevant characteristic is not
+    significant.
+  - `run_event_study`: abnormal returns around caller-supplied dates under a
+    market, mean-adjusted or market-adjusted model, with cross-sectional,
+    Boehmer-Musumeci-Poulsen and sign tests, and each skipped event's
+    reason. A planted +5% day-0 jump on 40 events gives a CAR of about 0.05
+    with t above 4; a move that is only beta is not abnormal; events sharing
+    a date are counted, because their shared news inflates every t.
+- **Every result says what its universe cannot promise.** The tickers are
+  today's names and the sector map is today's classification, and each tool
+  that depends on either says so. No score panel is built from fundamentals:
+  the providers serve only today's restated values, which would carry
+  lookahead into any history.
+- **Seven tools for one company's accounts**, in a second category,
+  `fundamentals`. Each takes a ticker, fetches, says its figures are today's
+  restated values, and publishes nothing a backtest could read.
+  - `get_financial_statements`: the income statement, balance sheet and cash
+    flow in one vocabulary of 34 line items (`data.statements`). A line the
+    provider does not serve is absent, never zero; outflows are positive.
+    The yfinance provider implements it, with `get_corporate_actions` and
+    `get_earnings_dates`; other providers refuse all three by name.
+  - `analyze_fundamentals`: 25 ratios from the latest year or the trailing
+    four quarters, each with its definition. Four quarters must be
+    consecutive -- a gap is refused rather than summed -- and averages such
+    as ROA's assets use both ends of the same twelve months. Negative
+    earnings give a null P/E with that reason.
+  - `score_accounting_quality`: Piotroski F with `max_possible`, Altman Z in
+    three variants with its zone, Beneish M with its indices, and Sloan
+    accruals. A company improving on every Piotroski signal scores 9 and
+    one deteriorating on every one scores 0; Altman Z matches a hand
+    computation to 1e-9; a flat company gives Beneish indices of 1.
+  - `compare_peer_fundamentals`: the target against named peers by median,
+    percentile and robust z, with `favorable` oriented per ratio and any
+    peer that could not be scored named.
+  - `get_corporate_actions`, `get_earnings_dates` and
+    `build_stock_tearsheet`; the tearsheet recovers a planted beta of 1.5
+    within 0.1.
+- **Trailing-twelve-month fundamentals in modeling, dated by their filings**
+  (`modeling.features.ttm`). Polygon serves no Q4 quarter, so Q4 is the
+  annual figure less Q1-Q3, available from the 10-K's filing date;
+  `get_point_in_time_records` takes `timeframes` to fetch annual records
+  beside quarterly ones, and its default request is unchanged. A missing
+  quarter gives NaN, never a three-quarter sum. Seven point-in-time
+  features use it: `roa_ttm`, `gross_margin_ttm`, `accruals`,
+  `fcf_to_assets_ttm`, `leverage`, `asset_growth_yoy` and
+  `net_issuance_yoy`. Changing every record filed after a date changes no
+  value at or before it. Their live Polygon coverage is unmeasured, and each
+  says so.
+- **A registered `event_panel` can be the point-in-time source**
+  (`DatasetSpec.pit_source`): a file of your own dated fundamentals goes
+  through the same availability gate, transforms and as-of join as a
+  provider's. A spec without it hashes as before.
+- **The surface is 281 tools across thirteen runtimes**, 232 of them in the
+  analysis facade; the new runtime costs 16 KB of schema and 20 KB served,
+  with nothing thinned. Two workers, `stock_selection` and `fundamentals`,
+  serve it in the multi-agent example, and the router has a category and
+  four labelled requests for each. `Documentation/33_equity.md` is its
+  guide.
+
 ## The README's Wilder's ATR figure is the measured tie, not 28×, which no ATR measurement ever gave
 
 - **The README credited Wilder's ATR with a 28× speedup.** No row of
@@ -14506,5 +14602,5 @@ full detail):
   validates both against a path-traversal-safe identifier pattern, and writes
   atomically.
 
-[Unreleased]: https://github.com/karanvora2599/Standard-Tools/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/karanvora2599/Standard-Tools/releases/tag/v0.1.0
+[Unreleased]: https://github.com/CarbonResearchLabs/Standard-Tools/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/CarbonResearchLabs/Standard-Tools/releases/tag/v0.1.0

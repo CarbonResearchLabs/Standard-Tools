@@ -7,9 +7,9 @@
 
 # <img src="assets/chip-13.svg" height="28" alt=""> Agent Orchestration
 
-`get_agent_tools()` returns 217 LLM-callable tools (see
+`get_agent_tools()` returns 232 LLM-callable tools (see
 [07_agent_tools.md](07_agent_tools.md) /
-[09_advanced_agent_tools.md](09_advanced_agent_tools.md)). Handing all 217 to
+[09_advanced_agent_tools.md](09_advanced_agent_tools.md)). Handing all 232 to
 one model on every call — the default behavior of every single-agent script
 in `Implementation/{Anthropic,OpenAI,Gemini}/` — is the largest untreated
 source of tool-selection error: similarly-named or similarly-scoped tools
@@ -23,9 +23,9 @@ This page covers three mechanisms, in increasing order of strictness:
    single cheap classification call that narrows the tool list before the
    real completion call, without spinning up a separate agent session.
    Used by every `Implementation/*/Agent_*.py` script that draws on the
-   217-tool surface.
+   232-tool surface.
 2. **The multi-agent orchestrator** (`Multi_Agent_Implementation/`) — a lead
-   agent that delegates each sub-task to one of 18 specialist worker agents,
+   agent that delegates each sub-task to one of 19 specialist worker agents,
    each with its own independent session and system prompt scoped to a
    small, non-overlapping tool subset.
 3. **Runtimes** (`standard_quant_tools.agent.runtimes`) — the only one of
@@ -41,19 +41,19 @@ categorization only ever needs to be correct in one place.
 > whose dispatch table holds only its own tools and refuses the rest by
 > name.
 
-## Three registries, twelve runtimes
+## Three registries, thirteen runtimes
 
-Everything above concerns the 217-tool analysis and backtest surface. There
+Everything above concerns the 232-tool analysis and backtest surface. There
 are two more: `standard_quant_tools.modeling.agent`, 38 tools, and the
 11-tool `feature_lab` runtime — neither of which the library merges into the
-first, see [15_modeling.md](15_modeling.md) for why. 217 + 38 + 11 is the
-266-tool whole surface. The example implementations keep the same
+first, see [15_modeling.md](15_modeling.md) for why. 232 + 38 + 11 is the
+281-tool whole surface. The example implementations keep the same
 separation, and it shows up in three places:
 
 | | Analysis registry | Modeling registry |
 |---|---|---|
 | Module | `standard_quant_tools.agent` | `standard_quant_tools.modeling.agent` |
-| Size | 217 tools, 15 categories, 10 runtimes | 38 tools, one ordered pipeline |
+| Size | 232 tools, 17 categories, 11 runtimes | 38 tools, one ordered pipeline |
 | Narrowing | `route_request()` → `categories=` | nothing to narrow — the pipeline runs in sequence |
 | Single-agent script | `Agent_*.py` (eleven of the thirteen, spanning `research`, `backtest`, `portfolio` and `meta`; the other runtimes have no script of their own yet) | `Agent_Model_Builder.py`; `Agent_Model_Backtester.py` spans both |
 | Workers | 15 | 2 (`model_research`, `model_builder`), plus `feature_lab` on its own runtime |
@@ -63,7 +63,7 @@ schemas **and** its dispatch function together:
 
 ```python
 run_agent(..., registry="modeling")     # 38 tools, modeling_dispatch
-run_agent(..., registry="analysis")     # 217 tools, dispatch  (the default)
+run_agent(..., registry="analysis")     # 232 tools, dispatch  (the default)
 ```
 
 `registry=` also accepts a RUNTIME name, and that is the safer choice:
@@ -87,7 +87,7 @@ into a wall it was told to walk into. Several of these genuinely span two
 or three runtimes; that is what a real workflow looks like, and the value
 is that the span is now written down instead of being an accident.
 
-The eighteen workers dispatch through their category's runtime for the same
+The twenty workers dispatch through their category's runtime for the same
 reason. Each already declared a fixed, non-overlapping tool subset — that
 is the architecture — but dispatching through the union made the subset
 advisory.
@@ -97,7 +97,7 @@ The analysis registry is itself divided into ten **runtimes** —
 `microstructure`, `delta_one`, `derivatives`, `meta` — which are the same
 idea one level down: a dispatch table that refuses what it does not own.
 The modeling registry was the first runtime; the other eleven generalize
-it. Results still cross freely between all twelve, by value rather than by
+it. Results still cross freely between all thirteen, by value rather than by
 shared dispatch.
 [19_runtimes.md](19_runtimes.md) is the whole story.
 
@@ -118,8 +118,8 @@ silently did not is worse off than one who gets an error.
 ## The category taxonomy (`TOOL_CATEGORY`)
 
 `standard_quant_tools.agent.tools.TOOL_CATEGORY: Dict[str, str]` is the
-single source of truth: every one of the 217 tool names mapped to exactly
-one of 15 category keys. Each category belongs to exactly one runtime.
+single source of truth: every one of the 232 tool names mapped to exactly
+one of 17 category keys. Each category belongs to exactly one runtime.
 
 | Category | Tools | Runtime | Covers |
 |---|---|---|---|
@@ -132,6 +132,8 @@ one of 15 category keys. Each category belongs to exactly one runtime.
 | `portfolio_risk` | 22 | `portfolio` | Covariance estimation, optimization (mean-variance, efficient frontier, Black-Litterman, risk parity, HRP, maximum diversification, and an exact constrained optimizer under sector, factor-exposure and risk limits), weights from scores, risk decomposition (including factor/specific and component ES/VaR), factor budgets, concentration, scenarios and stress windows, liquidity-adjusted VaR, sizing, capacity, rebalancing, trade cost |
 | `allocation` | 8 | `allocation` | Capital across strategies, sleeves or models from their return streams: align them, allocate with bootstrap weight bands, walk a rule forward against equal weight, Kelly leverage, volatility-target and CPPI overlays, capacity under impact, Brinson attribution, time- against money-weighted returns |
 | `finance` | 9 | `finance` | Financing, borrow and cash drag on positions, Reg T and FINRA 4210 margin and the runway to a call, currency exposure after hedges, carry, the FX forward hedge, and NPV, IRR, duration, cost of capital and DCF, every rate the caller's |
+| `stock_selection` | 8 | `equity` | Price factors and relative strength per date, sector maps, winsorizing, neutralizing and combining score panels with each name's contribution, factor IC and quantile spreads, Fama-MacBeth, and event studies around dates the user supplies |
+| `fundamentals` | 7 | `equity` | One company's statements in a canonical vocabulary, 25 fundamental ratios, Piotroski F, Altman Z, Beneish M and Sloan accruals, a comparison with named peers, dividends, splits, earnings dates and a one-page tearsheet -- all today's restated figures |
 | `microstructure` | 17 | `microstructure` | Spreads MEASURED from tick data, the eight bar-based estimators for when there is no tick feed, and a check of the OHLCV proxies against them |
 | `delta_one` | 18 | `delta_one` | Carry, basis, futures curves and rolls, hedge sizing, baskets and replication, ETF fair value, swaps and TRFs, and the comparison that normalizes six ways of holding one exposure |
 | `derivatives` | 13 | `derivatives` | Option pricing and second-order greeks, multi-leg payoffs, smile/term-structure fitting, put-call parity, delta-hedge simulation, and the dollar greeks of a book across underlyings |
@@ -274,7 +276,7 @@ Multi_Agent_Implementation/
 └── _agent_utils.py         # scoped variant of Implementation/Anthropic's run_agent()
 ```
 
-Fifteen of the eighteen draw from the analysis registry, two from the
+Sixteen of the nineteen draw from the analysis registry, two from the
 modeling one, and one from `feature_lab`. The orchestrator does not need to
 know which is which — a delegate call looks the same either way, and each
 worker carries its own `"registry"` field that `run_agent()` reads. That is
@@ -375,7 +377,7 @@ key or network required:
 - `run_sma_backtest`/`run_backtest_optimization` land in different workers
   (`backtest_execution` vs `backtest_validation` — the same guarantee one
   level narrower)
-- exactly 18 workers exist, by name — a regression guard for the
+- exactly 20 workers exist, by name — a regression guard for the
   execution/validation and research/builder splits, derived from the actual
   registry rather than a magic number that could itself drift
 
@@ -391,7 +393,7 @@ known gap, not a hidden one.
 | | Router | Multi-agent orchestrator |
 |---|---|---|
 | Cost | One cheap classification call, then the normal agent loop | A full independent agent session per delegated worker |
-| Setup | `route_request()` + `categories=` param on an existing `run_agent()` | A lead agent, 18 worker sessions, its own delegation loop |
+| Setup | `route_request()` + `categories=` param on an existing `run_agent()` | A lead agent, 20 worker sessions, its own delegation loop |
 | Isolation | The unrouted tools are absent from *this* completion call | The unrouted tools are absent from that *worker's entire session* |
 | Best for | Single-agent scripts, cost-sensitive deployments, most requests | Complex multi-step requests that genuinely span several specialist domains in one turn (see `Agent_Orchestrator.py`'s example request) |
 

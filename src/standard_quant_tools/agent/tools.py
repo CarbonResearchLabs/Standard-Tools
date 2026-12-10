@@ -35,6 +35,7 @@ from standard_quant_tools.agent.runtimes import backtest as _backtest
 from standard_quant_tools.agent.runtimes import data as _data
 from standard_quant_tools.agent.runtimes import delta_one as _delta_one
 from standard_quant_tools.agent.runtimes import derivatives as _derivatives
+from standard_quant_tools.agent.runtimes import equity as _equity
 from standard_quant_tools.agent.runtimes import finance as _finance
 from standard_quant_tools.agent.runtimes import meta as _meta
 from standard_quant_tools.agent.runtimes import microstructure as _microstructure
@@ -151,6 +152,23 @@ from standard_quant_tools.agent.runtimes.derivatives import (
     get_option_risk_scenarios,
     get_volatility_cone,
     simulate_delta_hedge,
+)
+from standard_quant_tools.agent.runtimes.equity import (
+    analyze_fundamentals,
+    build_stock_tearsheet,
+    combine_factor_scores,
+    compare_peer_fundamentals,
+    compute_price_factors,
+    evaluate_factor_panel,
+    get_corporate_actions,
+    get_earnings_dates,
+    get_financial_statements,
+    map_ticker_sectors,
+    normalize_score_panel,
+    rank_relative_strength,
+    run_event_study,
+    run_fama_macbeth,
+    score_accounting_quality,
 )
 from standard_quant_tools.agent.runtimes.finance import (
     analyze_book_carry,
@@ -298,6 +316,7 @@ _RUNTIME_MODULES = [
     _microstructure,
     _allocation,
     _finance,
+    _equity,
 ]
 
 #: Every tool in the library, from each runtime's own declaration —

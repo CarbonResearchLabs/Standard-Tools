@@ -753,6 +753,38 @@ class DatasetSpec(BaseModel):
         ),
     )
 
+    pit_source: Optional[str] = Field(
+        None,
+        description=(
+            "An `sqt://event_panel/...` reference minted by "
+            "register_external_dataset(kind='event_panel'). When set, the "
+            "point-in-time features (`fundamental.*`) read their records from "
+            "that file instead of the provider, through the same gate, the "
+            "same refusal of a row available before its period ended and the "
+            "same as-of join on `available_time`. The file needs `entity`, "
+            "`event_time`, `available_time`, each field a requested feature "
+            "reads as a column under its '<statement>.<key>' name, and "
+            "`fiscal_year`/`fiscal_period` ('Q1'..'Q4', 'FY' for an annual "
+            "row) for a feature that sums or compares filings. Bars still come "
+            "from `provider`. None (the default) leaves the provider as the "
+            "source, and a spec without it hashes exactly as before it existed."
+        ),
+    )
+
+    @field_validator("pit_source")
+    @classmethod
+    def _pit_source_is_an_event_panel(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        text = str(v).strip()
+        if not text.startswith("sqt://event_panel/"):
+            raise ValueError(
+                f"pit_source {v!r} must be an 'sqt://event_panel/...' reference "
+                "from register_external_dataset(kind='event_panel'): only that "
+                "kind is checked for event_time and available_time."
+            )
+        return text
+
     @field_validator("universe")
     @classmethod
     def _no_duplicate_symbols(cls, v: List[str]) -> List[str]:

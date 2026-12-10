@@ -10,7 +10,7 @@
 Standard Quant Tools is pandas-first — pandas stays the default and required
 backend everywhere. [Polars](https://pola.rs) support is additive and
 opt-in: `pip install standard_quant_tools[polars]`. This tracks
-[GitHub issue #1](https://github.com/karanvora2599/Standard-Tools/issues/1),
+[GitHub issue #1](https://github.com/CarbonResearchLabs/Standard-Tools/issues/1),
 delivered a function at a time rather than as one cross-cutting rewrite —
 this document states plainly what's supported **today** and what is not,
 so scope is never ambiguous.
