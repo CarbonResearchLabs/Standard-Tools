@@ -67,6 +67,8 @@ class TestListFeatures:
             "risk.rolling_drawdown",
             "risk.realized_semivariance",
             "risk.bipower_variation",
+            "risk.garch_volatility",
+            "risk.hmm_stress_probability",
         }
 
 

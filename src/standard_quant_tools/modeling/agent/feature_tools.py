@@ -1181,8 +1181,25 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
         else ModelSpec(**input_data.spec)
     )
     panel, meta, _dir = _load_dataset_panel(input_data.dataset_id)
-    features = _resolve_features(meta, input_data.features, input_data.dataset_id)
+    # The MODEL is every feature the dataset carries; `features` names only
+    # the candidates removed from it one at a time. Reading the narrowed
+    # list as the model's whole feature set -- which this did -- fitted a
+    # different, smaller model as the "baseline" whenever a caller
+    # narrowed it to save fits, as the field's description advises:
+    # measured, a ten-feature ridge whose rank IC was 0.005 was reported
+    # with a baseline of 0.055, the IC of a model of the two candidates
+    # alone, and each candidate's "contribution" was its worth to that.
+    features = _resolve_features(meta, None, input_data.dataset_id)
+    candidates = list(input_data.features or features)
     _require_features(panel, features, input_data.dataset_id)
+    _require_features(panel, candidates, input_data.dataset_id)
+    outside = [c for c in candidates if c not in features]
+    if outside:
+        raise ValidationError(
+            f"{outside} are columns of dataset {input_data.dataset_id!r} but "
+            "not among its features, so the model has nothing to remove them "
+            f"from. Its features: {features}."
+        )
     if len(features) < 2:
         raise ValidationError(
             "ablation needs at least two features: removing the only feature "
@@ -1200,11 +1217,11 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
             "compare models that cannot be validated."
         )
 
-    n_fits = estimate_ablation_fits(len(features), n_folds)
+    n_fits = estimate_ablation_fits(len(candidates), n_folds)
     if n_fits > input_data.max_fits:
         raise ValidationError(
             f"this ablation needs {n_fits:,} fits "
-            f"({len(features)} features + 1 baseline, x {n_folds} folds), over "
+            f"({len(candidates)} features + 1 baseline, x {n_folds} folds), over "
             f"the max_fits={input_data.max_fits:,} ceiling. That is minutes to "
             "hours of compute. Either narrow `features` to the candidates you "
             f"actually doubt, or pass max_fits={n_fits} to accept the cost."
@@ -1241,7 +1258,7 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
     baseline = _metric_value(baseline_metrics, metric)
 
     without = {}
-    for feature in features:
+    for feature in candidates:
         remaining = [f for f in features if f != feature]
         without[feature] = _metric_value(_fit(remaining), metric)
 

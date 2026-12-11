@@ -207,21 +207,46 @@ class TestTheGuard:
         )
         assert result.n_fits == suggested
 
-    def test_one_feature_is_refused(self, dataset):
+    def test_a_dataset_of_one_feature_is_refused(self, patched_multi_factory):
         """Removing the only feature leaves nothing to fit, so there is no
         comparison to make."""
-        from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
-
-        _panel, meta, _dir = _load_dataset_panel(dataset)
+        spec = _dataset_spec().model_copy(
+            update={"features": [FeatureSpec(id="technical.rsi")]}
+        )
+        dataset = build_model_dataset(BuildModelDatasetInput(spec=spec)).dataset_id
         with pytest.raises(ValidationError, match="at least two features"):
             run_feature_ablation(
                 FeatureAblationInput(
-                    dataset_id=dataset,
-                    spec=_model_spec(),
-                    features=[meta["feature_ids"][0]],
-                    max_fits=1000,
+                    dataset_id=dataset, spec=_model_spec(), max_fits=1000
                 )
             )
+
+    def test_naming_one_candidate_ablates_it_from_the_whole_model(self, dataset):
+        """`features` names what is REMOVED, one at a time, from the model of
+        every dataset feature. It was read as the model's whole feature set,
+        so a list narrowed to save fits -- as the field advises -- made the
+        baseline a smaller, different model: on real bars a ten-feature
+        ridge with a rank IC of 0.005 reported a baseline of 0.055, the IC of
+        its two candidates alone (the CHANGELOG entry of 2026-12-11)."""
+        from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
+
+        _panel, meta, _dir = _load_dataset_panel(dataset)
+        whole = run_feature_ablation(
+            FeatureAblationInput(dataset_id=dataset, spec=_model_spec(), max_fits=1000)
+        )
+        one = run_feature_ablation(
+            FeatureAblationInput(
+                dataset_id=dataset,
+                spec=_model_spec(),
+                features=[meta["feature_ids"][0]],
+                max_fits=1000,
+            )
+        )
+        assert one.baseline_metric == whole.baseline_metric
+        assert one.n_features == 1
+        assert one.n_fits == 2 * one.n_folds
+        named = {c.feature: c.metric_without for c in whole.contributions}
+        assert one.contributions[0].metric_without == named[meta["feature_ids"][0]]
 
     def test_a_mistyped_feature_is_refused_with_a_suggestion(self, dataset):
         from standard_quant_tools.modeling.agent.tools import _load_dataset_panel

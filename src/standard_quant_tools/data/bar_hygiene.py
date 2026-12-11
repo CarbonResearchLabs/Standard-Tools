@@ -71,10 +71,12 @@ PARTIAL_KEY = "partial_last_bar"
 PARTIAL_SESSION_KEY = "partial_last_bar_session"
 #: The instant (UTC, ISO 8601) the partial bar's session closes.
 PARTIAL_CLOSE_KEY = "partial_last_bar_closes_at"
+#: Daily bars dated on a day the venue held no session, dropped.
+OFF_SESSION_KEY = "dropped_off_session_bars"
 
 _PARTIAL_KEYS = (PARTIAL_KEY, PARTIAL_SESSION_KEY, PARTIAL_CLOSE_KEY)
 #: Every attrs key this module writes.
-DISCLOSURE_KEYS = (PLACEHOLDER_KEY, MISSING_KEY) + _PARTIAL_KEYS
+DISCLOSURE_KEYS = (PLACEHOLDER_KEY, MISSING_KEY, OFF_SESSION_KEY) + _PARTIAL_KEYS
 
 #: How many dates a warning names before it summarises the rest.
 _DATES_NAMED = 5
@@ -373,6 +375,96 @@ def local_day(timezone_name: str, calendar: Optional[str] = None) -> SessionCloc
     )
 
 
+# ── Daily bars on a day with no session ───────────────────────────────────────
+
+
+def _session_days(clock: SessionClock, days: pd.DatetimeIndex) -> np.ndarray:
+    """Which of `days` (naive midnights) are sessions on `clock`'s calendar.
+
+    The exchange calendar decides wherever it reaches: it knows the
+    holidays. A day outside its range, or every day when the optional
+    `exchange_calendars` package is absent, is judged by the weekday alone,
+    which catches a weekend and cannot catch a holiday."""
+    weekday = np.asarray(days.weekday < 5)
+    cal = _exchange_calendar(clock.calendar) if clock.calendar else None
+    if cal is None or len(days) == 0:
+        return weekday
+    # Naive in exchange_calendars 4; an older release returned them in UTC.
+    first, last = (
+        (
+            pd.Timestamp(ts).tz_convert(None)
+            if pd.Timestamp(ts).tzinfo
+            else pd.Timestamp(ts)
+        )
+        for ts in (cal.first_session, cal.last_session)
+    )
+    inside = np.asarray((days >= first) & (days <= last))
+    if not inside.any():
+        return weekday
+    lo, hi = days[inside].min(), days[inside].max()
+    sessions = pd.DatetimeIndex(cal.sessions_in_range(lo, hi))
+    if sessions.tz is not None:
+        sessions = sessions.tz_localize(None)
+    listed = np.asarray(days.isin(sessions.normalize()))
+    return np.where(inside, listed, weekday)
+
+
+def drop_off_session_bars(
+    frame: pd.DataFrame, symbol: str, clock: SessionClock, *, provider: str
+) -> pd.DataFrame:
+    """
+    `frame`, a DAILY bar frame, without the bars dated on a day `clock`'s
+    venue held no session; each one disclosed under `dropped_off_session_bars`.
+
+    WHERE SUCH A BAR COMES FROM. A feed whose daily bar is a UTC day files
+    every print under the UTC date it happened on. A US listing trades
+    after hours until 20:00 New York, which in winter is 01:00 UTC on the
+    NEXT day: Friday evening's last hour becomes a Saturday bar, and the
+    evening before a holiday becomes a bar dated on the holiday. Measured on
+    Nasdaq's own tape for 2019-2025, AAPL carried 113 Saturday bars, each a
+    few thousand shares against a session's tens of millions.
+
+    WHY DROPPED RATHER THAN KEPT. A panel counts sessions by counting rows.
+    Kept, the fragment is a session to every consumer: a five-bar return
+    label spans four real sessions when one of these falls inside it, a
+    20-bar lookback covers 19, and a volume measure reads it as a day on
+    which nobody traded -- a volume surprise of about -8.5 standard
+    deviations on every such row of a real panel. The prints it carries
+    are after-hours prints of the session before it, which the next bar's
+    open moves on from.
+
+    Holidays are judged by the venue's exchange calendar when the optional
+    `exchange_calendars` package is installed and the date is inside its
+    range; otherwise by the weekday alone, which drops a weekend bar and
+    keeps a holiday one. A frame with nothing to drop is returned as it
+    came, minus any disclosure an earlier serving left on it.
+    """
+    if frame is None or len(frame) == 0:
+        return frame
+    frame.attrs.pop(OFF_SESSION_KEY, None)
+    labels = pd.DatetimeIndex(frame.index)
+    if labels.tz is not None:
+        labels = labels.tz_localize(None)
+    days = labels.normalize()
+    off = ~_session_days(clock, days)
+    if not off.any():
+        return frame
+    kept = frame.loc[~off].copy()
+    # Set explicitly: `.copy()` keeps attrs in recent pandas only.
+    kept.attrs = dict(frame.attrs)
+    dates = [_label(x) for x in labels[off]]
+    kept.attrs[OFF_SESSION_KEY] = dates
+    logger.warning(
+        "[%s] %s: dropped %d daily bar(s) dated on days with no session (%s) "
+        "-- after-hours prints filed under the next UTC date",
+        provider,
+        symbol,
+        len(dates),
+        _listed(dates),
+    )
+    return kept
+
+
 _PERIOD_RE = re.compile(r"^(\d+)\s*(d|day|wk|w|week|mo|month)s?$", re.IGNORECASE)
 
 
@@ -491,6 +583,16 @@ def describe_disclosures(symbol: str, attrs: Mapping[str, Any]) -> List[str]:
             f"were dropped as missing bars ({_listed(missing)}). A return across "
             "a dropped bar spans both sessions as one observation; indicators "
             "step over the bar the way they step over any gap."
+        )
+    off_session = list(attrs.get(OFF_SESSION_KEY) or [])
+    if off_session:
+        notes.append(
+            f"{symbol}: {len(off_session)} daily bar(s) were dated on days the "
+            f"venue held no session and were dropped ({_listed(off_session)}). "
+            "The feed's daily bar is a UTC day, so the evening's after-hours "
+            "prints land under the next UTC date -- a Saturday after a "
+            "Friday, the holiday after its eve. Kept, each would count as a "
+            "session in every lookback and label horizon."
         )
     if attrs.get(PARTIAL_KEY):
         session = attrs.get(PARTIAL_SESSION_KEY) or "the last bar"

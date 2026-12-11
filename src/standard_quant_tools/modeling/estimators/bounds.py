@@ -33,7 +33,7 @@ from standard_quant_tools.error import ValidationError
 class ParamBound:
     """One parameter's accepted type and range."""
 
-    kind: str  # "int" | "float" | "bool" | "str"
+    kind: str  # "int" | "float" | "bool" | "str" | "estimators"
     minimum: Optional[float] = None
     maximum: Optional[float] = None
     choices: Optional[Tuple[Any, ...]] = None
@@ -47,6 +47,12 @@ class ParamBound:
             raise ValidationError(
                 f"estimator {estimator!r}: parameter {name!r} may not be None."
             )
+
+        if self.kind == "estimators":
+            from .stacking import validate_base_list
+
+            validate_base_list(estimator, name, value)
+            return
 
         if self.kind == "bool":
             if not isinstance(value, bool):

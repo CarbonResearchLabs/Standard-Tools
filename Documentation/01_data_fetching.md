@@ -808,7 +808,7 @@ publishes several equity datasets and they are not the same tape:
 |---|---|---|
 | `EQUS.SUMMARY` | the consolidated tape exactly (`ohlcv-1d`, from 2024-07-01) | any daily window it covers, first |
 | `EQUS.MINI` | a **sample** feed — 2-4% of consolidated volume, a UTC-day close | the daily fallback before 2024-07-01 |
-| `XNAS.BASIC`, `XNAS.ITCH` | one venue's feeds (`XNAS.ITCH` also carries depth) | intraday bars, ticks, quotes, depth |
+| `XNAS.BASIC`, `XNAS.ITCH` | one venue's feeds (`XNAS.ITCH` also carries depth) | intraday bars, ticks, quotes, depth; the daily answer for a window opening before the sample feed's first date (2023-03-28) |
 
 `EQUS.MINI` used to be the default and was documented as the consolidated
 tape, so daily closes and volumes read a few percent low with no warning.
@@ -847,6 +847,39 @@ would put a volume step at the seam), but the frame now carries
 from, the dataset that served, and the advice to split the request there —
 a warning is logged, and `fetch_ohlcv`'s result and
 `preflight_vendor_request` both carry it as a warning.
+
+**A daily equity bar is a session.** Every feed but the summary closes its
+daily bar at UTC midnight, and a US listing trades after hours until 20:00
+New York -- 01:00 UTC in winter. So the evening's last hour is filed under
+the NEXT UTC date: a Saturday after every winter Friday, a holiday after
+its eve. Measured on `XNAS.ITCH` for 2019-2025, AAPL's daily history held
+113 Saturday bars and one on Thanksgiving 2020, each a few thousand shares
+against a session's tens of millions. In a modeling panel they were 5% of
+the rows, each a "session" with a volume surprise near -8.5 standard
+deviations, and every five-bar label spanning one covered four real
+sessions. A daily equity bar from a UTC-day feed dated on a day the market
+held no session is now dropped when the frame is served -- from either
+cache too -- and named in `attrs["dropped_off_session_bars"]` and the
+tool's warnings. Holidays are judged by the NYSE calendar when the optional
+`exchange_calendars` package is installed; without it a weekend is still
+caught and a holiday kept. The summary feed's bar is the session and is
+never judged. What the venue tape's daily bar still is, and says so in
+`get_metadata`: a UTC day, so its open can be the previous evening's
+after-hours print and its close a print after the session's, with one
+venue's share of the volume.
+
+**A model is scored on the feed it was trained on.** Which feed answers
+depends on where the window STARTS, so a panel built from 2019 learned the
+venue tape, and `score_model`'s default 400-day lookback on a recent date
+opens after 2024-07-01 and would be answered by the summary feed -- about
+three times the volume and the session's own close, inputs the model never
+saw. The manifest records the feed per entity (`data_sources`); scoring now
+pins that feed for its build (`databento_provider.pinned_bar_feed`, a
+context variable, so it reaches the universe's and the benchmark's fetches
+on the async fetch's threads), and refuses by name when the bars still came
+from another feed, or when the training bars came from more than one. A
+model registered before feeds were recorded is scored as before, with a
+warning that the feed could not be held.
 
 **A bad symbol fails on the vendor's first answer.** A request whose
 symbology report says the symbol was not found, with no records, raises

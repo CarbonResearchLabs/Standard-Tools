@@ -284,45 +284,6 @@ def _empirical(sample: np.ndarray, confidence: float) -> Tuple[float, float, int
     return float(-threshold), es, int(len(tail))
 
 
-class _GarchFilter:
-    """The library's GARCH(1,1), fitted on a window and refitted every
-    `refit_every` forecasts; each forecast filters its own window with the
-    latest fit made from data before it."""
-
-    def __init__(self, refit_every: int) -> None:
-        self.refit_every = int(refit_every)
-        self.fit: Optional[Dict[str, Any]] = None
-        self.mu = 0.0
-        self.n_fits = 0
-        self.n_not_converged = 0
-        self.n_alpha_at_bound = 0
-        self.persistence: List[float] = []
-
-    def step(self, window: np.ndarray, position: int) -> Tuple[np.ndarray, float]:
-        """Standardized residuals of the window and the one-step forecast
-        volatility for the date after it. `position` counts forecasts from 0;
-        a refit happens at 0, refit_every, 2 * refit_every, ..."""
-        if self.fit is None or position % self.refit_every == 0:
-            fitted = _garch.garch_volatility_forecast(
-                pd.Series(window), forecast_horizon=1
-            )
-            self.fit = fitted
-            self.mu = float(window.mean())
-            self.n_fits += 1
-            self.n_not_converged += 0 if fitted["converged"] else 1
-            self.n_alpha_at_bound += 1 if "alpha" in fitted["at_bound"] else 0
-            self.persistence.append(float(fitted["persistence"]))
-        fit = self.fit
-        omega, alpha, beta = fit["omega"], fit["alpha"], fit["beta"]
-        resid = window - self.mu
-        resid_sq = resid**2
-        sigma2 = _garch._garch11_variance_recursion(resid_sq, omega, alpha, beta)
-        # One recursion step past the window: the variance of the date after
-        # its last return, as garch_volatility_forecast takes it.
-        next_var = float(omega + alpha * resid_sq[-1] + beta * sigma2[-1])
-        return resid / np.sqrt(sigma2), math.sqrt(max(next_var, _garch._MIN_SIGMA2))
-
-
 def forecast_var_series(
     returns: pd.Series,
     *,
@@ -459,12 +420,14 @@ def forecast_var_series(
             es[i] = sigma * density / p
         diagnostics["ewma_lambda"] = lam
     else:
-        garch = _GarchFilter(refit_every)
+        garch = _garch.GarchFilter()
         exceedances: List[int] = []
         shapes: List[float] = []
         n_unbounded = 0
         for i, t in enumerate(positions):
-            standardized, sigma = garch.step(values[t - window : t], i)
+            standardized, sigma = garch.step(
+                values[t - window : t], refit=i % refit_every == 0
+            )
             mu = garch.mu
             # var_z and es_z are the standardized LOSS quantile and tail mean:
             # r = mu + sigma z, so VaR = -mu + sigma var_z and likewise ES.
@@ -506,7 +469,7 @@ def forecast_var_series(
             garch_fits=garch.n_fits,
             garch_not_converged=garch.n_not_converged,
             garch_persistence=garch.persistence[-1],
-            refit_every=garch.refit_every,
+            refit_every=int(refit_every),
         )
         if garch.n_not_converged:
             warnings.append(

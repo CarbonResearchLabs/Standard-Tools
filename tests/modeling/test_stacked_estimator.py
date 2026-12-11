@@ -1,0 +1,220 @@
+"""
+A stacked estimator, fitted by nested temporal cross-fitting inside every
+outer fold.
+
+Planted answers: a target that is a nonlinear function of one feature, a
+linear base that can see part of it and a boosted base that can see all of
+it -- the stack must weight the booster, and score with it out of sample;
+the inner folds must purge a label that reaches into their block, which a
+stack fitted with the purge removed fails; the plan must count every base
+fit; and every refusal says what to change.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from standard_quant_tools.error import ValidationError
+from standard_quant_tools.modeling import engine
+from standard_quant_tools.modeling.engine import run_experiment
+from standard_quant_tools.modeling.estimators.registry import (
+    ESTIMATOR_REGISTRY,
+    validate_params,
+)
+from standard_quant_tools.modeling.plan import fits_inside_one
+from standard_quant_tools.modeling.samples import SampleIndex
+from standard_quant_tools.modeling.specs import (
+    EstimatorSpec,
+    ModelSpec,
+    ValidationSpec,
+)
+
+DATES = pd.bdate_range("2020-01-01", periods=360)
+ENTITIES = [f"E{i:02d}" for i in range(12)]
+HORIZON = 5
+BOOST = {"type": "lightgbm", "params": {"n_estimators": 60, "num_leaves": 7}}
+STACK = {"base": [{"type": "ridge"}, BOOST], "inner_folds": 3}
+VALIDATION = ValidationSpec(
+    scheme="expanding", train_window=150, test_window=50, embargo=HORIZON
+)
+
+
+def _dataset(seed=0):
+    rng = np.random.default_rng(seed)
+    index = pd.MultiIndex.from_product([DATES, ENTITIES], names=["date", "entity"])
+    n = len(index)
+    f0, f1 = rng.normal(size=n), rng.normal(size=n)
+    target = 0.5 * np.sin(2 * f0) + 0.5 * rng.normal(size=n)
+    panel = pd.DataFrame({"f0": f0, "f1": f1, "target": target}, index=index)
+    panel = panel.reset_index()
+    position = {d: i for i, d in enumerate(DATES)}
+    panel["label_end_date"] = [
+        DATES[min(position[d] + HORIZON, len(DATES) - 1)] for d in panel["date"]
+    ]
+    return {
+        "panel": panel,
+        "feature_ids": ["f0", "f1"],
+        "target_id": f"forward_return:{HORIZON}",
+        "data_hash": f"planted{seed}",
+    }
+
+
+def _run(estimator: EstimatorSpec, **spec):
+    return run_experiment(
+        _dataset(),
+        ModelSpec(
+            task="regression", estimator=estimator, validation=VALIDATION, **spec
+        ),
+        dataset_id="planted",
+    )
+
+
+class TestWhatItLearns:
+    @pytest.fixture(scope="class")
+    def stacked(self):
+        return _run(EstimatorSpec(type="stacked", params=STACK))
+
+    def test_the_base_that_sees_the_signal_gets_the_weight(self, stacked):
+        for fold in stacked["validation_report"]["folds"]:
+            weights = fold["stacking"]["weights"]
+            assert weights["lightgbm"] > weights["ridge"]
+        refit = stacked["validation_report"]["refit_stacking"]["weights"]
+        assert refit["lightgbm"] > 0.8
+
+    def test_it_scores_like_its_best_base_out_of_sample(self, stacked):
+        ridge = _run(EstimatorSpec(type="ridge"))
+        assert stacked["oos_metrics"]["r2"] > ridge["oos_metrics"]["r2"] + 0.1
+
+    def test_each_fold_says_what_its_weights_were_fitted_on(self, stacked):
+        record = stacked["validation_report"]["folds"][0]["stacking"]
+        assert set(record) == {
+            "weights",
+            "intercept",
+            "inner_rows",
+            "inner_correlation",
+        }
+        assert record["inner_rows"] > 0
+        assert all(w >= 0 for w in record["weights"].values())
+
+
+def _fit_directly(y, label_end, inner_folds=3):
+    """One stack fit, on one window, as the engine makes it."""
+    rng = np.random.default_rng(1)
+    n = len(y)
+    X = rng.normal(size=(n, 2))
+    dates = np.repeat(
+        np.asarray(DATES[: n // len(ENTITIES)], dtype="datetime64[ns]"), len(ENTITIES)
+    )
+    index = SampleIndex(
+        dates=dates, entities=np.tile(ENTITIES, n // len(ENTITIES)), label_end=label_end
+    )
+    model = engine._instantiate(
+        ESTIMATOR_REGISTRY[("regression", "stacked")],
+        {"base": [{"type": "ridge"}, {"type": "lasso"}], "inner_folds": inner_folds},
+        7,
+    )
+    engine._fit(model, X, y, None, index=index, horizon=0)
+    return model, X, dates
+
+
+class TestTheInnerFoldsArePurged:
+    def test_a_label_reaching_into_an_inner_block_does_not_train_it(self):
+        """Labels that run to the window's end reach into every inner test
+        block, so every inner training row is purged and the stack has no
+        out-of-sample prediction to fit its weights on. A stack without the
+        purge fits weights here, on rows whose outcomes it then scores."""
+        n = 120 * len(ENTITIES)
+        y = np.random.default_rng(2).normal(size=n)
+        far = np.full(n, np.datetime64(DATES[200], "ns"))
+        with pytest.raises(ValidationError, match="no out-of-sample base"):
+            _fit_directly(y, far)
+
+    def test_labels_that_end_in_time_fit(self):
+        n = 120 * len(ENTITIES)
+        y = np.random.default_rng(2).normal(size=n)
+        model, _, dates = _fit_directly(y, None)
+        assert model.inner_rows_ > 0
+
+    def test_it_needs_the_dates_the_engine_supplies(self):
+        model = engine._instantiate(
+            ESTIMATOR_REGISTRY[("regression", "stacked")], {"base": STACK["base"]}, 7
+        )
+        with pytest.raises(ValidationError, match="given none"):
+            model.fit(np.zeros((10, 2)), np.zeros(10))
+
+
+class TestTheSpecIsChecked:
+    def test_base_is_required(self):
+        with pytest.raises(ValidationError, match="needs params.base"):
+            validate_params("regression", "stacked", {"inner_folds": 3})
+
+    def test_a_stack_cannot_hold_a_stack(self):
+        with pytest.raises(ValidationError, match="cannot contain a stack"):
+            validate_params(
+                "regression",
+                "stacked",
+                {"base": [{"type": "ridge"}, {"type": "stacked"}]},
+            )
+
+    def test_a_base_param_is_checked_by_its_own_schema(self):
+        with pytest.raises(ValidationError, match="does not accept"):
+            validate_params(
+                "regression",
+                "stacked",
+                {"base": [{"type": "ridge", "params": {"bogus": 1}}, BOOST]},
+            )
+
+    def test_one_base_is_not_a_stack(self):
+        with pytest.raises(ValidationError, match="2 to 5"):
+            validate_params("regression", "stacked", {"base": [{"type": "ridge"}]})
+
+    def test_it_is_a_regression_estimator(self):
+        assert ("classification", "stacked") not in ESTIMATOR_REGISTRY
+
+    def test_too_short_a_window_says_so(self):
+        n = 3 * len(ENTITIES)
+        with pytest.raises(ValidationError, match="inner"):
+            _fit_directly(np.zeros(n), None, inner_folds=4)
+
+
+def test_the_plan_counts_every_base_fit():
+    spec = ModelSpec(
+        task="regression",
+        estimator=EstimatorSpec(type="stacked", params=STACK),
+        validation=VALIDATION,
+    )
+    assert fits_inside_one(spec) == 2 * (3 + 1)
+    plain = ModelSpec(
+        task="regression", estimator=EstimatorSpec(type="ridge"), validation=VALIDATION
+    )
+    assert fits_inside_one(plain) == 1
+
+
+def test_a_stack_with_nothing_to_weight_says_it_predicts_a_constant():
+    """Pure noise: no base's inner predictions correlate positively with
+    the target in every fold, so some weights are all zero, and the run
+    says which folds -- and whether the deployed refit is one -- predict a
+    constant."""
+    data = _dataset()
+    data["panel"]["target"] = np.random.default_rng(5).normal(size=len(data["panel"]))
+    result = run_experiment(
+        data,
+        ModelSpec(
+            task="regression",
+            estimator=EstimatorSpec(
+                type="stacked", params={"base": [{"type": "ridge"}, {"type": "lasso"}]}
+            ),
+            validation=VALIDATION,
+        ),
+        dataset_id="noise",
+    )
+    empty = [
+        f
+        for f in result["validation_report"]["folds"]
+        if not any(w > 0 for w in f["stacking"]["weights"].values())
+    ]
+    warned = [w for w in result["warnings"] if "weights are all zero" in w]
+    assert bool(empty) == bool(warned)
+    assert empty, "the planted noise should leave at least one fold unweighted"

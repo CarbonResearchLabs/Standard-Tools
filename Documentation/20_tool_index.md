@@ -42,7 +42,7 @@ scoped to four categories rather than all of them, so it advertises 61 of the
 | Runtime | Tools | Schema cost | Categories | Deep documentation |
 |---|---:|---:|---|---|
 | `research` | 46 | 75 KB | `screener`, `analysis`, `quant_research` | [08_analysis.md](08_analysis.md), [23_inference.md](23_inference.md) |
-| `modeling` | 38 | 214 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
+| `modeling` | 38 | 215 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
 | `backtest` | 35 | 102 KB | `backtest_execution`, `backtest_validation`, `custom_signal` | [04_backtesting.md](04_backtesting.md), [24_overfitting.md](24_overfitting.md) |
 | `meta` | 25 | 25 KB | `discovery`, `provenance` | [27_meta.md](27_meta.md), [10_auditability.md](10_auditability.md) |
 | `portfolio` | 23 | 57 KB | `portfolio_risk` | [05_portfolio.md](05_portfolio.md) |
@@ -523,7 +523,7 @@ Inspect a registered model's summary/importance/validation/lineage/provenance. T
 Attach point-in-time records to a built dataset, each panel row getting the most recent record AVAILABLE by then. Strictly backward and inclusive: a filing released before a bar's close is usable on it, one released after is not, and a row with nothing available yet gets NaN rather than zero or the eventual value. A restatement is a second row with the same event_time and a later available_time, and the join returns whichever version was current at each date.
 
 **Required:** `dataset_id`, `records`  
-**Optional:** `fields`, `entity_scoped`, `prefix`, `max_staleness_days`
+**Optional:** `fields`, `entity_scoped`, `prefix`, `max_staleness_days`, `date_stamps`
 
 #### `list_datasets`
 

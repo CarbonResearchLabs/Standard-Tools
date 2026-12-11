@@ -54,6 +54,20 @@ from .validation.walk_forward import (
 )
 
 
+def fits_inside_one(model_spec: ModelSpec) -> int:
+    """
+    Base fits behind ONE fit of the spec's estimator: one, except for a
+    stack, which fits each base once per inner block and once more on the
+    whole window -- len(base) x (inner_folds + 1). Counted, so a budget's
+    max_fits reads what the run really fits rather than one per stack.
+    """
+    estimator = model_spec.estimator
+    if estimator.type != "stacked":
+        return 1
+    params = estimator.params or {}
+    return len(params.get("base") or []) * (int(params.get("inner_folds", 4)) + 1)
+
+
 def fits_per_estimator(model_spec: ModelSpec) -> int:
     """
     How many estimator fits one "fit" of this spec costs.
@@ -64,7 +78,8 @@ def fits_per_estimator(model_spec: ModelSpec) -> int:
     that asks for quantiles fits the estimator once more per level, and
     one that asks for a conformal interval refits it once per calibration
     block. The inner search does neither for its candidates, so this
-    applies to the outer fit and the refit only.
+    applies to the outer fit and the refit only. Each of those is a stack's
+    whole set of base fits when the estimator is one (`fits_inside_one`).
     """
     fits = 1
     if getattr(model_spec.estimator, "calibration", "none") != "none":
@@ -73,7 +88,7 @@ def fits_per_estimator(model_spec: ModelSpec) -> int:
     intervals = getattr(model_spec, "intervals", None)
     if intervals is not None:
         fits += int(intervals.calibration_folds)
-    return int(fits)
+    return int(fits * fits_inside_one(model_spec))
 
 
 def fit_count(
@@ -400,7 +415,7 @@ def plan_experiment(
             if search is not None
             else 0
         )
-        n_fits = per_fit + n_candidates * n_inner
+        n_fits = per_fit + n_candidates * n_inner * fits_inside_one(model_spec)
         span = {
             "train_start": _date_label(date_values[train_pos[0]]),
             "train_end": _date_label(date_values[train_pos[-1]]),
@@ -450,7 +465,9 @@ def plan_experiment(
         if search is not None
         else 0
     )
-    n_fits_final_search = int(n_candidates * n_inner_final)
+    n_fits_final_search = int(
+        n_candidates * n_inner_final * fits_inside_one(model_spec)
+    )
     final_search_hash = (
         _content_hash(
             {

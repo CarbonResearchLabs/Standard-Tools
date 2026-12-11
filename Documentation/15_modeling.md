@@ -64,7 +64,7 @@ because the order is the point.
 | `check_leakage` | a feature set → whether it is temporally safe to fit on, from each feature's declared temporal support, answered **before** a dataset is built with it; with a `dataset_id`, the empirical lead-lag screen also runs on the built panel, and `scope` says which of the two `safe` rests on. With a `dataset_id` the names are read through the dataset: a column name (an alias such as `mom_126`) is checked under the catalog id its spec records and screened as itself, a catalog id is screened through every column built from it, and omitting `feature_ids` checks the dataset's own features. An external panel's columns declare nothing, so it is screened only and `scope` is `empirical_only`. `feature_ids=[]` is refused, with or without a `dataset_id`: an empty set passes every check vacuously, and used to come back `safe: true`. Without a `dataset_id`, omit it to check the whole registry |
 | `build_model_dataset` | `DatasetSpec` → fetches OHLCV, computes features + target, persists a Parquet panel, returns a `dataset_id` |
 | `register_external_panel` | a Parquet/CSV feature matrix computed ELSEWHERE → a `dataset_id`, without copying it. Declares one label or SEVERAL, each with its own horizon, so one panel serves a whole horizon curve. A file holding an (entity, date) pair twice is refused. The path must lie in the runs directory or a directory listed in `SQT_EXTERNAL_DIRS` |
-| `build_model_ensemble` | several `model_id`s → one combined `sqt://predictions` reference, from their OUT-OF-SAMPLE series only. Reports the pairwise correlation that says whether it was worth building, and `correlation_basis` saying whether that correlation was taken on ranks or on levels. The reference carries no realized outcome, so `score_predictions` refuses it directly — run it through `attach_model_outcomes` first, which the description and a run-time warning both say |
+| `build_model_ensemble` | several `model_id`s → one combined `sqt://predictions` reference, from their OUT-OF-SAMPLE series only. `method='stacked'` learns non-negative weights on within-date ranks walk-forward, each block of 21 dates weighted only from labels that had ENDED before it, and returns `stacking.verdict`: `use_stacked` when some base model's training rank IC clears an overlap-deflated |t| ≥ 2, else `prefer_rank_mean` (measured on ten Databento names over 2019–2025: ridge, LightGBM and an MLP reached t = 1.82, 0.70 and −0.10, and the verdict was `prefer_rank_mean`). Reports the pairwise correlation that says whether it was worth building, and `correlation_basis` saying whether that correlation was taken on ranks or on levels. The reference carries no realized outcome, so `score_predictions` refuses it directly — run it through `attach_model_outcomes` first, which the description and a run-time warning both say |
 | `analyze_model_errors` | a `model_id` → where its errors are, by entity, period, prediction decile and any feature's decile, plus whether its SCALE is right. The question an R2 cannot answer |
 | `list_datasets` | → every built panel, newest first, with row/entity/feature counts and date span |
 | `inspect_dataset` | `dataset_id` → what one dataset holds, the counterpart of `inspect_model`: each column's FeatureSpec (catalog id, parameter overrides, alias, lags and the lag columns they added), the target and its horizon, the requested universe beside the entities the panel holds and the feed that answered for each, the requested and realised span, rows, dates, provider, interval, calendar, missing-data policy, `drop_attribution`, the warnings recorded at build, and `price_jumps`, `bars_adjusted` (the provider's `split_adjusted`), `return_basis` (whether the returns the labels and features were computed from include dividends: `total_return`, `price_return`, `mixed` or `unknown`), `data_hash_version` and `built_with` where the build recorded them. Reads `dataset_meta.json` and `dataset_spec.json`, the spec checked against its recorded hash; the panel is not read or hashed (1.9 ms on a 31,680-row dataset whose panel takes 16 ms to read and hash). An external panel reports `storage: "external"` and the file it reads |
@@ -472,6 +472,27 @@ to be a table here, and the table said 21 entries when the registry held
   jumps; a single jump moves the squared-return estimator by an order of
   magnitude and this one barely, since the jump enters only through two
   cross products.
+- `risk.garch_volatility` and `risk.hmm_stress_probability` are generated
+  by a fitted model, refit every `refit_every` bars (21) on the trailing
+  `window` (504) log returns, on the date-fixed grid the PCA features use,
+  with the state carried forward bar by bar between refits. The GARCH is
+  `analysis.garch.GarchFilter`, the filter `forecast_var_series`'
+  `filtered_historical` and `evt_garch` methods step, given the date grid as
+  its refit schedule; the value is the annualized volatility forecast for
+  the next `horizon` bars from the shock and variance known at t. The HMM is two Gaussian states fitted by Baum-Welch
+  (`analysis.hmm`), ordered by variance at every refit so the labels
+  cannot swap; the value is the **filtered** probability of the stressed
+  state, `P(S_t | r_1..r_t)`. The smoothed one, `P(S_t | r_1..r_T)`, reads
+  returns after t and is never emitted: a test appends bars after t and
+  requires every earlier value bit-identical, and a smoothing variant
+  fails it. On a planted GARCH path the forecast tracks the true
+  conditional volatility, and on a planted two-regime series the
+  probability separates the true states at an AUC above 0.9. On 29
+  Databento Nasdaq names over 2018-2025 (5-day target, 13 expanding
+  folds), a ridge of these two features alone had a rank IC of 0.055,
+  HAC t 2.94, and LightGBM 0.039, t 2.63, where `risk.realized_volatility`
+  alone had t 1.43 and the ten-feature model none; eight specifications
+  were compared to find that, so it is a lead, not a finding.
 - `volume.amihud_illiquidity` is Amihud's price impact: mean `|return|`
   per dollar traded over the window, per million. Twice the volume is
   half the value; a bar with no volume is left out of the mean rather
@@ -837,6 +858,40 @@ not adjusted.
   and says so (`DECLARED SPLIT OUTSIDE THE BARS`).
 - An empty table (the default) stays out of `spec_hash`, so a dataset built
   before the field existed hashes as before.
+
+**Inferring a split from the bars.** `infer_splits=True` adjusts the splits
+the bars themselves show, through the same path as a declared one (an
+inferred split and the same split declared build the same panel, bit for
+bit). A screened move is taken as a split only on two independent pieces of
+evidence: the close moved within 10% of a listed ratio of 2:1 or more (or a
+1:2 reverse split or deeper), and the share-volume level -- the median of up
+to 20 sessions from the bar on against up to 20 before, at least ten each
+side -- moved by the same ratio the other way, within a factor of two. A
+crash halves a price and leaves the volume level where it was, or doubles
+it for a week; a 2:1 split doubles every later session's share count. 3:2
+is never inferred: a 33% fall is an ordinary bad day often enough that a
+volume coincidence would make it a split.
+
+Measured on a real Databento panel of 30 Nasdaq names over 2019-2025, the
+rule found all twelve splits the issuers declared -- AAPL 4:1, NVDA 4:1
+and 10:1, AMZN and GOOGL 20:1, AVGO and LRCX 10:1, ISRG, CSX and PANW 3:1,
+PANW 2:1, ORLY 15:1 -- each on the bar the price moved, with volume factors
+of 2.2 to 15.3, and declined the one split-sized move that was not one.
+
+The bars are read whenever they are not known to be adjusted, and the
+result is applied only when asked, so a default build says what it found:
+
+| Note | What it means |
+|---|---|
+| `... read as splits ... NOT adjusted` | Moves the rule would adjust; `infer_splits=True` adjusts them. |
+| `split(s) inferred from the bars and adjusted` | What `infer_splits=True` adjusted, with each move and volume factor, returned as `corporate_actions_inferred`. |
+| `TICKER CHANGING HANDS` | The volume moved many times further than any split explains (more than ten times off the ratio): the bars either side are two securities under one symbol. Measured: Databento's `META` before 2022-06-09 is the Roundhill metaverse ETF that held the ticker until the company took it -- a +1404% close and forty times the ETF's volume. The bars before the move are not this entity's; start the window after it. |
+| `NOT inferred to be splits` | Split-sized moves the volume did not confirm, or with too few sessions around them to tell; left in the bars, and named by `PRICE JUMPS` too. |
+
+A declared split within five days of an inferred one stands in its place.
+Off (the default) stays out of `spec_hash`. Scoring rebuilds from the
+bundled spec, so a model trained with inference infers on its scoring
+window too.
 
 **At scoring.** `score_model` rebuilds from the model's bundled spec, so the
 same table adjusts the scoring bars (keeping the splits of the entities
@@ -1560,6 +1615,43 @@ horizon, `ModelManifest.target_id` would stop being a single value, and
 all change shape. Run the horizons as separate experiments instead — they
 already share the panel, the rows and the folds, which is what made them
 comparable in the first place.
+
+### A stacked estimator, cross-fitted inside every fold
+
+`EstimatorSpec(type="stacked", params={"base": [{"type": "ridge"}, {"type": "lightgbm", "params": {...}}], "inner_folds": 4})`
+is one regression estimator to the engine, so every walk-forward fold, the
+deployed refit and a conformal refit fit the whole stack the way they fit
+anything else. Inside one fit -- one outer training window -- the window's
+dates are cut into expanding inner walk-forward folds (the search's sizing
+rule, an embargo of the label horizon, every training row purged whose
+label reaches into the block); each base predicts each inner block from
+the blocks before it; non-negative least squares with an intercept fits
+the weights on those predictions; and every base is refit on the whole
+window. No weight that predicts a row was fitted with that row's outcome,
+and the outer test rows never enter the window at all. Removing the inner
+purge fails `test_stacked_estimator.py`.
+
+- 2 to 5 bases, each a registered regression estimator whose params its own
+  schema checks; a stack cannot hold a stack. Bases fit on one thread, and
+  a base with early stopping keeps its window's last dates for it as it
+  would alone.
+- Each fold's `validation_report.folds[i].stacking` holds the weights, the
+  intercept, the inner rows they were fitted on and each base's
+  correlation with the target over them; `refit_stacking` holds the
+  deployed refit's. A run whose weights are all zero says so: the stack
+  then predicts its intercept, one number for every row.
+- The plan counts `len(base) x (inner_folds + 1)` fits per stack fit, so a
+  budget's `max_fits` reads what the run fits. One fit cost 0.02 s with
+  ridge and lasso, 0.58 s with ridge and LightGBM and 14.8 s with ridge
+  and an MLP on a 15,030-row, 8-feature window.
+- Measured: on a planted target `0.5 sin(2 f0)` plus noise, ridge reached an
+  out-of-sample R² of 0.050, LightGBM 0.327 and the stack 0.324, weighting
+  LightGBM 0.84 to 0.95. On ten Databento names over 2019-2025 the deployed
+  refit weighted ridge and LightGBM 0 and 0, and the run said so.
+- `build_model_ensemble(method='stacked')` is the other stack: it weights
+  models already registered, walk-forward over their out-of-sample
+  predictions, and publishes a series rather than a model `score_model`
+  can deploy.
 
 ### The two optional boosters, and why they are worth installing
 
@@ -3324,7 +3416,7 @@ restated figure, **the version that was current at t, not the final one**.
 Reproducing a historical decision means seeing the numbers as they were,
 mistakes included.
 
-Three details that are load-bearing:
+Four details that are load-bearing:
 
 - `validate_pit_frame` rejects `available_time < event_time`. A record
   available before the period it describes has ended is not a tight
@@ -3333,6 +3425,18 @@ Three details that are load-bearing:
 - `max_staleness` bounds how old a record may be and still be used. Without
   it, a feed that stops updating supplies its last value forever and the
   model learns from a number that stopped being a measurement years ago.
+- **A date is not a time.** When every `available_time` is a bare date --
+  a filing date is -- the stamp says which day the record appeared, not
+  whether it beat that day's close. Under the inclusive rule a filing
+  dated D that reached the market at 16:05 sat on the daily row D, whose
+  forward-return label, measured from D's close, is the market's reaction
+  to it: the feature and the outcome carried the same news. So a
+  date-stamped record is usable from the day after its date
+  (`date_stamps="next_day"` on `asof_join` and `join_point_in_time`,
+  `DatasetSpec.pit_date_stamps` for the built-in fundamentals, all
+  defaulting to it). `"same_day"` restores the old reading, for dates known
+  to mean before the open. A record set with real times of day is joined
+  on them either way.
 - The join **sorts both sides itself**. `pandas.merge_asof` requires sorted
   input and does not raise when it is missing — it silently produces wrong
   matches.
@@ -5113,7 +5217,7 @@ every size and is not gated.
 Not built here, and not accidentally half-built either:
 
 - **Semantic feature search** — `list_features` is a plain catalog
-  lookup. A catalog of thirty-eight entries doesn't need ranking; revisited
+  lookup. A catalog of forty entries doesn't need ranking; revisited
   only if the catalog grows large enough that it does.
 - **Point-in-time fundamentals beyond Polygon** — Polygon's quarterly and
   annual financials are the shipped point-in-time source, and a registered

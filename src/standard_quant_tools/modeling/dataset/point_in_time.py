@@ -124,6 +124,7 @@ def asof_join(
     by_entity: bool = True,
     prefix: str = "",
     max_staleness: Optional[pd.Timedelta] = None,
+    date_stamps: str = "next_day",
 ) -> pd.DataFrame:
     """
     Attach each panel row the most recent record that was AVAILABLE by then.
@@ -137,6 +138,21 @@ def asof_join(
     your bars are intraday, or your availability timestamps are intraday, put
     the real timestamps in both and this stays correct — the comparison is on
     the timestamps you supply, not on calendar days.
+
+    A DATE IS NOT A TIME. When every `available_time` is a bare date --
+    midnight, as a filing date is -- the stamp says WHICH DAY the record
+    appeared and not whether it beat the close. A filing dated D that
+    reached the market at 16:05 sat on the daily row D under the inclusive
+    rule, and that row's forward-return label, measured from D's close,
+    is the market's reaction to it: the feature and the outcome it is
+    meant to predict carried the same news. `date_stamps="next_day"` (the
+    default) makes such a record usable from the day after its date -- the
+    next session on a daily panel, the next UTC day on an intraday one --
+    which is when a date-stamped record is certainly known. Pass
+    `"same_day"` only when the dates are known to mean "before the open"
+    (a vendor that stamps pre-market releases with the session they
+    precede). A record set carrying real times of day is joined on them
+    either way.
 
     `by_entity=False` joins a GLOBAL series — CPI, Fed Funds, the VIX — to
     every entity on each date. The same rule applies: a release is usable
@@ -166,6 +182,11 @@ def asof_join(
         raise ValidationError(f"asof_join: records have no column(s) {unknown}")
     if not fields:
         raise ValidationError("asof_join: no value columns to join")
+    if date_stamps not in DATE_STAMP_POLICIES:
+        raise ValidationError(
+            f"asof_join: date_stamps={date_stamps!r}; expected one of "
+            f"{list(DATE_STAMP_POLICIES)}."
+        )
 
     collisions = [f"{prefix}{f}" for f in fields if f"{prefix}{f}" in panel.columns]
     if collisions:
@@ -182,9 +203,19 @@ def asof_join(
     if by_entity:
         right_columns.append(ENTITY)
     right = records[right_columns].copy()
+    # Judged on the stamps as the caller gave them, zone and all: a date is
+    # a midnight in its own zone, not necessarily in UTC.
+    by_date = date_stamps == "next_day" and stamped_by_date(right[AVAILABLE_TIME])
     left[date_col], right[AVAILABLE_TIME] = _one_resolution(
         left[date_col], date_col, right[AVAILABLE_TIME], AVAILABLE_TIME
     )
+    if by_date:
+        stamps = right[AVAILABLE_TIME]
+        unit = getattr(stamps.dt, "unit", "ns")
+        # In the column's own resolution: a nanosecond day added to a
+        # millisecond column widens it, and merge_asof refuses keys whose
+        # resolutions differ.
+        right[AVAILABLE_TIME] = (stamps + pd.Timedelta(days=1)).dt.as_unit(unit)
 
     # merge_asof requires BOTH sides sorted by the join key, and sorts of the
     # `by` key are not enough -- an unsorted left side does not raise, it
@@ -223,6 +254,21 @@ def asof_join(
 
 
 _UNITS = ("s", "ms", "us", "ns")
+
+#: How a record set stamped only with dates is placed in time: usable from
+#: the day after its date, or on the date itself (see `asof_join`).
+DATE_STAMP_POLICIES = ("next_day", "same_day")
+
+
+def stamped_by_date(available: pd.Series) -> bool:
+    """Whether every availability stamp is a bare date: a midnight, in
+    whatever zone the column carries. An empty column is not."""
+    stamps = available.dropna()
+    if not pd.api.types.is_datetime64_any_dtype(stamps):
+        stamps = pd.to_datetime(stamps)
+    if stamps.empty:
+        return False
+    return bool((stamps == stamps.dt.normalize()).all())
 
 
 def _one_timezone(left: pd.Series, right: pd.Series) -> Tuple[pd.Series, pd.Series]:

@@ -19,7 +19,7 @@ installed. They are listed from a static declaration so this document is
 the same on every machine; `list_modeling_capabilities` reports which of
 them the running install actually has.
 
-## Features (38)
+## Features (40)
 
 | id | scope | temporal | lookback | requires | default params | description |
 |---|---|---|---|---|---|---|
@@ -43,7 +43,9 @@ them the running install actually has.
 | `risk.atr_pct` | entity | pit_safe | 14 | High, Low, Close | `period=14` | Wilder's Average True Range as a fraction of Close (normalized, comparable across differently-priced stocks). |
 | `risk.bipower_variation` | entity | pit_safe | 22 | Close | `period=20` | Jump-robust annualized volatility from consecutive absolute log returns over `period` bars; realized_volatility above it is jump variance. |
 | `risk.bollinger_pct_b` | entity | pit_safe | 20 | Close | `num_std=2.0`, `period=20` | Position of Close within its Bollinger Bands: 0=lower band, 1=upper band, 0.5 when a flat window collapses the bands onto the mean. |
+| `risk.garch_volatility` | entity | pit_safe | 505 | Close | `horizon=1`, `refit_every=21`, `window=504` | GARCH(1,1) annualized volatility forecast for the next `horizon` bars, from parameters refit every `refit_every` bars on the trailing `window` log returns (a date-fixed grid) and the shocks since. |
 | `risk.garman_klass_volatility` | entity | pit_safe | 20 | Open, High, Low, Close | `period=20` | Garman-Klass OHLC realized volatility (annualized). |
+| `risk.hmm_stress_probability` | entity | pit_safe | 505 | Close | `refit_every=21`, `window=504` | Filtered probability (returns through t only, never smoothed) that t is in the higher-variance state of a two-state Gaussian HMM refit every `refit_every` bars on the trailing `window` log returns (a date-fixed grid). |
 | `risk.parkinson_volatility` | entity | pit_safe | 20 | High, Low | `period=20` | Parkinson high-low range realized volatility (annualized). |
 | `risk.realized_semivariance` | entity | pit_safe | 21 | Close | `period=20` | Annualized downside volatility: root mean squared negative log return over `period` bars. |
 | `risk.realized_volatility` | entity | pit_safe | 20 | Open, High, Low, Close | `period=20` | Yang-Zhang realized volatility (annualized). |
@@ -62,7 +64,7 @@ them the running install actually has.
 | `volume.volume_surprise` | entity | pit_safe | 21 | Volume | `period=20` | log of this bar's volume over the trailing `period`-bar mean volume before it. |
 | `volume.vwap_deviation` | entity | pit_safe | 20 | High, Low, Close, Volume | `period=20` | (Close - VWAP) / VWAP over a trailing `period`-bar window. |
 
-## Estimators (19 always available, 8 optional)
+## Estimators (20 always available, 8 optional)
 
 Parameter values are bounded as well as named; see [15_modeling.md](15_modeling.md#parameter-values-are-bounded-not-just-named).
 
@@ -86,6 +88,7 @@ Parameter values are bounded as well as named; see [15_modeling.md](15_modeling.
 | regression | `random_forest` | `sklearn.ensemble._forest.RandomForestRegressor` | `max_depth`, `max_features`, `max_samples`, `min_samples_leaf`, `n_estimators` | sample weights, importances |
 | regression | `ridge` | `sklearn.linear_model._ridge.Ridge` | `alpha`, `fit_intercept`, `max_iter` | sample weights, coefficients |
 | regression | `sgd` | `sklearn.linear_model._stochastic_gradient.SGDRegressor` | `alpha`, `eta0`, `fit_intercept`, `l1_ratio`, `learning_rate`, `loss`, `max_iter`, `penalty`, `random_state`, `tol` | sample weights, coefficients |
+| regression | `stacked` | `standard_quant_tools.modeling.estimators.stacking.StackedRegressor` | `base`, `inner_folds` | sample weights |
 | survival | `cox_ph` | `standard_quant_tools.modeling.estimators.survival.CoxPHRegressor` | `alpha`, `max_iter`, `tol` | sample weights, coefficients |
 
 ### Optional

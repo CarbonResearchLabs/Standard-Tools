@@ -771,6 +771,24 @@ class DatasetSpec(BaseModel):
         ),
     )
 
+    infer_splits: bool = Field(
+        False,
+        description=(
+            "Adjust splits read off unadjusted bars: a close move of a split "
+            "ratio (>=2:1 or <=1:2) confirmed by the share-volume level moving "
+            "the other way. Each is returned in corporate_actions_inferred."
+        ),
+    )
+    pit_date_stamps: Literal["next_day", "same_day"] = Field(
+        "next_day",
+        description=(
+            "How a date-only stamp (midnight) is placed: 'next_day' (default) "
+            "makes it usable the day after, since a date cannot say whether it "
+            "beat the close; 'same_day' only when dates mean before the open. "
+            "Timed stamps are joined on their times."
+        ),
+    )
+
     @field_validator("pit_source")
     @classmethod
     def _pit_source_is_an_event_panel(cls, v: Optional[str]) -> Optional[str]:

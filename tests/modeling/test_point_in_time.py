@@ -16,6 +16,13 @@ The worked example throughout is an earnings figure:
 
 A join on period_end reads it a month early. A join that takes the latest
 value reads the revision two weeks early. Both are ordinary-looking joins.
+
+Those stamps are DATES, and a date does not say whether the number beat the
+close (see `TestADateIsNotATime`). The classes that test the join's
+mechanics -- versions, ordering, staleness, resolutions -- join them with
+`date_stamps="same_day"`, the reading under which "available 2026-07-29"
+means the market had it that day, so each assertion still names the date
+its story is about; the default reading is tested on its own.
 """
 
 import numpy as np
@@ -28,6 +35,11 @@ from standard_quant_tools.modeling.dataset.point_in_time import (
     coverage_report,
     validate_pit_frame,
 )
+
+
+def _same_day(panel, records, **kw):
+    """The join with dates read as known on the day they name."""
+    return asof_join(panel, records, date_stamps="same_day", **kw)
 
 
 def _panel(dates, entities=("AAA", "BBB")):
@@ -96,13 +108,17 @@ class TestAsofJoin:
     def test_a_record_is_invisible_before_it_was_published(self):
         """The headline. The quarter ended 2026-06-30; nobody had the number
         until 2026-07-29."""
-        panel = _panel(["2026-07-01", "2026-07-15", "2026-07-28", "2026-07-29"])
+        panel = _panel(
+            ["2026-07-01", "2026-07-15", "2026-07-28", "2026-07-29", "2026-07-30"]
+        )
         out = asof_join(panel, EARNINGS, fields=["eps"])
         aaa = out[out["entity"] == "AAA"].set_index("date")["eps"]
         assert pd.isna(aaa["2026-07-01"])
         assert pd.isna(aaa["2026-07-15"])
         assert pd.isna(aaa["2026-07-28"])
-        assert aaa["2026-07-29"] == 1.50
+        # A filing DATE: not known to have beaten 2026-07-29's close.
+        assert pd.isna(aaa["2026-07-29"])
+        assert aaa["2026-07-30"] == 1.50
 
     def test_a_revision_is_invisible_before_it_was_made(self):
         """
@@ -111,7 +127,7 @@ class TestAsofJoin:
         means seeing the number as it was, mistake included.
         """
         panel = _panel(["2026-08-01", "2026-08-13", "2026-08-14", "2026-09-01"])
-        out = asof_join(panel, EARNINGS, fields=["eps"])
+        out = _same_day(panel, EARNINGS, fields=["eps"])
         aaa = out[out["entity"] == "AAA"].set_index("date")["eps"]
         assert aaa["2026-08-01"] == 1.50, "saw the revision before it was made"
         assert aaa["2026-08-13"] == 1.50, "saw the revision before it was made"
@@ -119,19 +135,26 @@ class TestAsofJoin:
         assert aaa["2026-09-01"] == 1.42
 
     def test_availability_on_the_bar_itself_counts(self):
-        panel = _panel(["2026-07-29"])
-        out = asof_join(panel, EARNINGS, fields=["eps"])
-        assert out[out["entity"] == "AAA"]["eps"].iloc[0] == 1.50
+        """Inclusive at the instant: a record stamped AT the bar's own time
+        is usable on it, under either reading of dates."""
+        panel = _panel(["2026-07-29 16:00"])
+        timed = EARNINGS.assign(
+            available_time=pd.to_datetime(EARNINGS["available_time"])
+            + pd.Timedelta(hours=16)
+        )
+        for policy in ("next_day", "same_day"):
+            out = asof_join(panel, timed, fields=["eps"], date_stamps=policy)
+            assert out[out["entity"] == "AAA"]["eps"].iloc[0] == 1.50, policy
 
     def test_entities_do_not_see_each_others_records(self):
         panel = _panel(["2026-07-30"])
-        out = asof_join(panel, EARNINGS, fields=["eps"]).set_index("entity")["eps"]
+        out = _same_day(panel, EARNINGS, fields=["eps"]).set_index("entity")["eps"]
         assert out["AAA"] == 1.50
         assert pd.isna(out["BBB"]), "BBB's figure was not out until 2026-07-31"
 
     def test_the_next_quarter_supersedes_the_previous_one(self):
         panel = _panel(["2026-10-27", "2026-10-28"])
-        out = asof_join(panel, EARNINGS, fields=["eps"])
+        out = _same_day(panel, EARNINGS, fields=["eps"])
         aaa = out[out["entity"] == "AAA"].set_index("date")["eps"]
         assert aaa["2026-10-27"] == 1.42
         assert aaa["2026-10-28"] == 1.61
@@ -144,7 +167,7 @@ class TestAsofJoin:
         """
         panel = _panel(["2026-09-01", "2026-07-01", "2026-08-14", "2026-07-29"])
         shuffled = panel.iloc[np.random.default_rng(0).permutation(len(panel))]
-        out = asof_join(shuffled.reset_index(drop=True), EARNINGS, fields=["eps"])
+        out = _same_day(shuffled.reset_index(drop=True), EARNINGS, fields=["eps"])
         aaa = out[out["entity"] == "AAA"].set_index("date")["eps"]
         assert pd.isna(aaa["2026-07-01"])
         assert aaa["2026-07-29"] == 1.50
@@ -186,7 +209,7 @@ class TestGlobalSeries:
 
     def test_a_release_reaches_every_entity_from_its_release_date(self):
         panel = _panel(["2026-07-13", "2026-07-14"])
-        out = asof_join(panel, self.RELEASES, fields=["cpi"], by_entity=False)
+        out = _same_day(panel, self.RELEASES, fields=["cpi"], by_entity=False)
         by_date = out.set_index(["date", "entity"])["cpi"]
         assert pd.isna(by_date[(pd.Timestamp("2026-07-13"), "AAA")])
         assert by_date[(pd.Timestamp("2026-07-14"), "AAA")] == 3.1
@@ -209,8 +232,8 @@ class TestStaleness:
         measurement years earlier.
         """
         panel = _panel(["2026-08-14", "2026-12-01"])
-        unbounded = asof_join(panel, EARNINGS, fields=["eps"])
-        bounded = asof_join(
+        unbounded = _same_day(panel, EARNINGS, fields=["eps"])
+        bounded = _same_day(
             panel, EARNINGS, fields=["eps"], max_staleness=pd.Timedelta(days=30)
         )
         aaa_unbounded = unbounded[unbounded["entity"] == "AAA"].set_index("date")["eps"]
@@ -227,6 +250,91 @@ class TestStaleness:
                 EARNINGS,
                 fields=["eps"],
                 max_staleness=pd.Timedelta(0),
+            )
+
+
+class TestADateIsNotATime:
+    """
+    A filing date says which DAY a number appeared, not whether it beat the
+    close. On a daily panel the row dated D carries the label measured from
+    D's close, so a filing that landed after the close and was joined on D
+    put the market's reaction to it in that row's label. A date-stamped
+    record is therefore usable from the day after its date, unless the
+    caller says its dates mean before the open (see the CHANGELOG entry of
+    2026-12-11).
+    """
+
+    FILINGS = pd.DataFrame(
+        [("AAA", "2026-03-31", "2026-05-01", 7.0)],
+        columns=["entity", "event_time", "available_time", "revenue"],
+    )
+
+    def _label_leak(self, date_stamps):
+        """A planted after-close filing: the price reacts on 05-04 (the
+        next session, 05-01 being a Friday), so the 05-01 row's one-day
+        label IS the reaction. A feature that sees the filing on that row
+        predicts its own label perfectly."""
+        panel = _panel(["2026-04-30", "2026-05-01", "2026-05-04"], entities=("AAA",))
+        out = asof_join(
+            panel, self.FILINGS, fields=["revenue"], date_stamps=date_stamps
+        )
+        return out.set_index("date")["revenue"]
+
+    def test_a_filing_date_is_usable_from_the_next_day(self):
+        revenue = self._label_leak("next_day")
+        assert pd.isna(revenue["2026-04-30"])
+        assert pd.isna(revenue["2026-05-01"]), "the filing sat on its own day's row"
+        assert revenue["2026-05-04"] == 7.0
+
+    def test_the_default_is_the_next_day(self):
+        default = asof_join(
+            _panel(["2026-05-01"], entities=("AAA",)), self.FILINGS, fields=["revenue"]
+        )
+        assert default["revenue"].isna().all()
+
+    def test_same_day_is_the_old_reading_and_must_be_asked_for(self):
+        revenue = self._label_leak("same_day")
+        assert revenue["2026-05-01"] == 7.0
+
+    def test_stamps_with_times_of_day_are_joined_on_those_times(self):
+        """A real time is an answer to the question a date leaves open: a
+        stamp before the bar's instant counts on it, either way."""
+        timed = self.FILINGS.assign(available_time=["2026-05-01 13:00"])
+        panel = _panel(["2026-05-01 20:00"], entities=("AAA",))
+        for policy in ("next_day", "same_day"):
+            out = asof_join(panel, timed, fields=["revenue"], date_stamps=policy)
+            assert out["revenue"].iloc[0] == 7.0, policy
+
+    def test_an_intraday_panel_sees_a_dated_filing_only_after_its_day(self):
+        """On UTC instants: not at 20:00 on the filing date, which is after
+        a New York close the filing may or may not have beaten; from the
+        next UTC midnight on."""
+        panel = _panel(["2026-05-01 20:00", "2026-05-02 00:00"], entities=("AAA",))
+        out = asof_join(panel, self.FILINGS, fields=["revenue"]).set_index("date")
+        assert pd.isna(out.loc[pd.Timestamp("2026-05-01 20:00"), "revenue"])
+        assert out.loc[pd.Timestamp("2026-05-02 00:00"), "revenue"] == 7.0
+
+    def test_a_zoned_date_is_a_midnight_in_its_own_zone(self):
+        zoned = self.FILINGS.assign(
+            **{
+                column: pd.to_datetime(self.FILINGS[column]).dt.tz_localize(
+                    "America/New_York"
+                )
+                for column in ("event_time", "available_time")
+            }
+        )
+        panel = _panel(["2026-05-01", "2026-05-04"], entities=("AAA",))
+        out = asof_join(panel, zoned, fields=["revenue"]).set_index("date")
+        assert pd.isna(out.loc["2026-05-01", "revenue"])
+        assert out.loc["2026-05-04", "revenue"] == 7.0
+
+    def test_an_unknown_policy_is_refused_by_name(self):
+        with pytest.raises(ValidationError, match="date_stamps"):
+            asof_join(
+                _panel(["2026-05-01"]),
+                self.FILINGS,
+                fields=["revenue"],
+                date_stamps="x",
             )
 
 

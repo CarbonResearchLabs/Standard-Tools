@@ -83,6 +83,8 @@ after six requests and three seconds of sleeps (see the CHANGELOG entry of
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
 import math
 import random
@@ -98,6 +100,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterator,
     List,
     Mapping,
     NamedTuple,
@@ -137,6 +140,7 @@ from standard_quant_tools.data.bar_hygiene import (
     SessionClock,
     _label,
     disclose_served,
+    drop_off_session_bars,
     drop_unusable_closes,
 )
 from standard_quant_tools.data.base import DataProvider, FinancialRatios, TickerInfo
@@ -447,6 +451,41 @@ class RequestRefusedError(NonRetryableAPIError):
 
 _request_gate: Optional[RequestGate] = None
 _request_gate_lock = threading.Lock()
+
+
+#: The daily-bar feed pinned for the current context, or None to route.
+_PINNED_BAR_FEED: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+    "standard_quant_tools_databento_pinned_bar_feed", default=None
+)
+
+
+@contextlib.contextmanager
+def pinned_bar_feed(dataset: Optional[str]) -> Iterator[None]:
+    """
+    Inside the block, every daily equity bar comes from `dataset` and no
+    other: the routing below is not consulted and no other feed answers in
+    its place. `None` leaves the routing as it is.
+
+    WHY A MODEL NEEDS IT. Which feed answers a daily request depends on the
+    WINDOW: one opening before the summary feed's first date is answered
+    whole by a venue tape, one opening after it by the consolidated
+    summary. A model trained on a panel from 2019 learned venue-tape
+    volumes and UTC-day closes; scored on a window of the last 400 days,
+    the same symbols arrive from the summary feed with about three times
+    the volume and the session's own close -- inputs the model never saw,
+    with nothing to say so. Scoring pins the feed the training bars came
+    from (see modeling/scoring.py).
+
+    A context variable rather than an argument, so the pin reaches every
+    fetch a panel build makes -- the universe's, the benchmark's, on the
+    worker threads the async fetch copies its context into -- without
+    changing `get_ohlcv`'s contract, which every provider shares.
+    """
+    token = _PINNED_BAR_FEED.set(str(dataset) if dataset else None)
+    try:
+        yield
+    finally:
+        _PINNED_BAR_FEED.reset(token)
 
 
 def set_request_gate(gate: Optional[RequestGate]) -> Optional[RequestGate]:
@@ -1364,8 +1403,13 @@ class DatabentoProvider(DataProvider):
         one window come from ONE tape (D11) -- the sample feed is not a tape
         and a minute of it reconciles with nothing.
         """
+        pinned = _PINNED_BAR_FEED.get()
         override = env_str("DATABENTO_OHLCV_DATASET")
-        if override:
+        if pinned and schema in SUMMARY_SCHEMAS:
+            # A pin is the one feed asked: a fallback would answer with
+            # exactly the other tape the pin exists to keep out.
+            candidates = [pinned]
+        elif override:
             candidates = [override, self._depth_dataset]
         elif schema in SUMMARY_SCHEMAS:
             candidates = [
@@ -2008,6 +2052,8 @@ class DatabentoProvider(DataProvider):
             start_str,
             end_str,
             interval,
+            # A pinned answer and a routed one are different answers.
+            _PINNED_BAR_FEED.get(),
         )
         cached = _session_cache_get(key)
         if cached is not None:
@@ -2021,6 +2067,7 @@ class DatabentoProvider(DataProvider):
                 tier="session_cache",
             )
             served = _with_attrs(cached.copy(), cached.attrs)
+            served = self._sessions_only(served, symbol, interval)
             return disclose_served(served, symbol, interval, _bar_clock(symbol, served))
         result, preferred, complete = self._fetch_ohlcv_uncached(
             symbol, start_date, end_date, interval, schema, start_str, end_str
@@ -2033,7 +2080,30 @@ class DatabentoProvider(DataProvider):
             # its window is kept a minute, like a window still forming.
             _session_cache_set(key, result, end=end_str, complete=complete)
         served = _with_attrs(result.copy(), result.attrs)
+        served = self._sessions_only(served, symbol, interval)
         return disclose_served(served, symbol, interval, _bar_clock(symbol, served))
+
+    @staticmethod
+    def _sessions_only(frame: pd.DataFrame, symbol: str, interval: str) -> pd.DataFrame:
+        """An equity's daily bars on the days its market held a session.
+
+        Every feed but the summary one closes its daily bar at UTC midnight,
+        so in winter the last hour of a US evening's after-hours trading is
+        filed under the next date: a Saturday after every Friday, a holiday
+        after its eve (see `drop_off_session_bars`). Applied when the frame
+        is served rather than when it is fetched, so a frame read back from
+        either cache is held to the same rule; the summary feed and a
+        future's trade dates never hold such a bar, and nothing is dropped
+        from them."""
+        if interval != "1d" or _bar_clock(symbol, frame) is not UTC_DAY:
+            return frame
+        try:
+            family = DatabentoProvider.resolve_symbol(symbol).family
+        except ValidationError:
+            return frame
+        if family != "equity":
+            return frame
+        return drop_off_session_bars(frame, symbol, US_EQUITY, provider="databento")
 
     # ONE ATTEMPT AT THIS LEVEL. The walk below retries a transient failure
     # itself, on the same dataset, and ends every other way with an error the

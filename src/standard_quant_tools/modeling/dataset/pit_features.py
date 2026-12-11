@@ -434,7 +434,13 @@ def join_point_in_time_features(
             name = fs.output_name
             values = _transform(definition, name, records, context, params)
             staleness = pd.Timedelta(days=int(params["max_staleness_days"]))
-            panel = asof_join(panel, values, fields=[name], max_staleness=staleness)
+            panel = asof_join(
+                panel,
+                values,
+                fields=[name],
+                max_staleness=staleness,
+                date_stamps=spec.pit_date_stamps,
+            )
             columns.append(name)
             warnings.extend(coverage_report(panel, [name]))
 

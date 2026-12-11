@@ -28,10 +28,11 @@ entry points share `_scoring_context` so that a curve and a score for the
 same (model, date, universe) rest on one set of gates rather than two.
 """
 
+import contextlib
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -274,6 +275,99 @@ def _unconverged_window_warning(
         "row's value is therefore not the value a longer history -- the "
         "training build's -- would give it. Pass lookback_days of at least "
         f"{int(np.ceil(days_needed))}."
+    )
+
+
+def _training_bar_feed(
+    provider: Optional[str],
+    training_feeds: Mapping[str, str],
+    universe: Sequence[str],
+    model_id: str,
+    caller: str,
+) -> Optional[str]:
+    """
+    The Databento daily feed the model's training bars came from, to pin
+    for the scoring bars -- or None when there is nothing to pin.
+
+    A provider that chooses its feed per WINDOW is the case this exists
+    for: Databento answers a window opening before its summary feed's first
+    date from a venue tape (UTC-day closes, the venue's share of volume)
+    and a later one from the consolidated summary, about three times the
+    volume. A model trained from 2019 and scored on the last 400 days would
+    otherwise be fed the other tape. Every other provider records itself
+    alone (`yfinance`, `polygon`), and nothing varies to pin.
+
+    Refused when the training bars came from more than one feed: no single
+    pin reproduces them, and scoring under either would be the mismatch the
+    pin exists to prevent.
+    """
+    if provider != "databento" or not training_feeds:
+        return None
+    wanted = set(universe)
+    feeds = {
+        source.split(":", 1)[1]
+        for entity, source in training_feeds.items()
+        if ":" in str(source) and (entity in wanted or not wanted)
+    }
+    if not feeds:
+        return None
+    if len(feeds) > 1:
+        raise ValidationError(
+            f"{caller}: model {model_id!r} was trained on bars from more than one "
+            f"Databento feed ({', '.join(sorted(feeds))}), per entity: "
+            f"{dict(sorted(training_feeds.items()))}. Scoring rebuilds every "
+            "feature from one fetch, and no single feed reproduces a panel "
+            "built from two -- their volumes differ several-fold and one closes "
+            "at the session, the other at UTC midnight. Rebuild the training "
+            "dataset so every entity comes from one feed (a window starting "
+            "on or after the summary feed's first date, or a pinned "
+            "DATABENTO_OHLCV_DATASET), re-run the experiment, and score that."
+        )
+    return next(iter(feeds))
+
+
+@contextlib.contextmanager
+def _bar_feed_pinned(dataset: Optional[str]) -> Iterator[None]:
+    """Hold Databento's daily bars to `dataset` inside the block."""
+    if dataset is None:
+        yield
+        return
+    from standard_quant_tools.data.databento_provider import pinned_bar_feed
+
+    with pinned_bar_feed(dataset):
+        yield
+
+
+def _refuse_feed_change(
+    training_feeds: Mapping[str, str],
+    scoring_feeds: Mapping[str, str],
+    model_id: str,
+    caller: str,
+) -> None:
+    """Refuse a scoring build whose bars came from another feed than the
+    training bars, entity by entity: the features would be computed on
+    data the model never saw the like of, and the scores would look like
+    any others."""
+    changed = {
+        entity: (training_feeds[entity], served)
+        for entity, served in scoring_feeds.items()
+        if entity in training_feeds and training_feeds[entity] != served
+    }
+    if not changed:
+        return
+    shown = "; ".join(
+        f"{entity}: trained on {was}, scored on {now}"
+        for entity, (was, now) in sorted(changed.items())[:5]
+    )
+    more = len(changed) - 5
+    raise ValidationError(
+        f"{caller}: the scoring bars for model {model_id!r} came from a different "
+        f"feed than its training bars ({shown}"
+        + (f"; and {more} more" if more > 0 else "")
+        + "). A feature computed on another feed is another variable under the "
+        "same name -- volume levels, closes and session boundaries all move -- "
+        "so the model would score inputs it was never fitted on. Score where the "
+        "training feed is available, or retrain on the feed scoring can reach."
     )
 
 
@@ -531,7 +625,26 @@ def _scoring_context(
     if short_window:
         warnings.append(short_window)
 
-    built = build_dataset(scoring_spec, include_target=False)
+    training_feeds = dict(getattr(manifest, "data_sources", None) or {})
+    pin = _training_bar_feed(
+        original_spec_dict.get("provider"), training_feeds, universe, model_id, caller
+    )
+    if pin is None and original_spec_dict.get("provider") == "databento":
+        if not training_feeds:
+            warnings.append(
+                f"model {model_id!r} records no data feed for its training bars "
+                "(registered before feeds were recorded), so the scoring bars "
+                "could not be held to the same one. Databento answers a daily "
+                "window from a venue tape or from the consolidated summary "
+                "depending on where the window starts; if the two differ, "
+                "volume features arrive at a different scale than the model "
+                "was fitted on. Re-run the experiment to record the feed."
+            )
+    with _bar_feed_pinned(pin):
+        built = build_dataset(scoring_spec, include_target=False)
+    _refuse_feed_change(
+        training_feeds, built.get("data_sources") or {}, model_id, caller
+    )
     panel = built["panel"]
     latest = panel.sort_values("date").groupby("entity", as_index=False).tail(1)
     if latest.empty:

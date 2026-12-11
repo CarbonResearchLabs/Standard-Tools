@@ -41,7 +41,7 @@ from ..assets import fetch_plan, fetch_symbol
 from ..features.base import FeatureContext, FeatureScope
 from ..features.params import resolve_params
 from ..features.registry import get_feature
-from ..specs import DatasetSpec
+from ..specs import CorporateActionSpec, DatasetSpec
 from .alignment import build_returns_panel, stack_features_only, stack_long
 from .coverage import (
     alignment_warnings,
@@ -69,6 +69,8 @@ from .splits import (
     apply_declared_splits,
     bars_adjusted_flag,
     declared_split_warnings,
+    infer_splits,
+    inferred_split_warnings,
     price_jump_warnings,
     refuse_declared_splits_on_adjusted_bars,
     screen_price_jumps,
@@ -397,26 +399,49 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
         what="the universe's bars",
     )
     declared_splits: List[Dict[str, Any]] = []
-    if spec.corporate_actions:
-        if bars_adjusted is True:
-            refuse_declared_splits_on_adjusted_bars(
-                spec.corporate_actions, "the fetched frames' attrs"
+    if spec.corporate_actions and bars_adjusted is True:
+        refuse_declared_splits_on_adjusted_bars(
+            spec.corporate_actions, "the fetched frames' attrs"
+        )
+    benchmark_entity = next(
+        (
+            entity
+            for entity, symbol in plan.items()
+            if symbol == fetch_symbol(spec.benchmark)
+        ),
+        None,
+    )
+    # Read off the bars whenever they are not known to be adjusted -- the
+    # benchmark under its own name when it is not an entity, since a split
+    # in it moves every feature that reads it -- and APPLIED only when the
+    # spec asks. Read either way so a default build can say which moves are
+    # splits it could adjust and which are a ticker that changed hands.
+    inferred_splits: List[Dict[str, Any]] = []
+    inferred_actions: List[CorporateActionSpec] = []
+    if bars_adjusted is not True:
+        frames = dict(ohlcv_by_entity)
+        if benchmark_entity is None:
+            frames[str(spec.benchmark)] = benchmark_df
+        inferred_splits = infer_splits(frames, spec.corporate_actions)
+    if spec.infer_splits:
+        inferred_actions = [
+            CorporateActionSpec(
+                entity=r["entity"], ex_date=r["ex_date"], split_ratio=r["split_ratio"]
             )
-        ohlcv_by_entity, declared_splits = apply_declared_splits(
-            ohlcv_by_entity, spec.corporate_actions
+            for r in inferred_splits
+            if r["status"] == "inferred"
+        ]
+    actions = [*spec.corporate_actions, *inferred_actions]
+    if actions:
+        ohlcv_by_entity, applied = apply_declared_splits(ohlcv_by_entity, actions)
+        declared_splits = applied[: len(spec.corporate_actions)]
+        benchmark_key = (
+            benchmark_entity if benchmark_entity is not None else str(spec.benchmark)
         )
-        benchmark_entity = next(
-            (
-                entity
-                for entity, symbol in plan.items()
-                if symbol == fetch_symbol(spec.benchmark)
-            ),
-            None,
-        )
-        if benchmark_entity is not None:
+        benchmark_actions = [a for a in actions if a.entity == benchmark_key]
+        if benchmark_actions:
             benchmark_df, _ = adjust_for_declared_splits(
-                benchmark_df,
-                [a for a in spec.corporate_actions if a.entity == benchmark_entity],
+                benchmark_df, benchmark_actions
             )
     # interval carried into the context so a feature that ANNUALIZES scales
     # by the right constant instead of assuming daily bars -- see
@@ -756,6 +781,7 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
         long_panel,
     )
     warnings.extend(declared_split_warnings(declared_splits, bars_adjusted))
+    warnings.extend(inferred_split_warnings(inferred_splits, applied=spec.infer_splits))
     warnings.extend(
         price_jump_warnings(
             jump_screen,
@@ -867,4 +893,5 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
     result["bars_adjusted"] = bars_adjusted
     result["return_basis"] = return_basis
     result["corporate_actions_applied"] = declared_splits
+    result["corporate_actions_inferred"] = inferred_splits
     return result

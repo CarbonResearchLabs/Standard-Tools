@@ -27,6 +27,19 @@ returns, so a move in one entity counts every entity's rows; a move in
 the benchmark counts every entity's rows for the features that read the
 benchmark. The screen reads the bars; it never changes the panel.
 
+THE INFERRED TABLE. With `DatasetSpec.infer_splits`, a screened move is
+taken as a split, and adjusted like a declared one, only when two
+independent things say so: the close moved by a listed ratio of 2:1 or
+more (or a 1:2 reverse split or deeper), and the level of share volume
+moved by the same ratio the other way -- the median of up to 20 sessions
+after the bar against up to 20 before, within a factor of two of the
+ratio, with at least ten on each side. A crash halves a price and leaves
+the volume level where it was or doubles it for a week; a 2:1 split
+doubles every session's share count from then on. 3:2 is not inferred: a
+33% fall is an ordinary bad day often enough that a volume coincidence
+would make it a split. Each inferred split, and each split-sized move the
+volume did not confirm, is named in the build's warnings.
+
 THE DECLARED TABLE. `DatasetSpec.corporate_actions` lists splits the
 caller knows about. Before any feature or label is computed, each listed
 entity's bars before the ex-date are back-adjusted: Open, High, Low and
@@ -65,6 +78,22 @@ from .lags import lags_by_output_name
 
 #: The columns a declared split divides by its ratio. Volume is multiplied.
 PRICE_COLUMNS = ("Open", "High", "Low", "Close")
+
+#: Sessions on each side of a split-sized move whose median share volume
+#: is compared, and the fewest on each side that confirm anything.
+INFERENCE_WINDOW = 20
+INFERENCE_MIN_SESSIONS = 10
+#: How far the volume level's shift may sit from the price ratio: within a
+#: factor of two either way.
+INFERENCE_VOLUME_FACTOR = 2.0
+#: A volume level this many times further from the ratio than a split
+#: allows is another security's: the ticker changed hands.
+_ANOTHER_SECURITY_FACTOR = 5.0
+#: The smallest split inferred, either way up: 2:1 and 1:2.
+INFERENCE_MIN_RATIO = 2.0
+#: A declared split this many calendar days from an inferred one is the
+#: same split, and the declared one stands.
+_SAME_SPLIT_DAYS = 5
 
 #: How many moves the build warning names before "and N more".
 _LISTED = 6
@@ -210,6 +239,156 @@ def adjust_for_declared_splits(
             * factor
         )
     return adjusted, records
+
+
+def infer_splits(
+    ohlcv_by_entity: Mapping[str, pd.DataFrame],
+    declared: Sequence[Any] = (),
+) -> List[Dict[str, Any]]:
+    """
+    One record per split-sized move in each entity's bars, saying whether it
+    is inferred to be a split (`status="inferred"`) and on what evidence.
+
+    A move is inferred when its close moved within the screen's tolerance
+    of a listed ratio at least `INFERENCE_MIN_RATIO` either way up, AND the
+    median share volume of up to `INFERENCE_WINDOW` sessions from the bar
+    on, over the median of up to as many before it, is within
+    `INFERENCE_VOLUME_FACTOR` of the same ratio. Otherwise its status says
+    which test it failed: `below_min_ratio`, `too_few_sessions`,
+    `volume_unconfirmed`, `another_security` when the volume moved so far
+    from the ratio that the bars either side are two securities under one
+    symbol, or `declared` when the caller already declared a
+    split for that entity within a few days of it. Reads the bars; never
+    changes them.
+    """
+    declared_dates: Dict[str, List[pd.Timestamp]] = {}
+    for action in declared:
+        declared_dates.setdefault(action.entity, []).append(
+            pd.Timestamp(action.ex_date)
+        )
+    records: List[Dict[str, Any]] = []
+    for entity, frame in ohlcv_by_entity.items():
+        if frame is None or len(frame) < 2 or "Close" not in frame.columns:
+            continue
+        index = pd.DatetimeIndex(frame.index)
+        close = pd.to_numeric(frame["Close"], errors="coerce")
+        volume = (
+            pd.to_numeric(frame["Volume"], errors="coerce").to_numpy(dtype=float)
+            if "Volume" in frame.columns
+            else np.full(len(frame), np.nan)
+        )
+        for position, move, ratio, error in split_like_moves_at(close):
+            if ratio is None:
+                continue
+            day = index[position]
+            label = day.tz_localize(None) if day.tzinfo is not None else day
+            record: Dict[str, Any] = {
+                "entity": entity,
+                "ex_date": label.strftime("%Y-%m-%d"),
+                "split_ratio": float(ratio),
+                "close_move": round(float(move), 4),
+                "ratio_error": None if error is None else round(float(error), 4),
+                "volume_factor": None,
+            }
+            records.append(record)
+            if any(
+                abs((label - d).days) <= _SAME_SPLIT_DAYS
+                for d in declared_dates.get(entity, [])
+            ):
+                record["status"] = "declared"
+                continue
+            if max(ratio, 1.0 / ratio) < INFERENCE_MIN_RATIO - 1e-9:
+                record["status"] = "below_min_ratio"
+                continue
+            before = volume[max(0, position - INFERENCE_WINDOW) : position]
+            after = volume[position : position + INFERENCE_WINDOW]
+            before = before[np.isfinite(before) & (before > 0)]
+            after = after[np.isfinite(after) & (after > 0)]
+            if (
+                len(before) < INFERENCE_MIN_SESSIONS
+                or len(after) < INFERENCE_MIN_SESSIONS
+            ):
+                record["status"] = "too_few_sessions"
+                continue
+            factor = float(np.median(after) / np.median(before))
+            record["volume_factor"] = round(factor, 3)
+            miss = abs(math.log(factor / ratio))
+            if miss <= math.log(INFERENCE_VOLUME_FACTOR):
+                record["status"] = "inferred"
+            elif miss > math.log(INFERENCE_VOLUME_FACTOR * _ANOTHER_SECURITY_FACTOR):
+                record["status"] = "another_security"
+            else:
+                record["status"] = "volume_unconfirmed"
+    return records
+
+
+def inferred_split_warnings(
+    records: Sequence[Dict[str, Any]], *, applied: bool = True
+) -> List[str]:
+    """One note for the splits inferred (adjusted when `applied`, else
+    named as adjustable), one for a ticker that changed hands, and one for
+    the split-sized moves left in the bars because the volume did not
+    confirm them -- the moves the price-jump warning names as unexplained."""
+    notes: List[str] = []
+
+    def listed(rows: Sequence[Dict[str, Any]]) -> str:
+        shown = [
+            f"{r['entity']} {r['ex_date']} ({split_ratio_label(r['split_ratio'])}, "
+            f"close {r['close_move']:+.0%}"
+            + (
+                f", volume x{r['volume_factor']:.2f}"
+                if r.get("volume_factor") is not None
+                else ""
+            )
+            + ")"
+            for r in rows[:_LISTED]
+        ]
+        more = len(rows) - _LISTED
+        return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
+
+    inferred = [r for r in records if r.get("status") == "inferred"]
+    if inferred and not applied:
+        notes.append(
+            f"NOTE: {len(inferred)} move(s) in these unadjusted bars read as "
+            f"splits -- the close moved by a split ratio and the share-volume "
+            f"level by the same ratio the other way: {listed(inferred)}. They "
+            "are NOT adjusted; set infer_splits=True to adjust them, or declare "
+            "each in corporate_actions."
+        )
+    elif inferred:
+        notes.append(
+            f"NOTE: {len(inferred)} split(s) inferred from the bars and adjusted "
+            f"like declared ones: {listed(inferred)}. Each moved the close by a "
+            "split ratio and the share-volume level by the same ratio the "
+            "other way. Check them against the issuer's record; declare one in "
+            "corporate_actions to fix its date or ratio, which the inference "
+            "then defers to."
+        )
+    changed_hands = [r for r in records if r.get("status") == "another_security"]
+    if changed_hands:
+        notes.append(
+            f"WARNING: {len(changed_hands)} move(s) look like a TICKER CHANGING "
+            f"HANDS, not a split: {listed(changed_hands)}. The share volume moved "
+            "many times further than any split ratio explains, which is what the "
+            "bars of a different security under the same symbol look like -- a "
+            "renamed company taking a ticker another listing used (META was an "
+            "ETF's ticker until 2022-06-09). The bars before the move are "
+            "probably not this entity's; start the window after it, or drop "
+            "the entity."
+        )
+    left = [
+        r
+        for r in records
+        if r.get("status") in ("volume_unconfirmed", "too_few_sessions")
+    ]
+    if left and applied:
+        notes.append(
+            f"NOTE: {len(left)} split-sized move(s) were NOT inferred to be "
+            f"splits and stay in the bars: {listed(left)}. The volume level did "
+            "not move by the ratio, or too few sessions surround the move to "
+            "tell. If one is a split, declare it in corporate_actions."
+        )
+    return notes
 
 
 def apply_declared_splits(
@@ -679,6 +858,8 @@ __all__ = [
     "bars_adjusted_flag",
     "declared_split_warnings",
     "describe_jump",
+    "infer_splits",
+    "inferred_split_warnings",
     "price_jump_warnings",
     "reads_benchmark",
     "refuse_declared_splits_on_adjusted_bars",

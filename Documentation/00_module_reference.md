@@ -539,9 +539,10 @@ tools).
 ## Modeling Runtime (`standard_quant_tools.modeling`)
 
 A second, independent 38-tool runtime for building walk-forward-validated
-statistical models from this library's own features (38 built-in:
-technical, market, risk, volume, statistical, network, fundamental and
-PCA-derived factors) or from a matrix computed elsewhere and registered
+statistical models from this library's own features (40 built-in:
+technical, market, risk, volume, statistical, network, fundamental,
+PCA-derived factors, and a GARCH volatility forecast and an HMM's filtered
+stress probability refit on the trailing window) or from a matrix computed elsewhere and registered
 without copying it — never merged into the 232-tool
 `get_agent_tools`/`TOOL_CATEGORY` surface above. A sibling `feature_lab`
 runtime holds 11 more, for interrogating those features before a model
@@ -554,7 +555,7 @@ spec option is generated into
 |---|---|
 | **Targets** | 18 — six buildable from prices (`forward_return`, `forward_return_vol_scaled`, `forward_return_rank`, `forward_return_market_neutral`, `forward_direction`, `triple_barrier`), the other twelve arriving through `register_external_panel` |
 | **Tasks** | `regression`, `classification`, `ranking`, `survival` — each behind a `ModelAdapter` that owns how its arrays are built, scored and measured |
-| **Estimators** | 19 always available, 8 more when their library is installed. scikit-learn throughout, plus `lightgbm`/`xgboost`, quantile-regression forms, LambdaRank rankers and a panel MLP |
+| **Estimators** | 20 always available, 8 more when their library is installed. scikit-learn throughout, plus `lightgbm`/`xgboost`, quantile-regression forms, LambdaRank rankers, a panel MLP and a stack of regressors cross-fitted inside each fold |
 | **Validation** | walk-forward (rolling or expanding), purged K-fold and combinatorial purged CV, all with a target-overlap purge |
 | **Preprocessing** | pooled or cross-sectional normalization |
 | **Weighting** | none, label uniqueness, time decay, or both |

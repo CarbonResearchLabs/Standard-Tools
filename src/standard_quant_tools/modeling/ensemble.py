@@ -16,7 +16,10 @@ THE COMBINERS THAT FIT NOTHING ARE THE DEFAULT, for the same reason. `mean`,
 `median` and `rank_mean` have no parameters, so there is nothing to overfit
 and the combined series is out-of-sample exactly as much as its inputs were.
 `weighted` takes the weights from the caller rather than learning them. A
-FITTED combiner is a different animal and is handled separately below.
+FITTED combiner is a different animal: `stacked` learns its weights walk-
+forward, each block of dates combined with weights fitted only on outcomes
+that had become known before it -- see `stacking.py` for the rule and what
+it reports when there is nothing to learn.
 
 RANK, NOT LEVEL, IS USUALLY RIGHT. Two models predicting the same thing on
 different scales -- a return in basis points and a rank in [-0.5, 0.5] --
@@ -37,16 +40,24 @@ import pandas as pd
 from standard_quant_tools.error import ValidationError
 
 from . import artifacts as _artifacts
-from .features.transforms import (
-    cross_sectional_counts,
-    rank_within_date,
-)
 from .registry.model_registry import load_manifest, resolve_model_artifact
 from .specs import SCORE_TASKS
+from .stacking import (
+    DEFAULT_MIN_HISTORY_DATES,
+    DEFAULT_REFIT_EVERY,
+    centred_ranks,
+    stack_inputs,
+    stack_walk_forward,
+    stacking_verdict,
+    stacking_warnings,
+)
 from .validation.distributional import INTERVAL_COLUMNS, quantile_columns
 
 #: How the base predictions become one series.
-METHODS = ("mean", "median", "rank_mean", "weighted")
+METHODS = ("mean", "median", "rank_mean", "weighted", "stacked")
+#: The methods that combine within-date ranks, so models on different
+#: scales may enter together.
+RANK_METHODS = ("rank_mean", "stacked")
 
 #: The columns a persisted out-of-sample prediction frame carries.
 PREDICTION_COLUMNS = ("date", "entity", "prediction")
@@ -142,7 +153,7 @@ def _check_tasks(tasks: Dict[str, str], method: str) -> None:
             "with survival models."
         )
     if distinct <= set(SCORE_TASKS):
-        if method != "rank_mean":
+        if method not in RANK_METHODS:
             listing = ", ".join(f"{m}={t}" for m, t in sorted(tasks.items()))
             raise ValidationError(
                 f"these models emit scores on different scales: {listing}. A "
@@ -164,31 +175,14 @@ def _check_tasks(tasks: Dict[str, str], method: str) -> None:
     )
 
 
-def _rank_within_date(panel: pd.DataFrame) -> pd.DataFrame:
-    """
-    Each model's prediction as its within-date rank, centred on zero.
-
-    Ranks every model in ONE call rather than looping columns: the panel is
-    (date, entity) by model, and the kernel behind `rank_within_date` takes
-    the whole matrix. Measured at 368 ms for three models over 500 entities
-    and 1,000 dates before, 22 ms after.
-    """
-    dates = panel.index.get_level_values(0).to_numpy()
-    ranks = rank_within_date(panel, dates)
-    counts = cross_sectional_counts(panel, dates)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        centred = (ranks - 1.0) / (counts - 1.0) - 0.5
-    # A date with one entity has no cross-section: its rank is not
-    # defined, and 0.0 would read as "exactly average" rather than as
-    # "no information". The same rule the rank TARGET applies.
-    return centred.where(counts > 1)
-
-
 def combine_predictions(
     model_ids: Sequence[str],
     *,
     method: str = "rank_mean",
     weights: Optional[Sequence[float]] = None,
+    outcomes: Optional[pd.DataFrame] = None,
+    refit_every: int = DEFAULT_REFIT_EVERY,
+    min_history_dates: int = DEFAULT_MIN_HISTORY_DATES,
 ) -> Dict[str, Any]:
     """
     One prediction series from several models' out-of-sample frames.
@@ -196,6 +190,10 @@ def combine_predictions(
     Returns the combined frame plus what the combination cost: which rows
     every model covered, and which were dropped because some model had no
     prediction there.
+
+    `outcomes` (date, entity, target, label_end_date) is read by
+    method='stacked' only, which fits its weights to it walk-forward;
+    `refit_every` and `min_history_dates` shape that fit.
     """
     ids = [str(m) for m in model_ids]
     if len(ids) < 2:
@@ -228,7 +226,13 @@ def combine_predictions(
                 "weights sum to zero, so the combination is undefined rather "
                 "than neutral."
             )
-    elif weights is not None:
+    if method != "stacked" and outcomes is not None:
+        raise ValidationError(
+            f"outcomes were supplied with method={method!r}, which fits "
+            "nothing to them. Pass method='stacked' to learn weights from "
+            "them, or drop them."
+        )
+    if method != "weighted" and weights is not None:
         raise ValidationError(
             f"weights were supplied with method={method!r}, which ignores "
             "them. Pass method='weighted' to use them, or drop them -- "
@@ -289,8 +293,23 @@ def combine_predictions(
             "row counts are reported so the cost is visible."
         )
 
-    values = _rank_within_date(wide) if method == "rank_mean" else wide
-    if method == "median":
+    stack: Optional[Dict[str, Any]] = None
+    values = centred_ranks(wide) if method in RANK_METHODS else wide
+    if method == "stacked":
+        target, label_end = stack_inputs(wide, outcomes)
+        stack = stack_walk_forward(
+            wide,
+            target,
+            label_end,
+            refit_every=refit_every,
+            min_history_dates=min_history_dates,
+        )
+        combined = stack["predictions"].reindex(wide.index)
+        combined = combined[
+            wide.index.get_level_values(0) >= stack["fits"][0]["fit_date"]
+        ]
+        warnings.extend(stacking_warnings(stack))
+    elif method == "median":
         combined = values.median(axis=1)
     elif method == "weighted":
         w = np.asarray(weights, dtype="float64")
@@ -314,6 +333,17 @@ def combine_predictions(
         )
 
     out = combined.rename("prediction").reset_index().sort_values(["date", "entity"])
+    stacking: Dict[str, Any] = {}
+    if stack is not None:
+        stacking = {
+            "verdict": stacking_verdict(stack),
+            "final_weights": stack["final_weights"],
+            "training_evidence": stack["training_evidence"],
+            "first_fit_date": str(stack["fits"][0]["fit_date"].date()),
+            "n_fits": len(stack["fits"]),
+            "rows_before_first_fit": stack["rows_before_first_fit"],
+            "weight_turnover": round(stack["weight_turnover"], 4),
+        }
     return {
         "predictions": out.reset_index(drop=True),
         "model_ids": ids,
@@ -331,7 +361,8 @@ def combine_predictions(
         # `values` is the RANKED panel under rank_mean and the raw one
         # otherwise, so the number silently changed meaning with the
         # method -- Spearman-like against Pearson -- under one key.
-        "correlation_basis": "rank" if method == "rank_mean" else "level",
+        "correlation_basis": "rank" if method in RANK_METHODS else "level",
+        "stacking": stacking,
         "warnings": warnings,
     }
 
@@ -360,6 +391,7 @@ def _pairwise_correlation(panel: pd.DataFrame) -> Dict[str, float]:
 
 __all__ = [
     "METHODS",
+    "RANK_METHODS",
     "PREDICTION_COLUMNS",
     "combine_predictions",
     "load_oos_predictions",

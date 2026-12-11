@@ -4,6 +4,7 @@ pattern the individual technical.py/market.py/risk.py/statistical.py/
 factors.py/network.py modules rely on."""
 
 from . import (  # noqa: F401  (registration side effect)
+    conditional,
     factors,
     fundamental,
     market,

@@ -1,5 +1,75 @@
 # Changelog
 
+## Real Databento bars build clean datasets, models can be stacked inside every fold, and two features come from a fitted GARCH and HMM
+
+- **Databento's depth-feed daily bars are UTC days, and served Saturdays
+  and holidays as bars.** AAPL on XNAS.ITCH carried 113 Saturday bars over
+  2019-2025; a five-name panel had 544 weekend rows (about 5%) with a
+  median `volume_surprise` of -8.5 and the Thanksgiving 2020 bar. Daily
+  equity bars on a UTC-day feed now keep exchange sessions only, and the
+  frame's attrs and a warning name what was dropped. The summary feeds,
+  already dated by session, are untouched.
+- **A model is scored on the feed it was trained on.** Databento routes a
+  daily window by its start, so a model trained from 2019 (XNAS.ITCH) was
+  scored from a 2025 window on EQUS.SUMMARY: same dates, MSFT closes 31.8
+  bps apart on average and a third of the volume. Scoring now pins the
+  training feed and refuses, entity by entity, when the bars it gets came
+  from another one.
+- **A record stamped with a date alone joins the day after.** A filing
+  dated 2024-07-30 at midnight satisfied `available_time <= date` on its
+  own date and sat on the row whose forward return is the market's
+  reaction to it. `DatasetSpec.pit_date_stamps` and `join_point_in_time`'s
+  `date_stamps` default to `next_day`; `same_day` is the old behaviour,
+  right only when dates mean before the open. Stamps that carry a time of
+  day are joined on it either way. The trailing-twelve-month fundamentals
+  now move on the session after the 10-K's date.
+- **Splits can be read off unadjusted bars.** `DatasetSpec.infer_splits`
+  adjusts a move whose close is within 10% of a 2:1-or-deeper ratio and
+  whose share-volume level (median of up to 20 sessions either side)
+  moved by the same ratio the other way, through the declared-split path.
+  On 30 Nasdaq names over 2019-2025 it found all twelve splits on their
+  bars, and declined META's +1404% on 2022-06-09, which a default build
+  now names as a ticker changing hands: Databento's META before that date
+  is the ETF that held the symbol. Without the flag a build names the
+  splits it would adjust.
+- **`build_model_ensemble(method='stacked')` learns non-negative weights**
+  on within-date ranks, walk-forward, each block fitted only on labels
+  that ended before it, and returns `stacking.verdict`: `use_stacked` when
+  some base model's training rank IC clears an overlap-deflated |t| of 2,
+  otherwise `prefer_rank_mean`. Changing the cut to `<=` fails the timing
+  test. On ten Databento names the three base models reached t of 1.82,
+  0.70 and -0.10 and the verdict was `prefer_rank_mean`.
+- **`EstimatorSpec(type="stacked")` is a stack cross-fitted inside every
+  walk-forward fold**: expanding, purged and embargoed inner folds give each
+  base's out-of-sample predictions, non-negative weights are fitted on
+  them, and the bases are refit on the window. The folds, the refit and
+  `score_model` all run it as one estimator; each fold reports its
+  weights, the plan counts every base fit, and a run whose weights are all
+  zero says it predicts a constant. On a planted nonlinear target it
+  weighted LightGBM 0.84 to 0.95 and matched its out-of-sample R² of 0.32
+  against ridge's 0.05; removing the inner purge fails its test.
+- **Two features come from a fitted model**: `risk.garch_volatility`, the
+  GARCH(1,1) volatility forecast from the filter the rolling VaR forecast
+  already stepped -- moved to `analysis.garch.GarchFilter`, with the caller
+  now naming when it refits, so the feature refits on the date grid -- and `risk.hmm_stress_probability`, the
+  filtered probability of a two-state HMM's stressed state, each refit on
+  the trailing window and carried forward bar by bar. Appending bars after
+  t leaves every earlier value bit-identical, and a variant that reads the
+  smoothed probability fails that test. On 29 Nasdaq names a ridge of the
+  two alone reached a rank IC of 0.055 (HAC t 2.94) where realized
+  volatility alone reached t 1.43, out of eight specifications compared.
+- **`run_feature_ablation` ablates the named features from the whole
+  model.** It read `features` as the model's entire feature set, so a list
+  narrowed to save fits, as its description advises, made the baseline a
+  smaller model: a ten-feature ridge with a rank IC of 0.005 was reported
+  against a baseline of 0.055, the IC of the two candidates alone.
+- **On clean bars the base models show no dependable cross-sectional
+  signal.** Over 29 names and 945 out-of-sample dates the largest
+  absolute 5-day target fell from 13.4 to 0.47 once phantom bars and
+  splits were handled, and ridge, LightGBM and an MLP reached daily rank
+  ICs of -0.020, -0.003 and +0.030. The MLP's t of 4.3 is about 1.9 once
+  the five-day overlap is accounted for.
+
 ## Every guide, the README and the briefing count what the registry holds: 281 tools, thirteen runtimes, twenty workers and 38 features
 
 - **The briefing describes the `equity` runtime** in its own section and

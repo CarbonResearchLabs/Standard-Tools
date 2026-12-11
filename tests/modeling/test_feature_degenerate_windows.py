@@ -366,6 +366,14 @@ class TestSignedImportanceReachesTheModel:
         assert "signed_mean" in manifest.feature_importance_summary["technical.rsi"]
 
 
+#: The fitted-model features default to a 504-bar window, longer than the
+#: two years below; a year's window keeps them in the guard.
+_FITS_IN_TWO_YEARS = {
+    "risk.garch_volatility": {"window": 252},
+    "risk.hmm_stress_probability": {"window": 252},
+}
+
+
 def test_no_feature_produces_inf_on_ordinary_data(patched_multi_factory):
     """A catalog-wide guard rather than one test per feature: inf does not
     corrupt a row, it fails the finite-value check and rejects the whole
@@ -381,7 +389,7 @@ def test_no_feature_produces_inf_on_ordinary_data(patched_multi_factory):
         start="2022-01-01",
         end="2023-12-31",
         features=[
-            FeatureSpec(id=fid)
+            FeatureSpec(id=fid, params=_FITS_IN_TWO_YEARS.get(fid, {}))
             for fid, definition in sorted(FEATURE_REGISTRY.items())
             if definition.scope != FeatureScope.POINT_IN_TIME
         ],

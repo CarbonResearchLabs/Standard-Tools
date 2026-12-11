@@ -356,7 +356,7 @@ def _score(
 
 
 def _inner_splitter(
-    n_dates: int, inner_splits: int, embargo: int = 0
+    n_dates: int, inner_splits: int, embargo: int = 0, scheme: str = "rolling"
 ) -> Optional[WalkForwardSplit]:
     """
     Size an inner walk-forward so it yields exactly `inner_splits` folds.
@@ -372,6 +372,10 @@ def _inner_splitter(
     parameters. The embargo is taken off the axis before it is divided, so
     the fold count is still exactly `inner_splits`: the last fold ends on
     the last date and every earlier one steps back by one test window.
+
+    `scheme` is the training window's, as `WalkForwardSplit` takes it: the
+    search slides a rolling one, and a stacked estimator's inner folds
+    expand so its later blocks are predicted from all the history before.
     """
     usable = n_dates - int(embargo)
     test_window = usable // (inner_splits + 1)
@@ -381,7 +385,10 @@ def _inner_splitter(
     if train_window < 1:
         return None
     return WalkForwardSplit(
-        train_window=train_window, test_window=test_window, embargo=int(embargo)
+        train_window=train_window,
+        test_window=test_window,
+        embargo=int(embargo),
+        scheme=scheme,
     )
 
 

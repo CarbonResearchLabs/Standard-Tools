@@ -230,17 +230,20 @@ class TestTheBuild:
         factory["p"] = _provider()
         built = build_dataset(_spec(FeatureSpec(id="fundamental.roa_ttm")))
         panel = built["panel"]
-        # 2022 10-K filed 1 March 2023: TTM = the 2022 year, by
-        # quarters: (10+1)+(20+1)+(30+1)+(40+1) = 104, over the 2022 year-end
-        # assets 1130.
-        assert _value(panel, "2023-03-01", "AAA", "fundamental.roa_ttm") == (
+        # 2022 10-K filed 1 March 2023 -- a filing DATE, so usable from the
+        # next session (see the CHANGELOG entry of 2026-12-11): TTM = the
+        # 2022 year, by quarters: (10+1)+(20+1)+(30+1)+(40+1) = 104, over the
+        # 2022 year-end assets 1130.
+        assert _value(panel, "2023-03-02", "AAA", "fundamental.roa_ttm") == (
             pytest.approx(104 / 1130)
         )
-        # The day before, the window ending 2022 Q3 reaches 2021 Q4, derived
-        # from the 2021 10-K: (40+0)+(10+1)+(20+1)+(30+1) = 103 over 1120.
-        assert _value(panel, "2023-02-28", "AAA", "fundamental.roa_ttm") == (
-            pytest.approx(103 / 1120)
-        )
+        # On the filing date itself, and the day before, the window ending
+        # 2022 Q3 reaches 2021 Q4, derived from the 2021 10-K:
+        # (40+0)+(10+1)+(20+1)+(30+1) = 103 over 1120.
+        for day in ("2023-02-28", "2023-03-01"):
+            assert _value(panel, day, "AAA", "fundamental.roa_ttm") == (
+                pytest.approx(103 / 1120)
+            ), day
 
     def test_a_provider_that_cannot_be_asked_for_annual_records_is_named(self, factory):
         provider = _provider()

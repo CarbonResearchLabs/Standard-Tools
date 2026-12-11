@@ -24,6 +24,7 @@ second with the C++ kernel.
 """
 
 import logging
+import math
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -374,6 +375,49 @@ def _residual_diagnostics(resid: np.ndarray, sigma2: np.ndarray) -> Dict[str, An
             squared_p is not None and squared_p < _MISSPECIFICATION_ALPHA
         ),
     }
+
+
+class GarchFilter:
+    """
+    The GARCH(1,1) above, refitted when the caller says and used in between
+    to filter each window with the parameters it holds.
+
+    `step(window, refit=...)` returns the window's standardized residuals and
+    the one-step forecast volatility for the observation after the window's
+    last. The caller owns the refit schedule: the rolling VaR forecast
+    refits every `refit_every` forecasts, and the GARCH modeling feature on
+    a grid fixed by each bar's date, so its value does not depend on where
+    the frame starts. The first step fits whatever it is told. A fit that
+    did not converge is used anyway and counted (`n_not_converged`), so the
+    caller can say so.
+    """
+
+    def __init__(self) -> None:
+        self.fit: Optional[Dict[str, Any]] = None
+        self.mu = 0.0
+        self.n_fits = 0
+        self.n_not_converged = 0
+        self.n_alpha_at_bound = 0
+        self.persistence: List[float] = []
+
+    def step(self, window: np.ndarray, *, refit: bool) -> "tuple[np.ndarray, float]":
+        if self.fit is None or refit:
+            fitted = garch_volatility_forecast(pd.Series(window), forecast_horizon=1)
+            self.fit = fitted
+            self.mu = float(window.mean())
+            self.n_fits += 1
+            self.n_not_converged += 0 if fitted["converged"] else 1
+            self.n_alpha_at_bound += 1 if "alpha" in fitted["at_bound"] else 0
+            self.persistence.append(float(fitted["persistence"]))
+        fit = self.fit
+        omega, alpha, beta = fit["omega"], fit["alpha"], fit["beta"]
+        resid = window - self.mu
+        resid_sq = resid**2
+        sigma2 = _garch11_variance_recursion(resid_sq, omega, alpha, beta)
+        # One recursion step past the window: the variance of the date after
+        # its last return, as garch_volatility_forecast takes it.
+        next_var = float(omega + alpha * resid_sq[-1] + beta * sigma2[-1])
+        return resid / np.sqrt(sigma2), math.sqrt(max(next_var, _MIN_SIGMA2))
 
 
 def garch_volatility_forecast(

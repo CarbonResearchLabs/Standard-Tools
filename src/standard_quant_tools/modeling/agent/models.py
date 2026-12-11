@@ -193,7 +193,7 @@ class BuildEnsembleInput(BaseModel):
             "does with them."
         ),
     )
-    method: Literal["rank_mean", "mean", "median", "weighted"] = Field(
+    method: Literal["rank_mean", "mean", "median", "weighted", "stacked"] = Field(
         "rank_mean",
         description=(
             "'rank_mean' (default) converts each model to a within-date rank "
@@ -202,7 +202,11 @@ class BuildEnsembleInput(BaseModel):
             "would otherwise average into a number dominated by whichever "
             "has the wider spread, which is its units and not its skill. "
             "'mean' and 'median' combine the raw levels; 'weighted' takes "
-            "the weights from you rather than learning them."
+            "the weights from you rather than learning them. 'stacked' learns "
+            "non-negative weights walk-forward from labels already ended; all "
+            "models must share one dataset and target. Read the result's "
+            "stacking.verdict. To train one deployable stack instead, use "
+            "estimator type 'stacked' in run_model_experiment."
         ),
     )
     weights: Optional[List[float]] = Field(
@@ -239,6 +243,16 @@ class BuildEnsembleResult(BaseModel):
     method: str = ""
     task: str = ""
     n_rows: int = 0
+    stacking: Dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "method='stacked' only. verdict: 'use_stacked' when some base "
+            "model's training evidence clears |t|>=2, else 'prefer_rank_mean' "
+            "(the weights fit noise). Also final_weights, training_evidence "
+            "(rank IC and overlap-deflated t per model), first_fit_date, "
+            "n_fits, weight_turnover."
+        ),
+    )
     rows_per_model: Dict[str, int] = Field(default_factory=dict)
     rows_covered_by_all: int = Field(
         0,
@@ -2618,6 +2632,15 @@ class JoinPointInTimeInput(BaseModel):
         description="Refuse to carry a record older than this. Without it, a "
         "series that stops updating supplies its last value forever and the "
         "model learns from a number that stopped being a measurement.",
+    )
+    date_stamps: Literal["next_day", "same_day"] = Field(
+        "next_day",
+        description=(
+            "How a date-only stamp (midnight) is placed: 'next_day' (default) "
+            "makes it usable the day after, since a date cannot say whether it "
+            "beat the close; 'same_day' only when dates mean before the open. "
+            "Timed stamps are joined on their times."
+        ),
     )
 
 

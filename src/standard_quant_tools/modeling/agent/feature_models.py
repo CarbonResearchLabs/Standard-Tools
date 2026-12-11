@@ -1477,9 +1477,10 @@ class FeatureAblationInput(BaseModel):
     )
     features: Optional[FeatureNames] = Field(
         None,
-        description="Features to ablate one at a time. Defaults to every "
-        "feature in the dataset. Narrow this FIRST if the fit budget is the "
-        "problem: ablating six candidates is six refits, not forty.",
+        description="Features to ablate one at a time, each removed from the "
+        "model of EVERY dataset feature, which is the baseline. Defaults to "
+        "every feature. Narrow this FIRST if the fit budget is the problem: "
+        "ablating six candidates is six refits, not forty.",
     )
     metric: Optional[str] = Field(
         None,

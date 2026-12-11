@@ -403,16 +403,61 @@ def build_model_dataset(input_data: BuildModelDatasetInput) -> BuildModelDataset
     )
 
 
+def _stacking_outcomes(model_ids: List[str]):
+    """
+    The realized labels a stacked ensemble fits its weights to: the target
+    the base models were fit on, from the dataset they were fit on, with
+    the date each label became known.
+
+    One dataset and one target, or a refusal: weights fitted to one label
+    and read as a combination for another describe neither, and outcomes
+    from a different dataset may not even share its rows.
+    """
+    from ..dataset.alignment import LABEL_END_COL
+    from ..engine import panel_with_label_end
+
+    manifests = {m: load_manifest(m) for m in model_ids}
+    datasets = {m: str(x.dataset_id) for m, x in manifests.items()}
+    targets = {m: str(x.target_id) for m, x in manifests.items()}
+    if len(set(datasets.values())) > 1 or len(set(targets.values())) > 1:
+        listing = ", ".join(
+            f"{m}: dataset {datasets[m]}, target {targets[m]}" for m in model_ids
+        )
+        raise ValidationError(
+            "method='stacked' fits weights to one realized label, and these "
+            f"models were not all fit on the same dataset and target ({listing}). "
+            "Weights fitted to one label describe nothing about a combination "
+            "read against another. Stack models fit on one dataset and target, "
+            "or combine these with rank_mean, which fits nothing."
+        )
+    dataset_id = next(iter(datasets.values()))
+    target_id = next(iter(targets.values()))
+    panel, _meta, _notes = _outcomes_frame(
+        dataset_id,
+        target_id,
+        "Stacking",
+        asked_by=f"models {sorted(model_ids)}",
+    )
+    panel, _basis, _purge_notes = panel_with_label_end(
+        panel, target_id, "build_model_ensemble(method='stacked')"
+    )
+    return panel[["date", "entity", "target", LABEL_END_COL]]
+
+
 def build_model_ensemble(input_data: BuildEnsembleInput) -> BuildEnsembleResult:
     """Combine registered models' out-of-sample predictions into one series."""
     from standard_quant_tools.agent.runtimes import handoff
 
     from ..ensemble import combine_predictions
 
+    outcomes = None
+    if input_data.method == "stacked":
+        outcomes = _stacking_outcomes(input_data.model_ids)
     combined = combine_predictions(
         input_data.model_ids,
         method=input_data.method,
         weights=input_data.weights,
+        outcomes=outcomes,
     )
     # `handoff.publish`, imported. This called a bare `publish` that nothing
     # in the module defined, so the tool raised NameError on every call
@@ -460,6 +505,7 @@ def build_model_ensemble(input_data: BuildEnsembleInput) -> BuildEnsembleResult:
         method=combined["method"],
         task=combined["task"],
         n_rows=combined["n_rows"],
+        stacking=combined["stacking"],
         rows_per_model=combined["rows_per_model"],
         rows_covered_by_all=combined["rows_covered_by_all"],
         correlations=combined["correlations"],
@@ -4334,6 +4380,7 @@ def join_point_in_time(input_data: JoinPointInTimeInput) -> JoinPointInTimeResul
         by_entity=input_data.entity_scoped,
         prefix=input_data.prefix,
         max_staleness=staleness,
+        date_stamps=input_data.date_stamps,
     )
     added = [f"{input_data.prefix}{f}" for f in fields]
     coverage = {column: float(joined[column].notna().mean()) for column in added}

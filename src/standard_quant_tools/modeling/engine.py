@@ -1458,6 +1458,12 @@ def _fit(
         if stopping.block is None and notes is not None:
             notes.append(stopping)
     kwargs: Dict[str, Any] = dict(validation)
+    if "sample_index" in inspect.signature(estimator.fit).parameters:
+        # An estimator that cuts its own inner folds on dates -- the
+        # stacked one -- is handed the rows' dates and label ends, and the
+        # horizon its inner embargo and its bases' early stopping read.
+        kwargs["sample_index"] = index
+        kwargs["horizon"] = horizon
     if weights is not None:
         kwargs["sample_weight"] = weights
     if group is not None:
@@ -2271,6 +2277,9 @@ def run_experiment(
             "early_stopping": (
                 None if stopping is None else stopping.report(estimator)
             ),
+            "stacking": (
+                estimator.stack_report() if hasattr(estimator, "stack_report") else None
+            ),
             "importance": fold_feature_importance(estimator, prepared["fold_columns"]),
             # SCORED BY THE FOLD'S OWN PATH. `_predict_fold` is what
             # produced `metrics` above, so a drop is in the number this
@@ -2371,6 +2380,12 @@ def run_experiment(
             # and the iterations (epochs) it ran; or why it was off. Absent
             # for every fit the library left as scikit-learn runs it.
             fold_records[-1]["early_stopping"] = outcome["early_stopping"]
+        if outcome["stacking"] is not None:
+            # A stacked estimator's learned combination in this fold: the
+            # non-negative weight and intercept fitted on its inner
+            # out-of-sample predictions, the rows they covered, and each
+            # base's correlation with the target over them.
+            fold_records[-1]["stacking"] = outcome["stacking"]
         # Weight by out-of-sample prediction count -- see
         # average_fold_metrics for why equal weighting distorts the
         # headline number when coverage varies across folds.
@@ -2865,6 +2880,13 @@ def run_experiment(
                     "radius": float(radius),
                     "n_calibration": int(n_calibration),
                 }
+    if hasattr(final_estimator, "stack_report"):
+        from .estimators.stacking import stacking_run_warnings
+
+        validation_report["refit_stacking"] = final_estimator.stack_report()
+        run_warnings.extend(
+            stacking_run_warnings(fold_records, validation_report["refit_stacking"])
+        )
     if refit_stopping is not None:
         # The deployed estimator's stopping rule, as each fold's is
         # recorded beside its metrics.

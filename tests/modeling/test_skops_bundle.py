@@ -50,6 +50,7 @@ from standard_quant_tools.modeling.registry.serialization import (
     state_hash,
     untrusted_types,
 )
+from standard_quant_tools.modeling.samples import SampleIndex
 
 from .test_scoring import _dataset_spec, _train_a_model_with_spec
 from .test_survival import _planted
@@ -811,6 +812,7 @@ _SMALL = {
     "mlp": {"max_iter": 30},
     "quantile_gradient_boosting": {"n_estimators": 10},
     "random_forest": {"n_estimators": 8},
+    "stacked": {"base": [{"type": "ridge"}, {"type": "lasso"}], "inner_folds": 2},
 }
 
 
@@ -836,10 +838,14 @@ def _fit_registered(case, n=240, seed=3):
     if calibration:
         model = CalibratedClassifierCV(model, method=calibration, cv=3)
     group = np.full(n // 24, 24) if task == "ranking" else None
+    # The rows' dates, as the engine hands every fit: 24 entities a date,
+    # which a stack cuts its inner folds on.
+    dates = np.repeat(np.arange(n // 24), 24).astype("datetime64[D]")
+    index = SampleIndex(dates=dates, entities=np.tile(np.arange(24), n // 24))
     with warnings.catch_warnings():
         # A 30-iteration MLP has not converged, and need not have.
         warnings.simplefilter("ignore")
-        engine._fit(model, X, y, None, group=group)
+        engine._fit(model, X, y, None, group=group, index=index)
     return model, X
 
 
