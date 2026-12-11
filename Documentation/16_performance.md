@@ -540,7 +540,13 @@ caller's threads back. While any caller is inside the limit, BLAS work on
 other threads of the process also runs on one thread. `SQT_BLAS_THREADS`
 sets another count; 0 disables the limit. `threadpoolctl`, a declared
 dependency, applies it; where it finds no BLAS it can control, the limit
-does nothing.
+does nothing. threadpoolctl 3.8 made OpenBLAS's `set_num_threads` obey only
+the first Python thread that ever set it and ignore every other thread
+silently, so a limit entered on a worker thread (a pool's fold, a
+concurrent caller) left BLAS on its full count and the bits varied again.
+The library counts its users across threads itself, so it calls the setter
+beneath that policy, `_real_set_num_threads`, which is what
+`set_num_threads` was in threadpoolctl 3.7 and earlier.
 
 **The rest of the library's own linear algebra runs on one thread too.**
 Until 2026-10-04 these kept the caller's threads, and under OpenBLAS 0.3.27

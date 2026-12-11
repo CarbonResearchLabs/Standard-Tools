@@ -1,35 +1,35 @@
 """
 The tool catalog: which tools this server exposes, and what each one costs.
 
-WHY EXPOSURE IS A POLICY AND NOT A LIST. The ten runtimes hold 238 tools
-whose input schemas and descriptions total about 541 KB. An MCP client
-fetches the tool list once at connect and carries it for the whole session,
-so exposing everything spends roughly 138,000 tokens of every conversation
-before the user has asked anything.
+WHY EXPOSURE IS A POLICY AND NOT A LIST. The thirteen runtimes hold 281
+tools whose input schemas and descriptions total about 744 KB. An MCP
+client fetches the tool list once at connect and carries it for the whole
+session, so exposing everything spends roughly 190,000 tokens of every
+conversation before the user has asked anything.
 
 That is the constraint this module exists to manage. Tools are selected by
 CATEGORY, using the same `TOOL_CATEGORY` taxonomy that already drives
-`agent/router.py` and the fourteen workers in `Multi_Agent_Implementation/` --
+`agent/router.py` and the twenty workers in `Multi_Agent_Implementation/` --
 reused rather than re-invented, so a tool's categorization stays correct in
 exactly one place.
 
 Tool count and cost turn out to be almost unrelated, which is why the
 selection is by measured size rather than by intuition: `analysis` carries
-13 tools in 11.7 KB while `custom_signal` carries 2 tools in 6.0 KB, and
-`backtest_execution` alone is a quarter of the whole surface. At the other
-end, `discovery` is 3 tools in 1.2 KB -- cheaper than any single tool in
-`backtest_execution`, which is why it is on by default despite being the
-newest category. Run `sqt-mcp --print-budget` for the current table;
+14 tools in 28.2 KB while `custom_signal` carries 2 tools in 8.0 KB, and
+`modeling` alone is 29% of the whole surface. At the other end,
+`fundamentals` is 7 tools in 5.9 KB and `screener` 2 in 2.9 KB. Run
+`sqt-mcp --print-budget` for the current table;
 `category_costs()` computes it and the budget test pins the ceiling.
 
 THE RUNTIMES STAY APART. Each entry records which RUNTIME it came from, and
 `dispatch_for()` returns that runtime's dispatch function. The names happen
-not to collide (238 tools, 238 unique names), so one flat lookup would work --
+not to collide (281 tools, 281 unique names), so one flat lookup would work --
 and would be exactly the merge the library declined to make.
 
-There were two registries when this module was written and there are ten
-runtimes now (research, backtest, modeling, meta, data, portfolio, delta_one,
-microstructure, derivatives, feature_lab). Nothing here
+There were two registries when this module was written and there are
+thirteen runtimes now (research, backtest, modeling, meta, data, portfolio,
+delta_one, microstructure, derivatives, feature_lab, allocation, finance,
+equity). Nothing here
 changed in kind: a runtime is a dispatch table that refuses what it does not
 own, which is what the modeling registry always was. The server pairs each
 tool with its owning runtime's dispatcher for the same reason it always
@@ -183,7 +183,7 @@ class ToolEntry:
         Serialized schema size -- what this tool costs a client's context.
 
         Output schemas are EXCLUDED by default because the server omits them
-        by default: declaring all 198 adds about 321 KB, a 102% increase, and
+        by default: declaring all 281 adds about 787 KB, a 106% increase, and
         `structuredContent` is returned either way. Counting them here
         regardless would report a cost no client actually pays and make the
         category budget useless for choosing a `--categories` value.
@@ -199,7 +199,7 @@ def _output_schema(fn: Callable[..., Any]) -> Optional[Dict[str, Any]]:
     The tool's result model as a flat JSON Schema, or None if it has no
     usable return annotation.
 
-    Every one of the 198 tools has a typed Pydantic return today (verified by
+    Every one of the 281 tools has a typed Pydantic return today (verified by
     the test suite), so this returns a schema for all of them -- which is
     what lets the server declare `outputSchema` and send
     `structuredContent` rather than untyped text.

@@ -3,10 +3,10 @@
   <div class="num">PART V</div>
   <h1>Using it</h1>
   <p>Install it, call it from Python or serve it over MCP, and know where its edges are before relying on it.</p>
-  <ol><li>18 &nbsp; Getting started</li><li>19 &nbsp; Limits, stated plainly</li></ol>
+  <ol><li>19 &nbsp; Getting started</li><li>20 &nbsp; Limits, stated plainly</li></ol>
 </section>
 
-<h2 class="sec" id="s-18-start" data-toc="Getting started" data-n="18"><span class="chip c-green">18</span>Getting started</h2>
+<h2 class="sec" id="s-19-start" data-toc="Getting started" data-n="19"><span class="chip c-green">19</span>Getting started</h2>
 <div class="sec-rule"></div>
 <p class="lede">Python 3.10 or later. <span class="mono">pip install .</span> builds the C++ extension when a toolchain
 is present and installs the pure-Python package when it is not; every tool works either way.</p>
@@ -43,6 +43,7 @@ The audit trail writes where <span class="mono">SQT_AUDIT_DIR</span> points, and
   <tbody>
     <tr><td>Every module's API in one place</td><td class="k">Documentation/00_module_reference.md</td></tr>
     <tr><td>Every tool, with the description the model sees</td><td class="k">Documentation/20_tool_index.md</td></tr>
+    <tr><td>Ranking stocks and reading one company's accounts</td><td class="k">Documentation/33_equity.md</td></tr>
     <tr><td>Why runtimes, and how references cross them</td><td class="k">Documentation/19_runtimes.md</td></tr>
     <tr><td>Serving the library over MCP</td><td class="k">Documentation/18_mcp.md</td></tr>
     <tr><td>What a decision record can certify</td><td class="k">Documentation/10_auditability.md</td></tr>
@@ -51,7 +52,7 @@ The audit trail writes where <span class="mono">SQT_AUDIT_DIR</span> points, and
   </tbody>
 </table>
 
-<h2 class="sec" id="s-19-limits" data-toc="Limits, stated plainly" data-n="19"><span class="chip c-red">19</span>Limits, stated plainly</h2>
+<h2 class="sec" id="s-20-limits" data-toc="Limits, stated plainly" data-n="20"><span class="chip c-red">20</span>Limits, stated plainly</h2>
 <div class="sec-rule"></div>
 <p class="lede">What the library does not do, or does only partly. Each limit is also stated where it bites, in the
 tool's own description or refusal.</p>
@@ -60,7 +61,7 @@ tool's own description or refusal.</p>
   <thead><tr><th>Limit</th><th>What it means in practice</th></tr></thead>
   <tbody>
     <tr><td class="strong">No option-chain data</td><td>The derivatives tools take quotes as arguments. Nothing in the library fetches a chain, and no description implies otherwise.</td></tr>
-    <tr><td class="strong">The whole surface does not fit a session</td><td>727 KB of schema is about 186,000 tokens. A client is served one runtime, by design; serving all twelve is a diagnostic.</td></tr>
+    <tr><td class="strong">The whole surface does not fit a session</td><td>744 KB of schema is about 190,000 tokens. A client is served one runtime, by design; serving all thirteen is a diagnostic.</td></tr>
     <tr><td class="strong">An audit trail is not certification</td><td>It detects tampering; it does not prevent it, and it is not a regulatory attestation. <span class="mono">sqt keygen</span> is for local development; a real deployment signs through its own key service.</td></tr>
     <tr><td class="strong">In-sample is in-sample</td><td>An allocation's reported Sharpe, a factor model's fit and a full-refit model's scores are in-sample, and are labelled so. Out-of-sample figures come from the walk-forward tools.</td></tr>
     <tr><td class="strong">pandas is required</td><td>Polars interop covers a growing subset of functions; pandas stays the default and required backend.</td></tr>

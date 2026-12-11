@@ -76,7 +76,7 @@ afterwards. `screener` sits with `analysis` because you screen in order to
 analyze; `discovery` sits with `provenance` because both ask about the
 session rather than about a market.
 
-`allocation` and `finance` are the newest. `allocation` takes return
+`allocation` and `finance` are among the newest. `allocation` takes return
 streams — a backtest's, a model's, a sleeve run elsewhere — and `finance`
 takes positions or cash flows; neither takes a ticker, which is what keeps
 both apart from `portfolio`, where a book is built out of assets. Placement
@@ -85,6 +85,12 @@ sits in `research` beside `forecast_var_series` rather than in `backtest`,
 and `price_fx_forward_hedge` in `finance` rather than `delta_one`, because
 in either of those it would have made `auto` thin one more tool that is
 described in full today.
+
+`equity`, the newest, sits apart from `research` and `portfolio` for the
+same reason from the other side: it takes a universe's returns or score
+panels and publishes score panels, so what it produces goes straight into
+`construct_weights_from_scores` or a signal backtest without either of
+those runtimes holding a stock-selection tool.
 
 `feature_lab` and `modeling` both live under `modeling/agent`, which is
 where the analysis they call lives. The runtime boundary and the package
@@ -110,7 +116,7 @@ a runtime works; it can never widen past it.
 from standard_quant_tools.agent.runtimes import resolve, combine
 
 research = resolve("research")
-research.get_tools()                       # 45 schemas, this runtime only
+research.get_tools()                       # 46 schemas, this runtime only
 research.dispatch("run_screener", {...})   # fine
 
 research.dispatch("run_sma_backtest", {...})

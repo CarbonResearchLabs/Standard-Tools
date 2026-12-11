@@ -24,7 +24,7 @@ describes rather than the date it was published. Each mistake yields a number th
   <tbody>
     <tr><td class="strong">Fabricated figure</td><td>"30-day realized vol is 24.1%", with no tool run behind it.</td><td>Every number is a tool's output, a Pydantic model the agent reads and cites.</td></tr>
     <tr><td class="strong">Look-ahead by join</td><td>A filing describes 30 September and is published on 25 October. Joined on the quarter end, every row carries three weeks of hindsight.</td><td>Each source declares a temporal contract; a join it cannot support is refused before anything is fetched.</td></tr>
-    <tr><td class="strong">Scope creep</td><td>A research agent runs a backtest, or a sizing tool it was never given.</td><td>Twelve runtimes, each its own dispatch table. A tool outside the runtime is unroutable.</td></tr>
+    <tr><td class="strong">Scope creep</td><td>A research agent runs a backtest, or a sizing tool it was never given.</td><td>Thirteen runtimes, each its own dispatch table. A tool outside the runtime is unroutable.</td></tr>
     <tr><td class="strong">Ignored argument</td><td>A misspelled parameter falls back to a default and the result looks normal.</td><td>Unknown arguments are rejected, and the error names what was wrong and what to change.</td></tr>
     <tr><td class="strong">Unreplayable work</td><td>Last week's figure cannot be reproduced, because the data or the code moved.</td><td>A decision record keeps the inputs, the data's content hashes and the output hash; <span class="mono">sqt replay</span> says whether it still reproduces.</td></tr>
     <tr><td class="strong">Overfitted result</td><td>The best of forty backtests is reported as if it were the only one.</td><td>Deflated Sharpe, PBO, purged cross-validation and the reality check, each taking the trial count.</td></tr>
@@ -44,7 +44,7 @@ library does every piece of arithmetic, with typed inputs, typed outputs, and a 
   <div class="card t-blue"><span class="label">Typed at both ends</span><p>Each tool is one input model and one
   result model, both JSON-serializable for function calling. An input the model cannot express is an input the
   agent cannot get wrong.</p></div>
-  <div class="card t-mint"><span class="label">Scoped by runtime</span><p>A client is served one of twelve runtimes,
+  <div class="card t-mint"><span class="label">Scoped by runtime</span><p>A client is served one of thirteen runtimes,
   not the whole surface. Scope is enforced at dispatch, so a tool an agent was never given is unroutable rather
   than merely unlikely.</p></div>
   <div class="card t-green"><span class="label">Honest by default</span><p>Every Sharpe-reporting tool takes the
@@ -57,7 +57,7 @@ library does every piece of arithmetic, with typed inputs, typed outputs, and a 
 
 <h3>Errors are part of the interface</h3>
 <p>A refusal is written for the model that will read it. It says what was wrong, which value would be accepted,
-and, for a tool from another runtime, which runtime owns it. The fuzzing layer of the tests (section 15) holds every
+and, for a tool from another runtime, which runtime owns it. The fuzzing layer of the tests (section 16) holds every
 tool to that contract for <em>any</em> input: a named refusal or a valid result, never a stack trace.</p>
 
 <div class="callout"><span class="label">The same code for people</span>

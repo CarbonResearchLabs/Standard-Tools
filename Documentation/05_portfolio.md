@@ -1226,6 +1226,15 @@ wrong there is otherwise no way to tell whether the signal or the
 construction did it. The construction rules always existed in
 `backtest/sizing.py`; what was missing was a way to stop in the middle.
 
+Scores need not come from a model. The `equity` runtime publishes score
+panels in the same shape, higher always more attractive: price factors
+from `compute_price_factors`, relative strength from
+`rank_relative_strength`, cleaned or sector-neutralized ones from
+`normalize_score_panel` and composites from `combine_factor_scores`, each
+of which `scores_ref` takes directly, no conversion needed — see
+[33_equity.md](33_equity.md#2-a-workflow). `evaluate_factor_panel` there
+says whether a score predicted anything before weights are built on it.
+
 **These are TARGET weights, not a P&L.** What they earn depends on costs,
 fills and rebalancing, which `run_portfolio_simulation` applies and this
 tool deliberately does not.

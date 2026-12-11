@@ -282,6 +282,15 @@ from a sample feed — see
 [11_data_quality.md](11_data_quality.md). A second name for those would be
 exactly the confusable duplication the runtime split exists to prevent.
 
+**Statements, corporate actions and earnings dates.** The providers serve
+them (`get_financial_statements`, `get_corporate_actions` and
+`get_earnings_dates`, documented in
+[01_data_fetching.md](01_data_fetching.md#financial-statements-corporate-actions-and-earnings-dates)),
+but the tools that fetch them sit in the `equity` runtime beside the scores
+that read them — see [33_equity.md](33_equity.md#7-one-companys-fundamentals).
+`fetch_financial_ratios` is not a substitute: a ratio snapshot has no line
+items and no history.
+
 ## Data this library did not fetch
 
 Most tools here fetch and publish. The registration tools do neither, and
@@ -494,6 +503,7 @@ Full argument lists: [20_tool_index.md](20_tool_index.md#data--data).
 
 - [01_data_fetching.md](01_data_fetching.md) — the providers themselves
 - [11_data_quality.md](11_data_quality.md) — the quality checks, which live in `research`
+- [33_equity.md](33_equity.md) — financial statements, corporate actions and earnings dates, which live in `equity`
 - [15_modeling.md](15_modeling.md#the-temporal-contract) — where bundles are consumed
 - [19_runtimes.md](19_runtimes.md) — why this is its own execution boundary
 

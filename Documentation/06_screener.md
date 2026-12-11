@@ -223,6 +223,16 @@ still need a provider that serves financial ratios; on a bars-only provider
 those tickers land in `failed_tickers` by name rather than passing a filter
 they were never measured against.
 
+## Ranking rather than filtering
+
+The screener answers pass or fail on thresholds. To rank a universe on
+price factors or relative strength, combine several scores into one, test
+whether a score predicted the next period's returns (rank IC, quantile
+spreads, Fama-MacBeth), or read one company's statements rather than its
+ratio snapshot, use the `equity` runtime — see
+[33_equity.md](33_equity.md). Its score panels feed
+`construct_weights_from_scores` in `portfolio`.
+
 ---
 
 ## Via Agent Tool

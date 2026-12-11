@@ -1532,8 +1532,13 @@ target_weights = zscore_normalized(my_alpha_scores, gross_leverage=1.0)
 result = run_portfolio_simulation(price_data, target_weights)
 ```
 
-Beta-neutral and sector-neutral weights are not implemented here: each needs
-per-ticker beta or sector metadata no shipped provider serves. Risk-parity
+Beta-neutral and sector-neutral weights are not implemented here. The
+scores can be neutralized before they arrive instead: the `equity`
+runtime's `normalize_score_panel` demeans them within sectors
+(`group_demean`, on the map `map_ticker_sectors` builds) or residualizes
+them on exposures such as beta (`residualize`, on the low-beta panel
+`compute_price_factors` publishes) — see
+[33_equity.md](33_equity.md#4-cleaning-and-combining-scores). Risk-parity
 and optimizer-generated weights are not this module's job — the `portfolio`
 runtime solves both (`optimize_risk_parity`,
 `optimize_hierarchical_risk_parity`, `run_portfolio_optimization`; see

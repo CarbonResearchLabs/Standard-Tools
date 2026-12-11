@@ -25,7 +25,7 @@ This page covers three mechanisms, in increasing order of strictness:
    Used by every `Implementation/*/Agent_*.py` script that draws on the
    232-tool surface.
 2. **The multi-agent orchestrator** (`Multi_Agent_Implementation/`) — a lead
-   agent that delegates each sub-task to one of 19 specialist worker agents,
+   agent that delegates each sub-task to one of 20 specialist worker agents,
    each with its own independent session and system prompt scoped to a
    small, non-overlapping tool subset.
 3. **Runtimes** (`standard_quant_tools.agent.runtimes`) — the only one of
@@ -56,7 +56,7 @@ separation, and it shows up in three places:
 | Size | 232 tools, 17 categories, 11 runtimes | 38 tools, one ordered pipeline |
 | Narrowing | `route_request()` → `categories=` | nothing to narrow — the pipeline runs in sequence |
 | Single-agent script | `Agent_*.py` (eleven of the thirteen, spanning `research`, `backtest`, `portfolio` and `meta`; the other runtimes have no script of their own yet) | `Agent_Model_Builder.py`; `Agent_Model_Backtester.py` spans both |
-| Workers | 15 | 2 (`model_research`, `model_builder`), plus `feature_lab` on its own runtime |
+| Workers | 17 | 2 (`model_research`, `model_builder`), plus `feature_lab` on its own runtime |
 
 Each `_agent_utils.py` names a registry once and gets that registry's tool
 schemas **and** its dispatch function together:
@@ -69,7 +69,7 @@ run_agent(..., registry="analysis")     # 232 tools, dispatch  (the default)
 `registry=` also accepts a RUNTIME name, and that is the safer choice:
 
 ```python
-run_agent(..., registry="research")             # 45 tools, scoped dispatch
+run_agent(..., registry="research")             # 46 tools, scoped dispatch
 run_agent(..., registry="research+portfolio")   # joined explicitly
 ```
 
@@ -92,11 +92,11 @@ reason. Each already declared a fixed, non-overlapping tool subset — that
 is the architecture — but dispatching through the union made the subset
 advisory.
 
-The analysis registry is itself divided into ten **runtimes** —
-`research`, `backtest`, `portfolio`, `allocation`, `finance`, `data`,
-`microstructure`, `delta_one`, `derivatives`, `meta` — which are the same
+The analysis registry is itself divided into eleven **runtimes** —
+`research`, `backtest`, `portfolio`, `allocation`, `finance`, `equity`,
+`data`, `microstructure`, `delta_one`, `derivatives`, `meta` — which are the same
 idea one level down: a dispatch table that refuses what it does not own.
-The modeling registry was the first runtime; the other eleven generalize
+The modeling registry was the first runtime; the other twelve generalize
 it. Results still cross freely between all thirteen, by value rather than by
 shared dispatch.
 [19_runtimes.md](19_runtimes.md) is the whole story.
@@ -125,12 +125,12 @@ one of 17 category keys. Each category belongs to exactly one runtime.
 |---|---|---|---|
 | `screener` | 2 | `research` | Filter a universe, fetch fundamentals |
 | `analysis` | 14 | `research` | Single-asset risk/technical/volatility profiling, multi-asset portfolio metrics, panel indicators, data quality |
-| `quant_research` | 29 | `research` | Factor regression, cointegration/pairs, Kalman hedge ratio, PCA, Hurst, correlation, a factor model estimated for many assets from return series, the inference layer — bootstrap intervals, tail index, structural breaks, lead-lag — and VaR as a forecast with its backtest |
+| `quant_research` | 30 | `research` | Factor regression, cointegration/pairs, Kalman hedge ratio, PCA, Hurst, correlation, a factor model estimated for many assets from return series, the inference layer — bootstrap intervals, tail index, structural breaks, lead-lag — and VaR as a forecast with its backtest |
 | `backtest_execution` | 12 | `backtest` | Run a built-in strategy / portfolio / pair trade / strategy matrix **once**, fixed parameters |
 | `backtest_validation` | 21 | `backtest` | Optimize/validate/diagnose — grid search, walk-forward, regime-adaptive, robustness, Monte Carlo, cost sweep, drawdown table, and the overfitting layer (deflated Sharpe, PBO, purged combinatorial CV, reality check) |
 | `custom_signal` | 2 | `backtest` | Backtest a signal computed outside this library |
-| `portfolio_risk` | 22 | `portfolio` | Covariance estimation, optimization (mean-variance, efficient frontier, Black-Litterman, risk parity, HRP, maximum diversification, and an exact constrained optimizer under sector, factor-exposure and risk limits), weights from scores, risk decomposition (including factor/specific and component ES/VaR), factor budgets, concentration, scenarios and stress windows, liquidity-adjusted VaR, sizing, capacity, rebalancing, trade cost |
-| `allocation` | 8 | `allocation` | Capital across strategies, sleeves or models from their return streams: align them, allocate with bootstrap weight bands, walk a rule forward against equal weight, Kelly leverage, volatility-target and CPPI overlays, capacity under impact, Brinson attribution, time- against money-weighted returns |
+| `portfolio_risk` | 23 | `portfolio` | Covariance estimation, optimization (mean-variance, efficient frontier, Black-Litterman, risk parity, HRP, maximum diversification, and an exact constrained optimizer under sector, factor-exposure and risk limits), weights from scores, risk decomposition (including factor/specific and component ES/VaR), factor budgets, concentration, scenarios and stress windows, liquidity-adjusted VaR, sizing, capacity, rebalancing, trade cost |
+| `allocation` | 10 | `allocation` | Capital across strategies, sleeves or models from their return streams: build sleeves from registered models, align them, allocate with bootstrap weight bands, walk a rule forward against equal weight, choose among rules out of sample, Kelly leverage, volatility-target and CPPI overlays, capacity under impact, Brinson attribution, time- against money-weighted returns |
 | `finance` | 9 | `finance` | Financing, borrow and cash drag on positions, Reg T and FINRA 4210 margin and the runway to a call, currency exposure after hedges, carry, the FX forward hedge, and NPV, IRR, duration, cost of capital and DCF, every rate the caller's |
 | `stock_selection` | 8 | `equity` | Price factors and relative strength per date, sector maps, winsorizing, neutralizing and combining score panels with each name's contribution, factor IC and quantile spreads, Fama-MacBeth, and event studies around dates the user supplies |
 | `fundamentals` | 7 | `equity` | One company's statements in a canonical vocabulary, 25 fundamental ratios, Piotroski F, Altman Z, Beneish M and Sloan accruals, a comparison with named peers, dividends, splits, earnings dates and a one-page tearsheet -- all today's restated figures |
@@ -248,7 +248,7 @@ classification call is caught and logged, and the function falls through to
   covers valid JSON, prose-wrapped JSON, the bare-token fallback,
   malformed/empty/all-unknown-key inputs (confirms fail-open fires exactly
   when expected), and deduplication.
-- `TestRoutingAccuracyEval` — an `@pytest.mark.integration`-gated eval: 50
+- `TestRoutingAccuracyEval` — an `@pytest.mark.integration`-gated eval: 64
   labeled representative requests, at least one per category and pinned by
   an offline guard that fails when a category stops being covered, run
   through a real `route_request()` call, asserting ≥70% top-1 accuracy.
@@ -264,19 +264,19 @@ classification call is caught and logged, and the function falls through to
 ## The multi-agent orchestrator (`Multi_Agent_Implementation/`)
 
 A heavier but more thorough answer to the same problem: instead of
-narrowing one model's tool list, delegate to one of 18 independent worker
+narrowing one model's tool list, delegate to one of 20 independent worker
 agents, each with its own session, system prompt, and fixed tool subset —
 the confusable tool is never loaded into the worker's context at all,
 not just deprioritized.
 
 ```
 Multi_Agent_Implementation/
-├── Agent_Orchestrator.py   # lead agent: 18 delegate_to_<worker>_agent tools
+├── Agent_Orchestrator.py   # lead agent: 20 delegate_to_<worker>_agent tools
 ├── worker_agents.py        # WORKER_AGENTS registry + run_worker_agent()
 └── _agent_utils.py         # scoped variant of Implementation/Anthropic's run_agent()
 ```
 
-Sixteen of the nineteen draw from the analysis registry, two from the
+Seventeen of the twenty draw from the analysis registry, two from the
 modeling one, and one from `feature_lab`. The orchestrator does not need to
 know which is which — a delegate call looks the same either way, and each
 worker carries its own `"registry"` field that `run_agent()` reads. That is
@@ -335,7 +335,7 @@ first and copy the `dataset_id` verbatim into the builder's request. The
 orchestrator's system prompt states that ordering explicitly rather than
 leaving it to the general "chain specialists when needed" rule.
 
-The orchestrator's own "tools" are 18
+The orchestrator's own "tools" are 20
 `delegate_to_<worker>_agent(request)` tools, **auto-generated from
 `WORKER_AGENTS.keys()`** — adding, splitting, or removing a worker in
 `worker_agents.py` changes the orchestrator's delegate-tool set and system

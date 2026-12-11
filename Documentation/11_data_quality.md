@@ -33,6 +33,10 @@ they do exist: `get_point_in_time_records` serves one row per version of a
 fact with `event_time` and `available_time`, from Polygon only, and every
 other provider refuses by name — see
 [01_data_fetching.md](01_data_fetching.md#point-in-time-records-get_point_in_time_records).
+Yahoo's financial statements (`get_financial_statements`) are not: they are
+the latest restated figures, and the `FinancialStatements` they come back
+as says so itself, with `point_in_time=False` and no filing date on any
+period.
 A point-in-time *price* feed (Norgate, Sharadar, a point-in-time-specific
 Bloomberg endpoint this library doesn't use) is still a real gap, not
 something this module works around.

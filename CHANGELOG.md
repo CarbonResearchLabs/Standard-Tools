@@ -1,5 +1,28 @@
 # Changelog
 
+## Every guide, the README and the briefing count what the registry holds: 281 tools, thirteen runtimes, twenty workers and 38 features
+
+- **The briefing describes the `equity` runtime** in its own section and
+  counts 281 tools, thirteen runtimes and 38 modeling features; both
+  editions are rebuilt and pass their layout checks.
+- **Counts that had drifted before this work are corrected too**: the
+  taxonomy table's `quant_research`, `portfolio_risk` and `allocation`
+  rows, the research runtime's 46 schemas, the router's 64 labelled
+  requests, 55 artifact-writing tools, 23 modules that probe the
+  extension, and the build guide's sixteen C++ suites with the sources it
+  had not listed. `sqt-mcp --help` said the full set was 198 tools and
+  80,000 tokens; it is 281 and about 190,000, and declaring output schemas
+  adds 787 KB, not 321.
+- **The data guides document the statement, corporate-action and
+  earnings-date methods** and Polygon's `timeframes`, and the backtesting,
+  portfolio, screener, analysis and overfitting guides point to the
+  equity runtime where a reader would look for it. A guide that said no
+  provider serves corporate actions, or that sector-neutral scores were
+  out of reach, now says what does.
+- **`08_analysis.md` quoted the cointegration speedup first measured, 86×**,
+  against a statsmodels path since made three times faster; it now quotes
+  the 25-30× and 37-41× that `16_performance.md` records.
+
 ## The BLAS thread limit holds under threadpoolctl 3.8, and the suite runs on pandas 3 and scikit-learn 1.10
 
 - **threadpoolctl 3.8 lets only the first Python thread that sets

@@ -8,13 +8,13 @@
 # <img src="assets/chip-15.svg" height="28" alt=""> Modeling Runtime (`standard_quant_tools.modeling`)
 
 A second, independent runtime alongside the 232-tool
-`standard_quant_tools.agent` analysis/backtest surface — not tool #190.
+`standard_quant_tools.agent` analysis/backtest surface — not tool #233.
 This document explains why that split exists, what is built, and what is
 deliberately deferred.
 
 ---
 
-## Why a separate runtime, not a 190th tool
+## Why a separate runtime, not a 233rd tool
 
 `agent/tools.py`'s `TOOL_CATEGORY` router and `Multi_Agent_Implementation/`'s
 worker split (see
@@ -25,7 +25,7 @@ statistical model doesn't fit that surface's shape at all — it isn't a
 point-in-time snapshot (`analyze_stock_risk`) or a single backtest run
 (`run_sma_backtest`); it's a small, ordered pipeline (build data → fit →
 validate → register → score) that needs its own vocabulary. Adding it as
-tool #190 would make the ambiguity problem worse, not better.
+tool #233 would make the ambiguity problem worse, not better.
 
 So `standard_quant_tools.modeling` is a **second registry**:
 `modeling.agent.get_modeling_tools()` / `modeling.agent.modeling_dispatch()`,
@@ -60,7 +60,7 @@ because the order is the point.
 | Tool | Input → Output |
 |---|---|
 | `list_modeling_capabilities` | → tasks (split into `fitted` and `no_estimator_installed`, so a task whose only estimators are optional libraries this install lacks is not advertised as fittable), estimators and what each supports (sample weights, probabilities, query groups, coefficients, importances), what one fit of each costs (`fit_cost`: low/medium/high) and what sets its cores (`threads`: one/budget/openmp), features, validation schemes, preprocessing, weighting, and which optional libraries are installed. `targets` splits into **`buildable`** (the six `build_model_dataset` can derive from a Close series) and **`external_only`** (the twelve that are functions of the book, of orders or of fills, and arrive through `register_external_panel`) — it used to list all eighteen flat, which is a worse place to overstate than a tool is, since an agent reads this INSTEAD of trying things. Each target's detail also says whether it is `censored` (a survival label that needs an `event_column` on `register_external_panel`) and `cross_sectional` (defined against the date's other entities, so degenerate on a one-name universe), what columns it `requires`, and its `param_schema`. A `calibration` section names the three methods and says the per-estimator importance flags describe the UNCALIBRATED estimator: calibration wraps the model in `CalibratedClassifierCV`, which exposes neither coefficients nor importances, and the run warns when that makes `feature_importance_summary` NaN |
-| `list_features` | optional category filter → the feature catalog (id, description, params, temporal_support, scope, lookback, and for a point-in-time feature the `frame_kind` and `fields` it reads, which is how an agent learns that `fundamental.*` needs `provider="polygon"`) |
+| `list_features` | optional category filter → the feature catalog (id, description, params, temporal_support, scope, lookback, and for a point-in-time feature the `frame_kind` and `fields` it reads, which is how an agent learns that `fundamental.*` needs `provider="polygon"` or a `pit_source` event panel) |
 | `check_leakage` | a feature set → whether it is temporally safe to fit on, from each feature's declared temporal support, answered **before** a dataset is built with it; with a `dataset_id`, the empirical lead-lag screen also runs on the built panel, and `scope` says which of the two `safe` rests on. With a `dataset_id` the names are read through the dataset: a column name (an alias such as `mom_126`) is checked under the catalog id its spec records and screened as itself, a catalog id is screened through every column built from it, and omitting `feature_ids` checks the dataset's own features. An external panel's columns declare nothing, so it is screened only and `scope` is `empirical_only`. `feature_ids=[]` is refused, with or without a `dataset_id`: an empty set passes every check vacuously, and used to come back `safe: true`. Without a `dataset_id`, omit it to check the whole registry |
 | `build_model_dataset` | `DatasetSpec` → fetches OHLCV, computes features + target, persists a Parquet panel, returns a `dataset_id` |
 | `register_external_panel` | a Parquet/CSV feature matrix computed ELSEWHERE → a `dataset_id`, without copying it. Declares one label or SEVERAL, each with its own horizon, so one panel serves a whole horizon curve. A file holding an (entity, date) pair twice is refused. The path must lie in the runs directory or a directory listed in `SQT_EXTERNAL_DIRS` |
@@ -502,7 +502,8 @@ to be a table here, and the table said 21 entries when the registry held
   so a ratio against it blows up.
 
 The five `volume.*` features are the only ones that need the OHLCV
-panel's `Volume` column — every other feature only needs Open/High/Low/Close.
+panel's `Volume` column — every other price feature only needs
+Open/High/Low/Close, and the `fundamental.*` features read filings, not bars.
 
 **Two scopes** exist because PCA needs the whole universe's return panel
 at once, not one symbol's OHLCV. `entity`-scope features get
@@ -3417,7 +3418,9 @@ are the quarter's own or the 10-Q's year-to-date total is part of the
 same unmeasured question. Every one of these definitions says so in its
 description.
 
-The third is the one that is easy to get wrong. Its value at *t* depends
+`fundamental.revenue_growth_yoy`, the third of the quarterly-only features,
+is the one that is easy to get wrong (and `asset_growth_yoy` and
+`net_issuance_yoy` follow the same rule). Its value at *t* depends
 on the version of this quarter's filing known at *t* **and** the version of
 last year's known at *t*, and either can be restated. So the derived series
 has a version at every time at which either input changed: a prior year
@@ -3832,8 +3835,11 @@ than answered with the joblib.
 The same model writes the same bundle. As `skops.io.dump` writes it, an
 archive dates every member with the wall clock, stores each array under its
 object's memory address and each bytes value under a random UUID, and a
-tree's node records carry seven padding bytes each, whatever the allocator
-left; two identical runs therefore wrote different `model.skops` files and
+tree's node records carry padding bytes, whatever the allocator left
+(seven at the end of each 64-byte record to scikit-learn 1.9, six at the
+end of each 96-byte record from 1.10, which added a categorical bitset and
+a split kind; the zeroing reads the layout off scikit-learn's own dtype);
+two identical runs therefore wrote different `model.skops` files and
 the manifest's hash for it never reproduced. Registration rewrites the
 archive before saving it: ids numbered in the order `schema.json` first
 names them, members renamed to match, padding zeroed, every member dated
@@ -3889,17 +3895,20 @@ prediction by 7.4e-20) and give their own.
 
 The same model writes the same `model.joblib` too. A fresh fit already
 did, but three things in the file did not follow the model: a forest
-loaded from a file carries whatever its loader left in the seven padding
-bytes of each node record, so loads of one file re-dumped to different
-files; a histogram-boosting model pickled its bin mapper's `n_threads`, the
+loaded from a file carries whatever its loader left in the padding bytes
+of each node record, so loads of one file re-dumped to different
+files; a histogram-boosting model pickled its bin mapper's `n_threads`
+(`max_n_threads` from scikit-learn 1.10, which renamed it), the
 OpenMP thread count it was fitted under; and a LightGBM model recorded the
 `n_jobs` the engine handed it — its share of the budget — as its own
 parameter, in its booster's parameters and in the booster's model text
 (`[num_threads: 4]`). Both formats, and `quantile_models.joblib`, are now
-written with the padding zeroed, `n_threads` recorded as None and a
+written with the padding zeroed, the bin mapper's count recorded as None
+under whichever name the installed scikit-learn uses
+(`serialization.mapper_threads_attribute`) and a
 LightGBM model's count recorded as 0, LightGBM's documented "the OpenMP
 runtime's count"; the model in memory keeps its own. scikit-learn reads
-`n_threads` only while binning data inside `fit`, and both libraries'
+that count only while binning data inside `fit`, and both libraries'
 `predict` reads its thread count when called, so a loaded model predicts
 as the registered one did, with the same predictions — a LightGBM model on
 the OpenMP limit `score_model` holds rather than on the share it was
@@ -5104,7 +5113,7 @@ every size and is not gated.
 Not built here, and not accidentally half-built either:
 
 - **Semantic feature search** — `list_features` is a plain catalog
-  lookup. A catalog of thirty entries doesn't need ranking; revisited
+  lookup. A catalog of thirty-eight entries doesn't need ranking; revisited
   only if the catalog grows large enough that it does.
 - **Point-in-time fundamentals beyond Polygon** — Polygon's quarterly and
   annual financials are the shipped point-in-time source, and a registered

@@ -566,10 +566,11 @@ cmake --build build --config Release
 ctest --test-dir build --config Release -V
 ```
 
-This runs fourteen test suites: `cpp_hurst`, `cpp_panel_stats`,
+This runs sixteen test suites: `cpp_hurst`, `cpp_panel_stats`,
 `cpp_omp_policy`, `cpp_indicators`, `cpp_cointegration`, `cpp_backtest`,
 `cpp_monte_carlo`, `cpp_garch`, `cpp_signals`, `cpp_rolling_regression`,
-`cpp_options`, `cpp_cusum`, `cpp_correlation`, and `cpp_fuzz_cointegration`
+`cpp_options`, `cpp_cusum`, `cpp_correlation`, `cpp_order_events`,
+`cpp_regimes`, and `cpp_fuzz_cointegration`
 (a randomized-input harness, and the bulk of the assertion count). Every
 library and executable in the suite is compiled with the extension's own
 codegen — no contraction, the `SQT_NATIVE_ARCH` instruction set, LTO in
@@ -592,6 +593,8 @@ build\tests\cpp\Release\test_omp_policy.exe
 build\tests\cpp\Release\test_options.exe
 build\tests\cpp\Release\test_cusum.exe
 build\tests\cpp\Release\test_correlation.exe
+build\tests\cpp\Release\test_order_events.exe
+build\tests\cpp\Release\test_regimes.exe
 build\tests\cpp\Release\fuzz_cointegration.exe
 
 # Windows (Ninja) / Linux / macOS
@@ -608,6 +611,8 @@ build\tests\cpp\Release\fuzz_cointegration.exe
 ./build/tests/cpp/test_options
 ./build/tests/cpp/test_cusum
 ./build/tests/cpp/test_correlation
+./build/tests/cpp/test_order_events
+./build/tests/cpp/test_regimes
 ./build/tests/cpp/fuzz_cointegration
 ```
 
@@ -702,7 +707,16 @@ Standard Tools/
 │           │   ├── monte_carlo.hpp          ← simulate_forward_paths (moving-block bootstrap) API
 │           │   ├── garch.hpp                ← GARCH(1,1) variance recursion + fused NLL/gradient API
 │           │   ├── panel_stats.hpp          ← Modeling-layer panel statistics API (preprocessing, per-date stats, label weights)
-│           │   └── signal_state_machines.hpp ← Donchian / VWAP-reversion signal hysteresis API
+│           │   ├── signal_state_machines.hpp ← Donchian / VWAP-reversion signal hysteresis API
+│           │   ├── correlation.hpp          ← Pearson correlation matrix, pandas' `nancorr` arithmetic per pair
+│           │   ├── options.hpp              ← Black-Scholes-Merton implied volatility and greeks over a chain, binomial lattice
+│           │   ├── cusum.hpp                ← Peak two-sided CUSUM statistic of every row of a panel
+│           │   ├── regimes.hpp              ← One EM step of the regime detector's Gaussian mixture
+│           │   ├── order_events.hpp         ← Queue ahead and order lifetimes over a market-by-order window
+│           │   ├── qr.hpp                   ← Shared least-squares backend (column-pivoted QR, nested-model sweeps; header-only)
+│           │   ├── numerics.hpp             ← Shared numerical conventions (header-only)
+│           │   ├── omp_policy.hpp           ← When a kernel goes parallel (header-only)
+│           │   └── fp_contract.hpp          ← No floating-point contraction, included first by every unit (header-only)
 │           ├── src/
 │           │   ├── build_info.cpp           ← The one translation unit that includes the generated stamp
 │           │   ├── isa_dispatch.cpp         ← CPUID detection + test-only override hook (the path taken is reported by `_sqt_core.isa_path()`)
@@ -715,7 +729,12 @@ Standard Tools/
 │           │   ├── monte_carlo.cpp          ← moving-block bootstrap, optional OpenMP parallel loop
 │           │   ├── garch.cpp                ← GARCH(1,1) variance recursion + fused NLL/analytic-gradient implementation
 │           │   ├── panel_stats.cpp          ← modeling-layer panel statistics: per-column preprocessing, per-date correlation/standardization, label-overlap weights
-│           │   └── signal_state_machines.cpp ← Donchian / VWAP-reversion hysteresis implementation
+│           │   ├── signal_state_machines.cpp ← Donchian / VWAP-reversion hysteresis implementation
+│           │   ├── correlation.cpp          ← Pearson correlation matrix, pairs in blocks across threads
+│           │   ├── options.cpp              ← implied volatility / greeks batches, binomial lattice
+│           │   ├── cusum.cpp                ← CUSUM peaks over the liquidity-event detector's null paths
+│           │   ├── regimes.cpp              ← regime EM step
+│           │   └── order_events.cpp         ← order-event queue-ahead and lifetime passes
 │           └── bindings/
 │               └── bindings.cpp             ← pybind11 module definition (all features, direct-write NumPy buffers)
 └── tests/
@@ -730,6 +749,12 @@ Standard Tools/
     │   ├── test_cpp_monte_carlo.py          ← Monte Carlo, statistical parity only
     │   ├── test_cpp_garch.py                ← GARCH(1,1) recursion, fused NLL/gradient
     │   ├── test_cpp_signals.py              ← Donchian/VWAP-reversion signals
+    │   ├── test_cpp_options.py              ← chain implied volatility and greeks
+    │   ├── test_cpp_binomial.py             ← binomial lattice, the numpy backward induction bit for bit on x86
+    │   ├── test_cpp_cusum.py                ← CUSUM peaks, bit for bit against the numpy loop
+    │   ├── test_cpp_correlation.py          ← Pearson correlation matrix, bit for bit against `DataFrame.corr()`
+    │   ├── test_cpp_order_events.py         ← queue ahead and order lifetimes against the Python loops
+    │   ├── test_cpp_regimes.py              ← regime EM step, bit for bit against the numpy step
     │   ├── test_cpp_array1d_validation.py   ← 1-D array validation across every binding
     │   ├── test_cpp_gil_release.py          ← GIL actually released around pure-C++ calls
     │   ├── test_cpp_nan_data_contract.py    ← the NaN/Inf contract the fuzz harness does not generate
@@ -746,6 +771,12 @@ Standard Tools/
         ├── test_signals.cpp                 ← 12 C++ unit tests
         ├── test_rolling_regression.cpp      ← 12 C++ unit tests (incl. AVX2-vs-scalar tolerance gate, forced-scalar-path test)
         ├── test_panel_stats.cpp             ← 43 C++ assertions (quantile interpolation rule, ddof=1, NaN skipped by moments but preserved by transforms, infinities not missing, in-place aliasing)
+        ├── test_omp_policy.cpp              ← the parallel-region threshold and thread caps
+        ├── test_options.cpp                 ← implied volatility, greeks and the binomial lattice
+        ├── test_cusum.cpp                   ← CUSUM peaks
+        ├── test_correlation.cpp             ← Pearson correlation matrix
+        ├── test_order_events.cpp            ← queue ahead and order lifetimes
+        ├── test_regimes.cpp                 ← regime EM step
         ├── fuzz_cointegration.cpp           ← randomized-input harness: the largest assertion count of any binary here, and finite inputs only — the NaN/Inf contract is covered on the Python side
         ├── bench_hurst.cpp                  ← Hurst timing benchmark (run manually)
         └── bench_backtest.cpp               ← Backtest kernel timing benchmark (run manually)
@@ -786,6 +817,11 @@ Standard Tools/
 | GARCH(1,1) conditional variance recursion + fused NLL/analytic gradient | `garch.hpp` | `garch.cpp` | `analysis/garch.py` |
 | Kalman filter, 1-state and 2-state (time-varying hedge ratio) | `cointegration.hpp` | `cointegration.cpp` | `analysis/cointegration.py` |
 | Donchian breakout / VWAP-reversion signal hysteresis | `signal_state_machines.hpp` | `signal_state_machines.cpp` | `backtest/strategies.py` |
+| Chain implied volatility and greeks (`implied_volatility_batch`, `black_scholes_greeks_batch` — the scalar Black-Scholes-Merton arithmetic over every contract at once) | `options.hpp` | `options.cpp` | `analysis/options_batch.py`, used by `analysis/derivatives.py` |
+| Binomial lattice (`binomial_lattice`) | `options.hpp` | `options.cpp` | `analysis/pricing.py` |
+| Two-sided CUSUM peaks (`cusum_peaks` — every row of a standardized panel, for the simulated null paths) | `cusum.hpp` | `cusum.cpp` | `analysis/liquidity_events.py` |
+| Gaussian-mixture EM step (`regime_em_step`, after numpy's exponentials) | `regimes.hpp` | `regimes.cpp` | `analysis/stationarity.py`'s `detect_regimes` |
+| Order-event passes (`order_queue_ahead`, `order_lifetimes` — the size resting ahead of each new order, and how long each order lived) | `order_events.hpp` | `order_events.cpp` | `analysis/order_events.py` |
 | Pearson correlation matrix (`pearson_correlation(values, min_periods=1)` — pandas' `DataFrame.corr()` arithmetic per pair, bit for bit, before pandas 3's clip; each complete column's Welford recursion computed once, pairs in blocks across threads) | `correlation.hpp` | `correlation.cpp` | `portfolio/construction.py`'s `hierarchical_risk_parity`, with `frame.corr()` as the fallback |
 
 **`batch_run_strategy`'s return format changed** from a `py::list` of `py::dict` (one dict per grid combination) to a single `(num_tests, 11)` `py::array_t<double>` with a fixed column order (`_BATCH_METRIC_COLUMNS` in `engine.py`) — a direct C++-caller integration, not a public Python API most users touch directly (`backtest_grid` still returns a `pd.DataFrame` either way).

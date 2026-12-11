@@ -180,7 +180,7 @@ An answer from this tool that does not state its horizon is not an answer.
 
 Curves arrive as lists of contracts, baskets as lists of constituents,
 financing as a number. This library has no index-constituent source and no
-dividend calendar, and a tool that pretended otherwise would compute a
+forward dividend calendar (a stock's past dividends are served; see §5), and a tool that pretended otherwise would compute a
 basket that does not exist. Futures bars themselves are reachable —
 Databento serves CME Globex (`GLBX.MDP3`) through `fetch_ohlcv`, one
 contract or continuous symbol at a time, a daily bar being a CME trade date
@@ -200,13 +200,21 @@ silently becomes `"SPX INDEX US Equity"`, and the timezone metadata reports
 
 ## 5. What is not here yet
 
-THREE TOOLS WILL NOT BE BUILT, and the reason is the same for all three:
-`fetch_index_constituents`, `fetch_corporate_actions` and
-`fetch_contract_metadata` need data no shipped provider serves.
-`DataProvider` offers OHLCV, ticker info, ratios, an order book, order
-events, trades, quotes and point-in-time records; `corporate_actions`
-appears in `data/bundle.py` as a vocabulary
-label for the temporal contract, not as a source. This runtime's own rule
+TWO TOOLS WILL NOT BE BUILT, and the reason is the same for both:
+`fetch_index_constituents` and `fetch_contract_metadata` need data no
+shipped provider serves. `DataProvider` offers OHLCV, ticker info, ratios,
+financial statements, corporate actions, earnings dates, an order book,
+order events, trades, quotes and point-in-time records, and none of them is
+an index's membership or a contract's multiplier and tick value.
+
+A third, `fetch_corporate_actions`, was in the same position and no longer
+is: `YFinanceProvider.get_corporate_actions` serves one stock's past
+dividends (per share, on their ex-dates) and splits, and the `equity`
+runtime's `get_corporate_actions` tool publishes them — see
+[33_equity.md](33_equity.md#7-one-companys-fundamentals). It is not what
+`analyze_dividend_points` needs: that tool prices the dividends still to
+come before expiry, with index weights and pay dates, which no shipped
+provider forecasts, so they stay arguments. This runtime's own rule
 covers it -- take the specialised dataset as structured arguments rather
 than pretending it exists -- which is why `analyze_index_basket` and
 `analyze_etf_fair_value` take constituents and a creation basket as
@@ -329,7 +337,7 @@ which used to run and turn every equity figure NaN.
   `solve_forward_carry` here recovers one carry component from one quote.
   The forward hedge sits in `finance` rather than here because in this
   runtime it would have made `auto` thin one more tool
-  ([19_runtimes.md](19_runtimes.md#the-twelve-runtimes))
+  ([19_runtimes.md](19_runtimes.md#the-thirteen-runtimes))
 
 ## 7. The live layer
 

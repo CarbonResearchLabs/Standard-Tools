@@ -2172,7 +2172,7 @@ surface.
 
 ## Advanced Tools
 
-Thirty-five further advanced, supplementary, custom-signal, analytics, options, diagnostic, constrained-optimization and risk-decomposition tools compose these primitives into single, LLM-callable operations covering complete research workflows — output reference tables and multi-step chaining examples in [09_advanced_agent_tools.md](09_advanced_agent_tools.md). The remainder of the 213 — the data, microstructure, delta-one, derivatives, allocation, finance, discovery and provenance surfaces — are catalogued in [20_tool_index.md](20_tool_index.md) and documented by their own runtime guides, listed in [19_runtimes.md](19_runtimes.md).
+Thirty-five further advanced, supplementary, custom-signal, analytics, options, diagnostic, constrained-optimization and risk-decomposition tools compose these primitives into single, LLM-callable operations covering complete research workflows — output reference tables and multi-step chaining examples in [09_advanced_agent_tools.md](09_advanced_agent_tools.md). The remainder of the 232 — the data, microstructure, delta-one, derivatives, allocation, finance, stock-selection, fundamentals, discovery and provenance surfaces — are catalogued in [20_tool_index.md](20_tool_index.md) and documented by their own runtime guides, listed in [19_runtimes.md](19_runtimes.md).
 
 ---
 

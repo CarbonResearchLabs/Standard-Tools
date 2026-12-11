@@ -299,6 +299,15 @@ scored on the steps that selected it, is labelled hindsight. The agent
 tool is `screen_factor_candidates` in the `research` runtime, which takes
 `estimate_factor_model`'s inputs.
 
+**Factors as returns, not as scores.** Everything in this document treats
+a factor as a return series and regresses assets on it through time. The
+cross-sectional question — does a characteristic (momentum, low
+volatility, an accounting score) rank next period's returns across names —
+is the `equity` runtime's: `evaluate_factor_panel` reports rank IC with a
+Newey-West t, quantile spreads and turnover, `run_fama_macbeth` the
+per-characteristic premium, and `run_event_study` abnormal returns around
+dates you supply. See [33_equity.md](33_equity.md#5-did-the-score-predict-anything).
+
 ---
 
 ## Combining with other modules
@@ -349,7 +358,7 @@ functions directly when you already hold the series.
 
 Two price series are **cointegrated** when a linear combination of them is stationary, even though each series individually follows a random walk. This is the statistical foundation of pairs trading.
 
-`cointegration_test` uses the **C++ extension** (`_sqt_core`) when available — a self-contained Engle-Granger implementation (OLS + ADF + MacKinnon 2010 response surface) with no dependency on `statsmodels` for the computation. Measured **23× at n = 500 and 86× at n = 2 000**, the ratio growing with sample size because the ADF lag sweep is no longer quadratic. The statsmodels fallback is used automatically when the extension is not built; the API and return format are identical either way.
+`cointegration_test` uses the **C++ extension** (`_sqt_core`) when available — a self-contained Engle-Granger implementation (OLS + ADF + MacKinnon 2010 response surface) with no dependency on `statsmodels` for the computation. Measured **25–30× at n = 500 and 37–41× at n = 2 000** against statsmodels (the 86× first measured at n = 2 000 was against a statsmodels path nearly three times slower than today's; see [16_performance.md](16_performance.md)), the ratio growing with sample size because the ADF lag sweep is no longer quadratic. The statsmodels fallback is used automatically when the extension is not built; the API and return format are identical either way.
 
 The Python around the native test is small next to it. At 500 bars a call takes 0.23–0.30 ms, of which the native test is 0.08–0.13 ms; at 2,000 bars 0.97–1.27 ms against 0.73–1.03 ms (Python 3.12, pandas 2.3, medians of 1,000 calls on a shared machine). Until 2026-10-04 the Python took 1.0–1.3 ms, most of it pandas: two label lookups aligning the pair, and a half-life gate that aligned the spread with its own lag. Two series on one unique index are now read as they stand, which is what those lookups returned for them, and the gate reads the spread's values; every output is the same bits. Two series on different indexes still go through the intersection and the lookups. The guard's regression and the gate's sums of squares run on one BLAS thread, so the half-life t-statistic is the same bits at any thread count, including above 10,000 bars, where OpenBLAS splits a dot product across threads.
 
@@ -1246,7 +1255,7 @@ replay_stress_scenario(returns_df, weights)           # dict: portfolio_return_p
 
 ## Liquidity / Microstructure Proxies
 
-`standard_quant_tools.backtest.liquidity` — Amihud (2002) illiquidity ratio and the Corwin-Schultz (2012) high-low spread estimator, both derived purely from OHLCV since this library has no real bid/ask data. Sits alongside `backtest.costs.pct_of_range_spread` (a simpler single-bar range proxy already used for market-impact cost modeling) without replacing it. See [09_advanced_agent_tools.md, Tool 25](09_advanced_agent_tools.md) for the agent-tool wrapper (`get_liquidity_metrics`).
+`standard_quant_tools.backtest.liquidity` — Amihud (2002) illiquidity ratio and the Corwin-Schultz (2012) high-low spread estimator, both derived purely from OHLCV, for when no quotes are at hand. Where they are — Polygon and Databento serve trades and quotes (`fetch_tick_tape`, `fetch_quote_panel`) — the `microstructure` runtime measures spreads rather than estimating them; see [22_microstructure.md](22_microstructure.md). Sits alongside `backtest.costs.pct_of_range_spread` (a simpler single-bar range proxy already used for market-impact cost modeling) without replacing it. See [09_advanced_agent_tools.md, Tool 25](09_advanced_agent_tools.md) for the agent-tool wrapper (`get_liquidity_metrics`).
 
 ```python
 from standard_quant_tools.backtest.liquidity import (

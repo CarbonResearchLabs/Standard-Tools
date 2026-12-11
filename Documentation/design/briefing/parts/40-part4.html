@@ -4,10 +4,10 @@
   <h1>Evidence</h1>
   <p>What a decision record proves, what the audits found, how the tests are built to notice a defect, how fast the
   extension measured, and the results that were measured and did not help.</p>
-  <ol><li>13 &nbsp; The audit trail</li><li>14 &nbsp; The correctness audits</li><li>15 &nbsp; The testing regime</li><li>16 &nbsp; Performance, measured</li><li>17 &nbsp; Where it did not help</li></ol>
+  <ol><li>14 &nbsp; The audit trail</li><li>15 &nbsp; The correctness audits</li><li>16 &nbsp; The testing regime</li><li>17 &nbsp; Performance, measured</li><li>18 &nbsp; Where it did not help</li></ol>
 </section>
 
-<h2 class="sec" id="s-13-audit" data-toc="The audit trail" data-n="13"><span class="chip c-green">13</span>The audit trail</h2>
+<h2 class="sec" id="s-14-audit" data-toc="The audit trail" data-n="14"><span class="chip c-green">14</span>The audit trail</h2>
 <div class="sec-rule"></div>
 <p class="lede">A call routed through <span class="mono">dispatch()</span> can write an immutable decision record:
 its inputs, the market data it pulled with content hashes, which execution path ran, and a hash of its output.
@@ -45,7 +45,7 @@ sqt export --start D --end D --out F   # a date range, its manifest and a standa
   </div>
 </div>
 
-<h2 class="sec" id="s-14-audits" data-toc="The correctness audits" data-n="14"><span class="chip c-amber">14</span>The correctness audits</h2>
+<h2 class="sec" id="s-15-audits" data-toc="The correctness audits" data-n="15"><span class="chip c-amber">15</span>The correctness audits</h2>
 <div class="sec-rule"></div>
 <p class="lede">Both tiers have been through line-by-line audits. Most findings were not exotic: they were ordinary
 code that looked right, and the reason each survived review is usually more instructive than the fix.</p>
@@ -68,7 +68,7 @@ before it was fixed, and each is pinned by a regression test.</p>
 fixes are pinned by tests that hold the two backends against <em>each other</em>, and against a second oracle that
 neither of them shares.</p></div>
 
-<h2 class="sec" id="s-15-testing" data-toc="The testing regime" data-n="15"><span class="chip c-red">15</span>The testing regime</h2>
+<h2 class="sec" id="s-16-testing" data-toc="The testing regime" data-n="16"><span class="chip c-red">16</span>The testing regime</h2>
 <div class="sec-rule"></div>
 <p class="lede">Nine layers, each catching a class of defect the others cannot. The rule underneath all of them: test
 against an answer known by construction, never against a recorded output.</p>
@@ -97,7 +97,7 @@ against an answer known by construction, never against a recorded output.</p>
 computed correctly, refuses cleanly, reproduces exactly and is documented honestly. Whether a strategy makes money is
 not a property a test can assert.</p>
 
-<h2 class="sec" id="s-16-performance" data-toc="Performance, measured" data-n="16"><span class="chip c-blue">16</span>Performance, measured</h2>
+<h2 class="sec" id="s-17-performance" data-toc="Performance, measured" data-n="17"><span class="chip c-blue">17</span>Performance, measured</h2>
 <div class="sec-rule"></div>
 <p class="lede">The C++ extension is optional, and the API is identical either way. Every figure is measured by
 toggling the same module's <span class="mono">HAS_CPP</span> flag and timing both paths back to back, and the ports
@@ -116,7 +116,7 @@ naming the file and the command that rebuilds it, so it cannot answer with old k
   1.1 s compile on the first call in a fresh process, which they remove, not for steady-state speed.</p></div>
 </div>
 
-<h2 class="sec" id="s-17-negatives" data-toc="Where it did not help" data-n="17"><span class="chip c-mint">17</span>Where it did not help</h2>
+<h2 class="sec" id="s-18-negatives" data-toc="Where it did not help" data-n="18"><span class="chip c-mint">18</span>Where it did not help</h2>
 <div class="sec-rule"></div>
 <p class="lede">An option that is measured and does not help stays off by default, and the measurement is published
 beside the ones that worked. These are the results that decided defaults.</p>

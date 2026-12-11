@@ -55,6 +55,12 @@ Benjamini-Hochberg and carries the same warning this whole document does: it
 controls the error of *those* tests, not the error of having selected the
 candidates on the same sample.
 
+The same holds for factor scores. `evaluate_factor_panel` in the `equity`
+runtime tests one score panel at a time, so its `beats_null` is a single
+test: evaluating twenty factors and quoting the best is this section's
+problem again, and their IC p-values belong in `compare_signals` — see
+[33_equity.md](33_equity.md#5-did-the-score-predict-anything).
+
 **Returns inline or from a published panel.** The deflated Sharpe, PBO and
 the reality check take `returns_ref`, a `returns_panel` reference, in place
 of their inline returns; exactly one of the two is read and both or neither
@@ -382,6 +388,7 @@ Full argument lists: [20_tool_index.md](20_tool_index.md#backtest--backtest).
 - [04_backtesting.md](04_backtesting.md) — running the strategy in the first place
 - [23_inference.md](23_inference.md) — the same discipline on a return series
 - [15_modeling.md](15_modeling.md) — leakage-purged validation for models
+- [33_equity.md](33_equity.md) — whether a cross-sectional score predicted returns
 
 ---
 

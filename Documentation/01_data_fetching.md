@@ -290,6 +290,56 @@ wrong number that every downstream screen silently inherits.
 
 ---
 
+## Financial Statements, Corporate Actions and Earnings Dates
+
+A ratio snapshot has no line items and no history. Three further methods
+serve what it cannot; `YFinanceProvider` implements all three, and every
+other provider refuses each by name with `NotImplementedError` rather than
+substituting another call's answer (adjusted bars are not a record of which
+action was a dividend and which a split).
+
+```python
+statements = provider.get_financial_statements("MSFT", frequency="annual")  # or "quarterly"
+statements.point_in_time          # False: Yahoo's latest restated figures
+statements.periods[-1].filed      # None: Yahoo gives no filing date
+statements.to_frame()             # periods x 34 line items, NaN where absent
+
+actions = provider.get_corporate_actions("AAPL", start="2015-01-01", end="2024-12-31")
+# {"dividends": [{"date", "amount"}], "splits": [{"date", "ratio"}], "warnings": [...]}
+
+earnings = provider.get_earnings_dates("AAPL", limit=12)
+# {"events": [{"date", "eps_estimate", "eps_reported", "surprise_pct"}], "warnings": [...]}
+```
+
+- **`get_financial_statements(symbol, frequency="annual")`** returns a
+  `data.statements.FinancialStatements`: periods oldest first, each a
+  `StatementPeriod` whose `items` use the 34 canonical names of
+  `data.statements.LINE_ITEMS` (14 income, 13 balance sheet, 7 cash flow).
+  An item the provider does not serve is absent, never zero. Capital
+  expenditure, dividends paid and repurchases are stored as positive amounts
+  spent, so `free_cash_flow` is always `operating_cash_flow -
+  capital_expenditure`. Yahoo's set is **not point in time**
+  (`point_in_time=False`, `filed=None`): putting its 2019 net income on a
+  2020 timeline reads any later restatement into the past. Labels Yahoo
+  serves that the table does not map are listed in `unmapped`, and a gross
+  profit or free cash flow derived from its inputs is named in `warnings`.
+- **`get_corporate_actions(symbol, start=None, end=None)`**: a dividend's
+  date is its ex-date and its amount is per share as Yahoo holds it now,
+  adjusted for every later split; a split's ratio is new shares per old
+  (4.0 for 4-for-1). Empty lists are Yahoo's answer that there were none.
+- **`get_earnings_dates(symbol, limit=12)`**: past and scheduled
+  announcements, oldest first, `limit` from 1 to 100. `eps_estimate` is the
+  consensus as Yahoo stores it now, not on the day; `surprise_pct` is in
+  percent (5.0 is 5%); whether an announcement fell before or after the
+  session is not normalized.
+
+The `equity` runtime's `get_financial_statements`,
+`get_corporate_actions` and `get_earnings_dates` tools serve these to an
+agent, and its fundamentals tools score them — see
+[33_equity.md](33_equity.md#7-one-companys-fundamentals).
+
+---
+
 ## Caching & Retry
 
 - **TTL cache**: identical calls within 1 hour return a `.copy()` of the cached DataFrame (no network round-trip); holds up to 100 entries, LRU-evicted beyond that. A window whose end is not yet historical (its last bar is still forming) is kept for **60 seconds** only — the hour-long TTL used to serve an unsettled bar as final for up to an hour, and a minute still turns three identical requests in one run into one metered fetch. yfinance, Polygon and Databento all go through this cache; Databento used to bypass both caches and the retry layer, so three identical live requests were three metered fetches. Bloomberg is the one provider with no cache at all (see its section below)
@@ -1011,8 +1061,15 @@ filing date is left out and counted in `records.attrs`, rather than dated
 to its period end.
 
 - **`PolygonProvider`** serves `frame_kind="fundamentals"` only, from the
-  same `/vX/reference/financials` endpoint, quarterly, walked through every
-  page; fields are `<statement>.<key>` paths into a filing's `financials`.
+  same `/vX/reference/financials` endpoint, walked through every page;
+  fields are `<statement>.<key>` paths into a filing's `financials`.
+  `timeframes=("quarterly",)` is the default; `"annual"` may be added or
+  asked for alone, and each row's `timeframe` column says which request it
+  answered. Polygon's quarterly records carry no fourth quarter (it is filed
+  only inside the 10-K), so a trailing-twelve-month flow asks for
+  `("quarterly", "annual")` and derives Q4 as the year less its first three
+  quarters. `"ttm"` is refused: Polygon computes it from several filings, so
+  it has no single date it became knowable.
   Its `get_temporal_contract("fundamentals")` declares both timestamps and
   `revisions="unknown"`: Polygon documents amended filings as separate
   results, which would make it `versioned`, but that has not been measured

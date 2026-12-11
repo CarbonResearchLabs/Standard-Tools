@@ -119,7 +119,7 @@ asserts a floor multiple, so the claim and the check are the same artifact.
 
 ## Layer 1c — the configuration that could not be run
 
-Twenty modules each decide `HAS_CPP` for themselves by probing
+Twenty-three modules each decide `HAS_CPP` for themselves by probing
 `_sqt_core`. That is the right design — a kernel added later falls back on
 its own rather than all-or-nothing — but for a long time it meant the
 **no-extension configuration could not be executed at all**. Every fallback

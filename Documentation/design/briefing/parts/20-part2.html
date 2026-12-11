@@ -2,9 +2,9 @@
   <div class="bars"><span></span><span></span><span></span><span></span><span></span><span></span></div>
   <div class="num">PART II</div>
   <h1>Architecture</h1>
-  <p>Five things happen to every call, in order. Twelve runtimes decide which calls are possible at all, typed
+  <p>Five things happen to every call, in order. Thirteen runtimes decide which calls are possible at all, typed
   references carry results between them, and an MCP server serves one runtime at a time.</p>
-  <ol><li>03 &nbsp; System overview</li><li>04 &nbsp; Twelve runtimes, enforced at dispatch</li><li>05 &nbsp; Typed references between runtimes</li><li>06 &nbsp; The MCP server and the context budget</li></ol>
+  <ol><li>03 &nbsp; System overview</li><li>04 &nbsp; Thirteen runtimes, enforced at dispatch</li><li>05 &nbsp; Typed references between runtimes</li><li>06 &nbsp; The MCP server and the context budget</li></ol>
 </section>
 
 <h2 class="sec" id="s-03-overview" data-toc="System overview" data-n="03"><span class="chip c-green">03</span>System overview</h2>
@@ -30,11 +30,11 @@ call directly, and under the CPU-bound ones an optional C++ extension.</p>
   <div class="stat mint"><div class="n">~14.6k</div><div class="d">lines of C++ in the optional extension, in 40 files</div></div>
   <div class="stat green"><div class="n">~193k</div><div class="d">lines of tests in 530 Python files, plus 18 C++ test sources</div></div>
   <div class="stat amber"><div class="n">595</div><div class="d">commits since the first, on 15 February 2026</div></div>
-  <div class="stat red"><div class="n">31</div><div class="d">modeling features, with 27 estimators (8 of them optional) and 18 target kinds</div></div>
-  <div class="stat"><div class="n">15</div><div class="d">tool categories, which narrow within a runtime rather than across them</div></div>
+  <div class="stat red"><div class="n">38</div><div class="d">modeling features, with 27 estimators (8 of them optional) and 18 target kinds</div></div>
+  <div class="stat"><div class="n">19</div><div class="d">tool categories, which narrow within a runtime rather than across them</div></div>
 </div>
 
-<h2 class="sec" id="s-04-runtimes" data-toc="Twelve runtimes, enforced at dispatch" data-n="04"><span class="chip c-amber">04</span>Twelve runtimes, enforced at dispatch</h2>
+<h2 class="sec" id="s-04-runtimes" data-toc="Thirteen runtimes, enforced at dispatch" data-n="04"><span class="chip c-amber">04</span>Thirteen runtimes, enforced at dispatch</h2>
 <div class="sec-rule"></div>
 <p class="lede">A runtime is an execution boundary, not a label. Each holds its own dispatch table, so a tool from
 another runtime cannot be called through it at all, and the refusal names the runtime that does own it.</p>
@@ -42,14 +42,14 @@ another runtime cannot be called through it at all, and the refusal names the ru
 <p>That makes a scoping mistake recoverable and a hallucinated tool name obviously different from one. An agent
 serving research questions cannot run a backtest by accident, because the backtest runtime's tools are not in its
 table. A category narrows <em>within</em> a runtime (<span class="mono">--categories microstructure</span> is not the
-same as <span class="mono">--runtime microstructure</span>), and fifteen categories sit across the twelve.</p>
+same as <span class="mono">--runtime microstructure</span>), and nineteen categories sit across the thirteen.</p>
 
 <!--INCLUDE:runtimes-table.html-->
 <p class="small">Schema is the bare bytes of each runtime's tool schemas at full detail, as
-<span class="mono">sqt-mcp --print-budget</span> reports them. 217 of the 266 tools also sit in the analysis facade,
+<span class="mono">sqt-mcp --print-budget</span> reports them. 232 of the 281 tools also sit in the analysis facade,
 <span class="mono">get_agent_tools()</span>.</p>
 
-<figure><!--INCLUDE:runtimes.svg--><figcaption>Figure 1. Tools per runtime, read from the live registry on 27 October 2026. Appendix C lists every one.</figcaption></figure>
+<figure><!--INCLUDE:runtimes.svg--><figcaption>Figure 1. Tools per runtime, read from the live registry on 10 December 2026. Appendix C lists every one.</figcaption></figure>
 
 <h3>Why a boundary and not a filter</h3>
 <p>Narrowing the schemas a model is shown does not, by itself, stop a dispatcher from executing whatever name it
@@ -57,7 +57,7 @@ is handed: a model shown two research tools that names a backtest would still ge
 and the execution are the same table: scope is enforced where the call runs, so what an agent was not given it
 cannot do.
 Registering a tool touches six places (the function, its input and result models, the runtime's definitions and
-dispatch, and the facade), and a whole-surface test (section 15) fails when one is missed.</p>
+dispatch, and the facade), and a whole-surface test (section 16) fails when one is missed.</p>
 
 <h2 class="sec" id="s-05-references" data-toc="Typed references between runtimes" data-n="05"><span class="chip c-red">05</span>Typed references between runtimes</h2>
 <div class="sec-rule"></div>
@@ -86,11 +86,11 @@ integrations instead of N × M bespoke bridges, and nothing is transcribed throu
 
 <h2 class="sec" id="s-06-mcp" data-toc="The MCP server and the context budget" data-n="06"><span class="chip c-blue">06</span>The MCP server and the context budget</h2>
 <div class="sec-rule"></div>
-<p class="lede">The 266 tools cost about 727 KB of schema, roughly 186,000 tokens, held for a whole session. That is
+<p class="lede">The 281 tools cost about 744 KB of schema, roughly 190,000 tokens, held for a whole session. That is
 the constraint the server is designed around, so what to serve is the first decision rather than a tuning knob.</p>
 
-<p>At full detail a tool averages 3,132 bytes over the wire. A session ceiling of 180,000 bytes, which the server
-once had, buys about 57 tools; taken smallest first, only 127 of the 266 fit. No amount of schema-shrinking brings
+<p>At full detail a tool averages 3,041 bytes over the wire. A session ceiling of 180,000 bytes, which the server
+once had, buys about 59 tools; taken smallest first, only 133 of the 281 fit. No amount of schema-shrinking brings
 the whole surface back, which is why a client is served one runtime, and why <span class="mono">--runtime all</span>
 is a diagnostic rather than a deployment. There is no fixed ceiling now: what a client can afford is a property of
 the client.</p>
@@ -114,7 +114,7 @@ the client.</p>
     <h4>What a session holds</h4>
     <ul>
       <li><strong>The default session</strong> serves four categories (screening, analysis, quantitative research
-      and discovery): 62 tools, about 23,000 tokens of schema.</li>
+      and discovery): 63 tools, about 23,000 tokens of schema.</li>
       <li><strong>Resources</strong> expose <span class="mono">sqt://</span> references, and <strong>prompts</strong>
       package common workflows.</li>
       <li><strong>Long-running tools</strong>, <span class="mono">run_backtest_optimization</span> and

@@ -186,9 +186,9 @@ def route_request(
 # This library exposes THREE agent-tool registries and deliberately does
 # not merge them (see Documentation/15_modeling.md):
 #
-#   "analysis"     standard_quant_tools.agent          132 tools, 11 categories
-#   "modeling"     standard_quant_tools.modeling.agent  16 tools, one pipeline
-#   "feature_lab"  standard_quant_tools.modeling.agent   9 tools, exploratory
+#   "analysis"     standard_quant_tools.agent          232 tools, 17 categories
+#   "modeling"     standard_quant_tools.modeling.agent  38 tools, one pipeline
+#   "feature_lab"  standard_quant_tools.modeling.agent  11 tools, exploratory
 #
 # 132 + 16 + 9 is the 157-tool whole surface. The analysis surface is itself
 # divided into six RUNTIMES -- research, backtest, portfolio, microstructure,

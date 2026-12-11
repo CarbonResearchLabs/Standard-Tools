@@ -206,8 +206,8 @@ microstructure          17   31,693     7,923
 derivatives             13   26,355     6,588
 meta                    25   25,374     6,343
 finance                  9   23,772     5,943
-equity                  15   16,519     4,129
-all                    281  761,641   190,410
+equity                  15   16,604     4,151
+all                    281  761,726   190,431
 
   a client is served ONE runtime: modeling is the most expensive at 219,082 bytes (29% of the total).
 
@@ -229,7 +229,7 @@ discovery               17   17,442     4,360
 stock_selection          8   10,432     2,608
 custom_signal            2    8,156     2,039
 provenance               8    7,932     1,983
-fundamentals             7    6,087     1,521
+fundamentals             7    6,172     1,543
 screener                 2    3,018       754
 ```
 
@@ -257,8 +257,9 @@ bytes. `modeling` and `backtest_validation` are two categories out of
 nineteen and more than a third of the surface between them. Choosing by how
 many tools a category holds gets the budget almost exactly backwards.
 
-The default — `screener,analysis,quant_research,discovery`, 62 tools,
-~23k tokens of schema — covers screening, risk and technical snapshots, the
+The default — `screener,analysis,quant_research,discovery`, 63 tools,
+~23k tokens of schema (62 served, since `scan_pairs` is hidden as
+long-running) — covers screening, risk and technical snapshots, the
 factor/cointegration/Hurst research path, the statistical diagnostics
 (stationarity, structural breaks, bootstrap intervals, seasonality), and
 the offline discovery tools.
@@ -282,7 +283,7 @@ sqt-mcp --runtime finance                     # 9 tools, 27 KB served
 sqt-mcp --runtime equity                      # 15 tools, 20 KB served
 sqt-mcp --runtime research+meta               # research plus discovery/provenance
 sqt-mcp --runtime research --categories screener
-sqt-mcp --runtime all                         # ~35k tokens served, and it says so
+sqt-mcp --runtime all                         # ~38k tokens served, and it says so
 ```
 
 `+` joins runtimes because that is how `combine()` names a joined runtime in
@@ -313,8 +314,8 @@ and a test holds all 281 to it. The cut used to fall at the first ". " or
 the 180th character: the first split "vs." and the second stopped 43 longer
 first sentences mid-clause, 46 tools in all — `run_portfolio_optimization`
 and `estimate_trade_cost` among them, both thinned by `auto` in
-`portfolio`. Measured across the whole surface, that is 538 bytes a tool
-against 3,132 — **83% smaller**.
+`portfolio`. Measured across the whole surface, that is 537 bytes a tool
+against 3,041 — **82% smaller**.
 
 `auto` is the mode worth using. It thins the **most expensive** tools and
 stops as soon as the runtime fits `--detail-budget` (32 KB by default):
@@ -343,7 +344,7 @@ runtimes already under it are returned byte-for-byte unchanged and only the
 expensive ones differ. `--tool-detail full` still exists and
 still does exactly what it did; it simply stopped being implicit.
 
-Four runtimes already fit and pay nothing. That ordering is deliberate: a
+Five runtimes already fit and pay nothing. That ordering is deliberate: a
 runtime's cost is concentrated in a few large schemas — `modeling`'s top
 three are a third of it — so thinning three tools buys what thinning fifteen
 cheap ones would not, and **every tool left described is one an agent calls
@@ -378,7 +379,7 @@ flag describes.
 
 Categories come from `TOOL_CATEGORY`, the same taxonomy behind
 [the router and the twenty workers](13_agent_orchestration.md), plus
-`modeling` for the modeling runtime.
+`modeling` and `feature_lab` for those two runtimes.
 
 ### Categories, runtimes, and what the server enforces
 
@@ -651,11 +652,11 @@ The other two hints are derived from the code rather than maintained by
 hand: `openWorldHint` is true when a tool's input schema names a symbol,
 ticker or universe anywhere (including nested specs — `build_model_dataset`
 hides its universe two levels down), and `idempotentHint` is false for the
-48 tools that write an artifact. Eight save a new file on every call (a
+55 tools that write an artifact. Eight save a new file on every call (a
 `*_uri` in the result). Two register a dataset under an id they mint
 (`build_model_dataset` and `register_external_panel` answer with a
 `dataset_id` they were not given): the same call a second time succeeds
-with a second dataset in the store. The other 38 take a `run_id` and answer
+with a second dataset in the store. The other 45 take a `run_id` and answer
 with the `sqt://` reference they published there (`estimate_covariance`
 among them, for the matrix it publishes as a `covariance` reference);
 publishing never overwrites by default, so the same call a second time is
@@ -687,10 +688,10 @@ never chosen separately, and a tool served from `research` is executed by a
 table holding only research tools — but a user configures one server, not
 thirteen.
 
-**Schemas are dereferenced.** Thirty-six tools carry `$ref`/`$defs`
+**Schemas are dereferenced.** Forty tools carry `$ref`/`$defs`
 upstream — every one of them a tool with a nested spec. The server inlines
 them and a test asserts nothing reaching a client still contains a `$ref`.
-Inlining turned out to *shrink* the payload by 3.1%, not grow it.
+Inlining turned out to *shrink* the input schemas by 2.7% across the surface, not grow them.
 
 **The server holds no logic.** It converts protocol shapes, routes to a
 dispatcher, and converts back. `Implementation/` holds four copies of an

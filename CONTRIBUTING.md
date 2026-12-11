@@ -60,9 +60,9 @@ counts as one.
    ```
    tests/
      conftest.py        shared fixtures (mock_provider, …) — visible to every subdirectory
-     agent/  analysis/  audit/  backtest/  backtesting/  data/
-     delta_one/  indicators/  mcp/  metrics/  modeling/
-     portfolio/  screener/
+     agent/  allocation/  analysis/  audit/  backtest/  backtesting/
+     data/  delta_one/  equity/  finance/  indicators/  mcp/  metrics/
+     modeling/  portfolio/  screener/
      core/              cross-cutting: errors, compat shims, regression suites
      surface/           whole-surface layers: invariants, fuzzing, metamorphic, determinism
      docs/              the generated-documentation checks
@@ -123,8 +123,8 @@ counts as one.
   `agent/runtimes/<runtime>/`; `agent/tools.py` is a FACADE that unions
   them, not the place tools are defined. A new one needs (a) the
   computation in a library module (`analysis/`, `portfolio/`,
-  `backtesting/`) with its limits in the docstring, (b) an Input model with
-  `ConfigDict(extra="forbid")` and a **typed** Result model — an untyped
+  `backtesting/`, `equity/`, …) with its limits in the docstring, (b) an
+  Input model with `ConfigDict(extra="forbid")` and a **typed** Result model — an untyped
   return silently drops the MCP output schema, and a test pins that,
   (c) entries in that runtime's `TOOL_DEFS` and `TOOL_DISPATCH`, which are
   built from one list so a tool cannot be advertised without being
@@ -135,8 +135,9 @@ counts as one.
   build otherwise), and (f) a matching section in the guide that owns the
   tool's runtime — `Documentation/21_derivatives.md`,
   `22_microstructure.md`, `26_data.md`, `27_meta.md`, `28_delta_one.md`,
-  `15_modeling.md`, or `07_agent_tools.md`/`09_advanced_agent_tools.md`
-  for the analysis surface. Those runtime guides are checked row by row
+  `31_allocation.md`, `32_finance.md`, `33_equity.md`, `15_modeling.md`,
+  or `07_agent_tools.md`/`09_advanced_agent_tools.md` for the analysis
+  surface. Those runtime guides are checked row by row
   against their runtime's tool list, so an omitted table row fails the
   build too, and a new modeling feature, estimator or target additionally
   needs `python scripts/generate_modeling_reference.py` committed.

@@ -9,7 +9,7 @@
 
 Every public module in one place: what it holds, and where the deep
 documentation for it lives. This exists because the per-module guides
-(`01_data_fetching.md` through `30_build_guide.md`) each go deep on one
+(`01_data_fetching.md` through `33_equity.md`) each go deep on one
 subject, and none of them answers "what is actually in this library".
 
 The prose here is the orientation layer. When a section raises a question it
@@ -26,12 +26,17 @@ Four providers implement the same `DataProvider` ABC — `DataFactory.get_provid
 | `get_ticker_info(symbol)` | Company metadata | `TickerInfo` (Pydantic) |
 | `get_financial_ratios(symbol)` | P/E, P/B, D/E, ROE, margins, etc. | `FinancialRatios` (Pydantic) |
 | `get_metadata(symbol, interval)` | Dataset provenance: adjusted, survivorship-free, point-in-time, timezone | `DataSetMetadata` (Pydantic) |
+| `get_financial_statements(symbol, frequency="annual")` | One company's income statement, balance sheet and cash flow in the canonical vocabulary of `data.statements` (optional: yfinance implements it, the base class refuses by name) | `FinancialStatements` |
+| `get_corporate_actions(symbol, start=None, end=None)` | Dividends and splits (optional, as above) | `dict` |
+| `get_earnings_dates(symbol, limit=12)` | Past and scheduled earnings dates (optional, as above) | `dict` |
 
 **`YFinanceProvider`** (default) — **Caching:** Historical OHLCV calls are saved as Parquet files under `~/.cache/standard_quant_tools/ohlcv/`, by every provider rather than this one alone (`data._cache`). Subsequent calls — even from a new Python process — load from disk rather than the network. Override the cache directory with `SQT_CACHE_DIR` (read once, at first use; blank means the default, a relative path is refused). An entry is served only if it passes the checks a live answer gets — the five OHLCV columns, no null `Close`, bars inside the requested window — and is otherwise evicted and refetched. `sqt cache gc` lists (and with `--confirm` deletes) files of a dead format generation and temp files an interrupted write left behind over an hour ago, and nothing else.
 
 **`BloombergProvider`** — talks to a local, logged-in Bloomberg Terminal via Desktop API (`blpapi`, optional dependency). No API key: DAPI authenticates via the Terminal login itself; only `SQT_BLOOMBERG_HOST`/`SQT_BLOOMBERG_PORT` are configurable (via `.env` locally or CI secrets — see Config & secrets above), and neither is a secret. Daily/weekly/monthly bars only. See [Documentation/01_data_fetching.md](01_data_fetching.md#bloomberg-provider) for the full reference.
 
 **`PolygonProvider`** — talks to Polygon.io's plain REST API, no vendor SDK required. Needs an API key (`SQT_POLYGON_API_KEY`, no default — free tier available at [polygon.io/dashboard/api-keys](https://polygon.io/dashboard/api-keys)). Supports `1m`/`5m`/`15m`/`30m`/`60m`/`1d`/`1wk`/`1mo`/`3mo` bars via the Aggregates endpoint; `get_financial_ratios` derives P/E, P/B, D/E, ROE, and margins from the most recent financials filing plus market cap (no forward estimates or dividend yield). See [Documentation/01_data_fetching.md](01_data_fetching.md#polygonio-provider) for the full reference.
+
+**Statements (`standard_quant_tools.data.statements`):** `FinancialStatements` holds a company's periods (`StatementPeriod`) as 34 canonical line items (`LINE_ITEMS`: `INCOME_ITEMS`, `BALANCE_ITEMS`, `CASH_FLOW_ITEMS`), whatever the provider called them; an item a provider does not serve is absent, never zero, spending items (`POSITIVE_OUTFLOWS`) are stored as positive amounts, and a `point_in_time` flag travels with the set. The `equity` runtime's fundamentals tools read it; see [33_equity.md](33_equity.md).
 
 **Data quality (`standard_quant_tools.data.quality`):** `detect_missing_bars`, `detect_stale_prices`, `detect_price_jumps`, `detect_volume_anomalies` — heuristic checks on an already-fetched OHLCV frame (missing sessions, frozen prices, large single-bar jumps, zero or thin volume); `detect_duplicate_timestamps`, `detect_out_of_order_timestamps`, `detect_ohlc_inconsistencies` — integrity checks whose findings are data errors; `detect_sample_feed` — provenance, from the dataset stamped on the frame, since no volume statistic can tell a feed thin on every bar from the tape; `detect_split_like_moves` — a move beyond 35%, or a fall the size of a 3:2 split, named after the split ratio it fits, the screen the backtest and the dataset build share. `detect_missing_bars` asks `exchange_calendars` for the venue's sessions (`calendar="XNYS"` by default), so a market holiday is not a gap; without that package, or for a code it does not know, it falls back to the weekday rule and every entry says which basis it used. Exposed together with `get_metadata` via the `get_data_quality_report` agent tool, which takes the source, the calendar and the volume-anomaly thresholds.
 
@@ -461,7 +466,7 @@ result = screen_stocks(sp500_tickers, filters={...}, n_workers=8)
 
 232 LLM-callable tools with Pydantic input/output models and OpenAI/Anthropic function-calling schemas — including two tools that backtest a signal you computed yourself rather than one of the built-in indicator strategies.
 
-`Implementation/{Anthropic,OpenAI,Gemini}/` are single-agent reference scripts across all three providers — each narrows the tool list per request via a lightweight **router** (`standard_quant_tools.agent.router`) instead of handing the model all 232 tools on every call: one cheap classification call picks the 1-2 relevant tool categories before the real agent loop starts, no separate agent session required. Each provider folder also carries `Agent_Model_Builder.py`, the one script that drives the separate 38-tool modeling runtime instead — it passes `registry="modeling"` and skips the router, since one ordered pipeline has no selection ambiguity to remove. For a heavier, more thorough split, `Multi_Agent_Implementation/` (Anthropic only for now) is a full **orchestrator-workers** architecture — a lead agent that delegates to 19 specialist sub-agents, sixteen over the analysis runtimes, two over the modeling one and one over `feature_lab`, each with its own independent session scoped to a small, non-overlapping tool subset. The analysis workers build on the same category taxonomy (`TOOL_CATEGORY`), so a tool's categorization only needs to be correct in one place. Splitting tools this way is a direct fix for tool-selection confusion between similar tools (e.g. a built-in strategy backtest vs. a bring-your-own-signal backtest, or "run this strategy" vs. "optimize this strategy's parameters"): a worker/routed request that was never given the other tool cannot call it by mistake. See [Documentation/13_agent_orchestration.md](13_agent_orchestration.md).
+`Implementation/{Anthropic,OpenAI,Gemini}/` are single-agent reference scripts across all three providers — each narrows the tool list per request via a lightweight **router** (`standard_quant_tools.agent.router`) instead of handing the model all 232 tools on every call: one cheap classification call picks the 1-2 relevant tool categories before the real agent loop starts, no separate agent session required. Each provider folder also carries `Agent_Model_Builder.py`, the one script that drives the separate 38-tool modeling runtime instead — it passes `registry="modeling"` and skips the router, since one ordered pipeline has no selection ambiguity to remove. For a heavier, more thorough split, `Multi_Agent_Implementation/` (Anthropic only for now) is a full **orchestrator-workers** architecture — a lead agent that delegates to 20 specialist sub-agents, seventeen over the analysis runtimes, two over the modeling one and one over `feature_lab`, each with its own independent session scoped to a small, non-overlapping tool subset. The analysis workers build on the same category taxonomy (`TOOL_CATEGORY`), so a tool's categorization only needs to be correct in one place. Splitting tools this way is a direct fix for tool-selection confusion between similar tools (e.g. a built-in strategy backtest vs. a bring-your-own-signal backtest, or "run this strategy" vs. "optimize this strategy's parameters"): a worker/routed request that was never given the other tool cannot call it by mistake. See [Documentation/13_agent_orchestration.md](13_agent_orchestration.md).
 
 ```python
 from standard_quant_tools.agent.tools import (
@@ -534,7 +539,7 @@ tools).
 ## Modeling Runtime (`standard_quant_tools.modeling`)
 
 A second, independent 38-tool runtime for building walk-forward-validated
-statistical models from this library's own features (31 built-in:
+statistical models from this library's own features (38 built-in:
 technical, market, risk, volume, statistical, network, fundamental and
 PCA-derived factors) or from a matrix computed elsewhere and registered
 without copying it — never merged into the 232-tool
@@ -585,8 +590,9 @@ numbers.
 
 See [Documentation/15_modeling.md](15_modeling.md) for the
 full reference, including what is explicitly deferred (Polygon is the one
-point-in-time fundamentals source, so yfinance and Bloomberg still report
-`point_in_time=False`; time-varying universe membership needs
+point-in-time fundamentals provider, so yfinance and Bloomberg still report
+`point_in_time=False` — though `DatasetSpec.pit_source` can carry fundamentals
+from your own `sqt://event_panel` file beside any provider's bars; time-varying universe membership needs
 index-constituent history no shipped provider exposes, so survivorship bias
 is disclosed rather than corrected; sequence and graph models wait for a
 measured case).
@@ -866,6 +872,31 @@ under a year; flows above `large_flow_share` of the value are listed.
 
 The agent tools over these are the `allocation` runtime's; see
 [31_allocation.md](31_allocation.md).
+
+---
+
+## Equity selection (`standard_quant_tools.equity`)
+
+Stocks across a universe and one company's accounts. The cross-sectional
+functions take wide frames (dates × tickers) of returns or scores, higher
+always more attractive, and fetch nothing; the fundamentals functions take a
+`data.statements.FinancialStatements`.
+
+| Function | Description |
+|---|---|
+| `price_factors.compute_price_factors(returns, factors=(...), benchmark=None, min_coverage=0.8)` | Price-only factor scores per date and ticker: 12-1 momentum, one-month reversal, low volatility, low beta, residual momentum and 52-week-high proximity |
+| `relative_strength.relative_strength(returns, windows=(63, 126, 252), benchmark=None, groups=None, *, min_coverage=0.8)` | Excess return over each window and a blended percentile score, within groups when given |
+| `normalize.normalize_scores(scores, steps, groups=None, exposures=None, winsor_limits=(0.01, 0.99), min_names=5)` | Winsorize, z-score, rank, group-demean or residualize a score panel against exposures, each date on its own, in the order given |
+| `composite.combine_scores(panels, weights, standardize="zscore", missing="require_all", explain_date=None, top_n=20)` | A weighted composite of several score panels, with each name's contribution on one date |
+| `factor_evaluation.evaluate_factor(scores, returns, horizon=1, n_quantiles=5, method="spearman", ...)` | Whether scores at t rank the forward returns: IC per date, quantile returns and the top-minus-bottom spread |
+| `factor_evaluation.fama_macbeth(characteristics, returns, horizon=1, standardize=True, nw_lag=None, min_names=None)` | Fama-MacBeth premia, per-date cross-sectional OLS averaged with Newey-West errors |
+| `event_study.event_study(returns, events, benchmark=None, model="market", estimation_window=(-250, -30), event_window=(-5, 5), min_estimation=100)` | Abnormal and cumulative abnormal returns around `(ticker, date)` events |
+| `fundamentals.fundamental_ratios(statements, price=None, shares_outstanding=None, market_cap=None, ttm=True)` | 25 valuation, profitability, leverage and growth ratios, each None with the missing item named when it cannot be computed |
+| `accounting_quality.piotroski_f_score`, `altman_z_score`, `beneish_m_score`, `sloan_accruals` | The four accounting scores on the latest fiscal years |
+| `peers.compare_peers(table, target, groups=None, higher_is_better=None)` | The target's standing among named peers on every metric |
+
+The agent tools over these are the `equity` runtime's; see
+[33_equity.md](33_equity.md).
 
 ---
 

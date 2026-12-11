@@ -4,7 +4,7 @@
   <h1>What it computes</h1>
   <p>From getting the bytes to splitting capital across strategies: each area is a runtime with its own question,
   and each states what its numbers can and cannot support.</p>
-  <ol><li>07 &nbsp; Data, and when a fact became knowable</li><li>08 &nbsp; Research and statistical inference</li><li>09 &nbsp; Modeling</li><li>10 &nbsp; Backtesting, and how much of it is real</li><li>11 &nbsp; Portfolio, allocation and finance</li><li>12 &nbsp; Derivatives, delta one and microstructure</li></ol>
+  <ol><li>07 &nbsp; Data, and when a fact became knowable</li><li>08 &nbsp; Research and statistical inference</li><li>09 &nbsp; Equity: ranking stocks and reading accounts</li><li>10 &nbsp; Modeling</li><li>11 &nbsp; Backtesting, and how much of it is real</li><li>12 &nbsp; Portfolio, allocation and finance</li><li>13 &nbsp; Derivatives, delta one and microstructure</li></ol>
 </section>
 
 <h2 class="sec" id="s-07-data" data-toc="Data, and when a fact became knowable" data-n="07"><span class="chip c-mint">07</span>Data, and when a fact became knowable</h2>
@@ -81,7 +81,45 @@ GARCH. <span class="mono">backtest_var_forecasts</span> tests the series against
 conditional coverage, the Basel traffic light, and Acerbi-Szekely for ES. A model's own quantile column can be tested
 the same way, entity by entity, with overlapping multi-day outcomes thinned.</p>
 
-<h2 class="sec" id="s-09-modeling" data-toc="Modeling" data-n="09"><span class="chip c-amber">09</span>Modeling</h2>
+<h2 class="sec" id="s-09-equity" data-toc="Equity: ranking stocks and reading accounts" data-n="09"><span class="chip c-blue">09</span>Equity: ranking stocks and reading accounts</h2>
+<div class="sec-rule"></div>
+<p class="lede">The equity runtime, 15 tools, asks what a stock picker asks. Eight work across a universe: they
+score names, clean and combine the scores, and test whether a score predicted anything. Seven read one company's
+accounts. Score panels go in and come out, so what it produces goes straight to portfolio construction and a
+signal backtest.</p>
+
+<div class="grid2">
+  <div>
+    <h4>Across a universe</h4>
+    <p>Six price factors (12-1 momentum, one-month reversal, low volatility, low beta, residual momentum and
+    52-week-high proximity) and relative strength against a benchmark and the sector median, each from returns at or
+    before the date. A score is winsorized, z-scored, ranked, demeaned within sectors or residualized on an exposure,
+    date by date, and a composite reports each top name's contribution from every factor, which add up to its score
+    exactly.</p>
+    <h4>Did the score predict anything</h4>
+    <p>Factor IC with a Newey-West t, quantile spreads and turnover, Fama-MacBeth premia, and event studies tested
+    three ways, Boehmer-Musumeci-Poulsen among them. <span class="mono">beats_null</span> is true only when the IC is
+    positive and significant: a positive IC that is not significant is not an edge.</p>
+  </div>
+  <div>
+    <h4>One company's accounts</h4>
+    <p>Statements in one vocabulary of 34 canonical line items, whichever provider served them; 25 ratios, each with
+    its definition and the reason any one is null; Piotroski F, Altman Z, Beneish M and Sloan accruals with their
+    parts; a peer comparison by median and robust z; dividends, splits and earnings dates; and a one-page
+    tearsheet.</p>
+    <h4>Today's figures, and said so</h4>
+    <p>Every fundamental is today's restated figure, with no filing date. Each result says so, and none is published
+    as a panel a backtest could read: a history built from restated figures knows things nobody knew at the time. The
+    point-in-time route is the modeling runtime's filing-dated features (section 10).</p>
+  </div>
+</div>
+
+<div class="callout amber"><span class="label">What every result admits</span>
+<p>The universe is today's names, so a backtest over it is optimistic by the return of the names that died. The
+sector map is today's classification, applied to every date. A rank over fewer than ten names warns. And no tool
+searches weights, factors or windows for the best result: the library measures a composite you chose.</p></div>
+
+<h2 class="sec" id="s-10-modeling" data-toc="Modeling" data-n="10"><span class="chip c-amber">10</span>Modeling</h2>
 <div class="sec-rule"></div>
 <p class="lede">A separate 38-tool runtime builds, validates and scores statistical models as one ordered pipeline:
 dataset, leakage checks, walk-forward fitting, the registry, and evaluation of out-of-sample predictions. A feature
@@ -90,9 +128,14 @@ lab of 11 more tools interrogates features before anything is fitted.</p>
 <div class="grid2">
   <div>
     <h4>What it is built from</h4>
-    <p>31 features, 27 estimators (19 always available and 8 that register only when their library is installed),
+    <p>38 features, 27 estimators (19 always available and 8 that register only when their library is installed),
     10 preprocessing steps and 18 target kinds, six of them buildable from prices. A feature matrix computed
     elsewhere can be registered without copying it.</p>
+    <h4>Fundamentals by filing date</h4>
+    <p>Ten fundamental features read filings joined on the date each was filed, not the quarter it describes. Seven
+    also read annual filings, for trailing-twelve-month sums and year-end balance sheets: the fourth quarter,
+    which nobody files, is the annual figure less the first three, knowable from the 10-K's filing date, and a
+    missing quarter gives NaN, never a three-quarter sum. The filings come from Polygon, or from a registered event panel of the caller's own.</p>
     <h4>Leakage, purged by date</h4>
     <p>Training rows are purged by each row's label end <em>date</em>, not by an integer offset: a horizon counts an
     entity's own bars, and on a sparse calendar an offset under-purges exactly where it matters. Point-in-time joins,
@@ -115,7 +158,7 @@ lab of 11 more tools interrogates features before anything is fitted.</p>
 Sharpe). Where correlated names score alike it wins (+0.14 ± 0.07). With no edge it loses 0.26% a year, against 2.9%
 for damped rank. Trading from the drifted book added 0.02–0.03 Sharpe and cut no-edge turnover by a third.</p></div>
 
-<h2 class="sec" id="s-10-backtesting" data-toc="Backtesting, and how much of it is real" data-n="10"><span class="chip c-red">10</span>Backtesting, and how much of it is real</h2>
+<h2 class="sec" id="s-11-backtesting" data-toc="Backtesting, and how much of it is real" data-n="11"><span class="chip c-red">11</span>Backtesting, and how much of it is real</h2>
 <div class="sec-rule"></div>
 <p class="lede">The backtest runtime, 35 tools, runs, optimizes and validates strategies, the built-in ones or a
 signal the caller computed. Eleven of them exist to answer a question a backtest cannot answer about itself: how much
@@ -139,7 +182,7 @@ of the result is real.</p>
 <div class="pullquote">A Sharpe ratio is a claim about one path. The trial count, the cost it survives and the
 paths it did not take are what decide whether to believe it.</div>
 
-<h2 class="sec" id="s-11-capital" data-toc="Portfolio, allocation and finance" data-n="11"><span class="chip c-blue">11</span>Portfolio, allocation and finance</h2>
+<h2 class="sec" id="s-12-capital" data-toc="Portfolio, allocation and finance" data-n="12"><span class="chip c-blue">12</span>Portfolio, allocation and finance</h2>
 <div class="sec-rule"></div>
 <p class="lede">Three runtimes turn a view into capital. Portfolio (23 tools) builds and costs positions; allocation
 (10) splits capital across return streams; finance (9) prices what holding a book costs and what a stream of cash is
@@ -165,7 +208,7 @@ before that date, and reports the hindsight pick beside it. On planted data it k
 0.02 against equal weight with no edge, and never claimed one. An optional regime condition added 0.050 Sharpe to a
 volatility-targeted risk parity rule, ahead in 28 of 30 histories.</p>
 
-<h2 class="sec" id="s-12-instruments" data-toc="Derivatives, delta one and microstructure" data-n="12"><span class="chip c-mint">12</span>Derivatives, delta one and microstructure</h2>
+<h2 class="sec" id="s-13-instruments" data-toc="Derivatives, delta one and microstructure" data-n="13"><span class="chip c-mint">13</span>Derivatives, delta one and microstructure</h2>
 <div class="sec-rule"></div>
 <p class="lede">Three runtimes answer what an instrument is worth, which instrument is the cheapest way to hold an
 exposure, and what the market will charge to trade it.</p>

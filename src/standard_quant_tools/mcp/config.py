@@ -170,7 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Serve Standard Tools over the Model Context Protocol, on stdio "
             "or over streamable HTTP. Tools are selected by category because "
-            "the full set of 198 costs roughly 80,000 tokens of a client's "
+            "the full set of 281 costs roughly 190,000 tokens of a client's "
             "context at connect."
         ),
     )
@@ -236,8 +236,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-schemas",
         action="store_true",
         help=(
-            "Declare outputSchema for every tool. Costs about 102%% more "
-            "context (321 KB across all 198 tools) and is off by default: "
+            "Declare outputSchema for every tool. Costs about 106%% more "
+            "context (787 KB across all 281 tools) and is off by default: "
             "structuredContent is returned either way, and the declaration "
             "only helps clients that validate against it."
         ),
