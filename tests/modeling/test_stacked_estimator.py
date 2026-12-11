@@ -34,7 +34,11 @@ from standard_quant_tools.modeling.specs import (
 DATES = pd.bdate_range("2020-01-01", periods=360)
 ENTITIES = [f"E{i:02d}" for i in range(12)]
 HORIZON = 5
-BOOST = {"type": "lightgbm", "params": {"n_estimators": 60, "num_leaves": 7}}
+#: Always installed, unlike lightgbm, so the stack is tested everywhere.
+BOOST = {
+    "type": "hist_gradient_boosting",
+    "params": {"max_iter": 60, "max_depth": 3},
+}
 STACK = {"base": [{"type": "ridge"}, BOOST], "inner_folds": 3}
 VALIDATION = ValidationSpec(
     scheme="expanding", train_window=150, test_window=50, embargo=HORIZON
@@ -79,9 +83,9 @@ class TestWhatItLearns:
     def test_the_base_that_sees_the_signal_gets_the_weight(self, stacked):
         for fold in stacked["validation_report"]["folds"]:
             weights = fold["stacking"]["weights"]
-            assert weights["lightgbm"] > weights["ridge"]
+            assert weights["hist_gradient_boosting"] > weights["ridge"]
         refit = stacked["validation_report"]["refit_stacking"]["weights"]
-        assert refit["lightgbm"] > 0.8
+        assert refit["hist_gradient_boosting"] > 0.8
 
     def test_it_scores_like_its_best_base_out_of_sample(self, stacked):
         ridge = _run(EstimatorSpec(type="ridge"))

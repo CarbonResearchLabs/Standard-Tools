@@ -36,6 +36,7 @@ from standard_quant_tools.data.databento_provider import (
     _PINNED_BAR_FEED,
     pinned_bar_feed,
 )
+from standard_quant_tools.modeling.calendar import calendar_available
 
 from .test_databento_provider import (
     BASIC,
@@ -97,7 +98,16 @@ WEEK = [
 ]
 
 
+#: A holiday is known only to the optional exchange_calendars package; without
+#: it a weekend is still caught (the fallback test below) and a holiday is not.
+_needs_calendars = pytest.mark.skipif(
+    not calendar_available(),
+    reason="the optional exchange_calendars package is not installed here",
+)
+
+
 class TestADayWithNoSessionIsNotABar:
+    @_needs_calendars
     def test_a_saturday_and_a_holiday_are_dropped_and_named(self):
         out = drop_off_session_bars(_daily(WEEK), "AAPL", US_EQUITY, provider="t")
         assert [d.date().isoformat() for d in out.index] == [
@@ -175,6 +185,7 @@ def _tape_week() -> pd.DataFrame:
 
 
 class TestTheProviderServesSessions:
+    @_needs_calendars
     def test_the_venue_tape_s_fragments_never_reach_the_caller(self):
         client = StubClient(ALL, default=_tape_week())
         frame = _provider(client).get_ohlcv("AAPL", "2020-11-20", "2020-11-30")
@@ -185,6 +196,7 @@ class TestTheProviderServesSessions:
         # What is left is all sessions, each a real day's volume.
         assert (frame["Volume"] == 9_000_000).all()
 
+    @_needs_calendars
     def test_a_frame_read_back_from_the_cache_is_held_to_the_same_rule(self):
         provider = _provider(StubClient(ALL, default=_tape_week()))
         first = provider.get_ohlcv("AAPL", "2020-11-20", "2020-11-30")
