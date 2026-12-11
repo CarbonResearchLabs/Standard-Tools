@@ -103,6 +103,93 @@ class TestWhatItLearns:
         assert all(w >= 0 for w in record["weights"].values())
 
 
+def _regimes(seed=0):
+    """A target that is f0 where the gate g is low and sin(3 f1) where it is
+    high: no single weighting of two bases fits both halves."""
+    rng = np.random.default_rng(seed)
+    index = pd.MultiIndex.from_product([DATES, ENTITIES], names=["date", "entity"])
+    n = len(index)
+    f0, f1, g = rng.normal(size=n), rng.normal(size=n), rng.uniform(size=n)
+    target = np.where(g < 0.5, f0, np.sin(3 * f1)) + 0.5 * rng.normal(size=n)
+    panel = pd.DataFrame({"f0": f0, "f1": f1, "g": g, "target": target}, index=index)
+    data = _dataset(seed)
+    data.update(
+        panel=panel.reset_index().assign(
+            label_end_date=data["panel"]["label_end_date"].to_numpy()
+        ),
+        feature_ids=["f0", "f1", "g"],
+        data_hash=f"regimes{seed}",
+    )
+    return data
+
+
+class TestAGateLearnsARegime:
+    @pytest.fixture(scope="class")
+    def runs(self):
+        weak = {
+            "type": "hist_gradient_boosting",
+            "params": {"max_iter": 60, "max_depth": 1},
+        }
+        base = {"base": [{"type": "ridge"}, weak], "inner_folds": 3}
+
+        def run(params):
+            return run_experiment(
+                _regimes(),
+                ModelSpec(
+                    task="regression",
+                    estimator=EstimatorSpec(type="stacked", params=params),
+                    validation=VALIDATION,
+                ),
+                dataset_id="regimes",
+                register=False,
+            )
+
+        return run(base), run({**base, "gate": "g"})
+
+    def test_the_gated_stack_scores_better_out_of_sample(self, runs):
+        plain, gated = runs
+        assert gated["oos_metrics"]["r2"] > plain["oos_metrics"]["r2"] + 0.05
+
+    def test_the_weights_differ_by_regime(self, runs):
+        _, gated = runs
+        refit = gated["validation_report"]["refit_stacking"]
+        assert refit["gate"] == "g"
+        # The linear part lives where g is low.
+        assert refit["weights_low_gate"]["ridge"] > refit["weights_high_gate"]["ridge"]
+        for fold in gated["validation_report"]["folds"]:
+            assert set(fold["stacking"]) >= {"weights_low_gate", "weights_high_gate"}
+
+    def test_the_gate_reads_a_rank_so_scaling_it_changes_nothing(self):
+        model = engine._instantiate(
+            ESTIMATOR_REGISTRY[("regression", "stacked")],
+            {"base": STACK["base"], "gate": "g"},
+            7,
+        )
+        model.gate_column_ = 0
+        model.gate_values_ = np.sort(np.random.default_rng(3).normal(size=200))
+        X = np.random.default_rng(4).normal(size=(50, 1))
+        predictions = np.ones((50, 2))
+        before = model._meta_inputs(X, predictions)
+        model.gate_values_ = 3.0 * model.gate_values_ + 1.0
+        after = model._meta_inputs(3.0 * X + 1.0, predictions)
+        np.testing.assert_array_equal(before, after)
+
+    def test_a_gate_the_model_does_not_see_is_refused(self):
+        with pytest.raises(ValidationError, match="among the model's input columns"):
+            run_experiment(
+                _dataset(),
+                ModelSpec(
+                    task="regression",
+                    estimator=EstimatorSpec(
+                        type="stacked", params={**STACK, "gate": "absent"}
+                    ),
+                    validation=VALIDATION,
+                ),
+                dataset_id="planted",
+                register=False,
+            )
+
+
 def _fit_directly(y, label_end, inner_folds=3):
     """One stack fit, on one window, as the engine makes it."""
     rng = np.random.default_rng(1)

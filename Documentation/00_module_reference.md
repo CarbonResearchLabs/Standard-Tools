@@ -539,10 +539,10 @@ tools).
 ## Modeling Runtime (`standard_quant_tools.modeling`)
 
 A second, independent 38-tool runtime for building walk-forward-validated
-statistical models from this library's own features (40 built-in:
+statistical models from this library's own features (41 built-in:
 technical, market, risk, volume, statistical, network, fundamental,
-PCA-derived factors, and a GARCH volatility forecast and an HMM's filtered
-stress probability refit on the trailing window) or from a matrix computed elsewhere and registered
+PCA-derived factors, and a GARCH volatility forecast, an HMM's filtered
+stress probability and a Kalman-filtered beta refit on the trailing window) or from a matrix computed elsewhere and registered
 without copying it — never merged into the 232-tool
 `get_agent_tools`/`TOOL_CATEGORY` surface above. A sibling `feature_lab`
 runtime holds 11 more, for interrogating those features before a model

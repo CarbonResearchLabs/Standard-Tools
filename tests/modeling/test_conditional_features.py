@@ -35,6 +35,21 @@ def _bars(returns: np.ndarray) -> pd.DataFrame:
     return pd.DataFrame({"Close": close}, index=index)
 
 
+#: The benchmark every frame is measured against: one path, so a frame cut
+#: short or started late reads the same benchmark returns as the whole.
+MARKET = np.random.default_rng(99).normal(0.0, 0.01, N)
+BENCHMARK = pd.Series(
+    100.0 * np.exp(np.cumsum(MARKET)), index=pd.bdate_range("2015-01-01", periods=N)
+)
+
+
+def _beta_path(seed=0, n=N):
+    """Returns whose beta on MARKET steps from 0.5 to 1.5 halfway."""
+    rng = np.random.default_rng(seed)
+    beta = np.where(np.arange(n) < n // 2, 0.5, 1.5)
+    return beta * MARKET[:n] + rng.normal(0.0, 0.01, n), beta
+
+
 def _garch_path(seed=0, n=N, omega=2e-6, alpha=0.1, beta=0.85):
     rng = np.random.default_rng(seed)
     returns, sigma = np.zeros(n), np.zeros(n)
@@ -65,7 +80,8 @@ def _compute(feature_id, frame, **params):
         "refit_every": REFIT,
         **params,
     }
-    return definition.fn(frame, FeatureContext(interval="1d"), **resolved)
+    context = FeatureContext(interval="1d", benchmark_close=BENCHMARK)
+    return definition.fn(frame, context, **resolved)
 
 
 class TestGarchVolatility:
@@ -104,11 +120,40 @@ class TestHmmStressProbability:
         assert ((value >= 0) & (value <= 1)).all()
 
 
+class TestKalmanBeta:
+    def test_it_settles_on_each_regime_s_beta(self):
+        returns, beta = _beta_path()
+        value = _compute("risk.kalman_beta", _bars(returns))
+        half = N // 2
+        assert abs(value.iloc[half - 300 : half].mean() - 0.5) < 0.1
+        assert abs(value.iloc[-300:].mean() - 1.5) < 0.1
+
+    def test_it_is_steadier_than_a_rolling_regression(self):
+        from standard_quant_tools.analysis.regression import rolling_beta
+
+        returns, _ = _beta_path(seed=2)
+        frame = _bars(returns)
+        value = _compute("risk.kalman_beta", frame).iloc[-300:]
+        rolling = rolling_beta(
+            frame["Close"].pct_change().dropna(),
+            BENCHMARK.pct_change().dropna(),
+            window=60,
+        )["Rolling_Beta"].reindex(frame.index)
+        assert value.std() < rolling.iloc[-300:].std()
+
+    def test_without_a_benchmark_it_is_refused(self):
+        returns, _ = _beta_path()
+        definition = get_feature("risk.kalman_beta")
+        with pytest.raises(ValidationError, match="benchmark"):
+            definition.fn(_bars(returns), FeatureContext(interval="1d"))
+
+
 @pytest.mark.parametrize(
     "feature_id,path",
     [
         ("risk.garch_volatility", _garch_path),
         ("risk.hmm_stress_probability", _regime_path),
+        ("risk.kalman_beta", _beta_path),
     ],
 )
 class TestOnlyThePastIsRead:

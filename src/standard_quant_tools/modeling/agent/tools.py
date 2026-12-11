@@ -396,6 +396,7 @@ def build_model_dataset(input_data: BuildModelDatasetInput) -> BuildModelDataset
         rows=len(built["panel"]),
         entities=built["entities"],
         feature_ids=built["feature_ids"],
+        targets=[str(d["name"]) for d in built.get("targets", [])],
         target_id=built["target_id"],
         warnings=warnings,
         drop_attribution=built["drop_attribution"],

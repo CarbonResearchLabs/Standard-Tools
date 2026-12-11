@@ -21,6 +21,18 @@ INSIDE ONE FIT -- one outer training window:
   4. Every base is refit on the whole window, and the stack predicts the
      outer test rows as intercept + weights . base predictions.
 
+GATED ON A FEATURE -- a mixture of experts. With `gate` naming one of the
+model's input columns, each base gets two weights instead of one: a for a
+row whose gate is low and b for one whose gate is high, and a row's weight
+on base k is (1 - z) a_k + z b_k, z its gate value's rank among the
+training window's, in [0, 1]. So the prediction is sum_k g_k(x) f_k(x) with
+a gate learned, like the plain weights, by non-negative least squares on
+the inner out-of-sample predictions -- now of (1 - z) f_k and z f_k. A
+rank, not the value: the pipeline may have scaled the column, and a
+monotone step leaves the rank as it was. Gate on a regime feature
+(risk.hmm_stress_probability, a volatility) and the stack can learn that a
+base is worth more in one regime than the other.
+
 So no row's outcome reaches a weight that is used to predict it: the outer
 fold's test rows are outside the window, and inside it the weights read
 only predictions made by models that had not seen the rows predicted.
@@ -103,10 +115,12 @@ class StackedRegressor(RegressorMixin, BaseEstimator):
         self,
         base: Optional[List[Dict[str, Any]]] = None,
         inner_folds: int = 4,
+        gate: Optional[str] = None,
         random_state: int = 0,
     ):
         self.base = base
         self.inner_folds = inner_folds
+        self.gate = gate
         self.random_state = random_state
 
     def _new_bases(self) -> List[Any]:
@@ -139,6 +153,7 @@ class StackedRegressor(RegressorMixin, BaseEstimator):
         *,
         sample_index: Any = None,
         horizon: Optional[int] = None,
+        feature_names: Optional[List[str]] = None,
     ) -> "StackedRegressor":
         from ..engine import _fit
         from ..validation.search import _inner_splitter
@@ -152,6 +167,12 @@ class StackedRegressor(RegressorMixin, BaseEstimator):
             )
         X = np.asarray(X)
         y = np.asarray(y, dtype="float64")
+        self.gate_column_ = self._gate_column(feature_names)
+        if self.gate_column_ is not None:
+            # The training window's gate values, sorted: a row's z is the
+            # share of them at or below its own.
+            values = X[:, self.gate_column_].astype("float64")
+            self.gate_values_ = np.sort(values[np.isfinite(values)])
         embargo = max(int(horizon or 0), 0)
         row_dates = np.asarray(sample_index.dates)
         row_label_end = sample_index.label_end
@@ -205,7 +226,7 @@ class StackedRegressor(RegressorMixin, BaseEstimator):
             )
         meta = LinearRegression(positive=True)
         meta.fit(
-            inner[covered],
+            self._meta_inputs(X[covered], inner[covered]),
             y[covered],
             sample_weight=None if sample_weight is None else sample_weight[covered],
         )
@@ -232,17 +253,55 @@ class StackedRegressor(RegressorMixin, BaseEstimator):
     def predict(self, X: np.ndarray) -> np.ndarray:
         X = np.asarray(X)
         stacked = np.column_stack([model.predict(X) for model in self.bases_])
-        return self.meta_.predict(stacked)
+        return self.meta_.predict(self._meta_inputs(X, stacked))
+
+    def _gate_column(self, feature_names: Optional[List[str]]) -> Optional[int]:
+        if self.gate is None:
+            return None
+        names = list(feature_names or [])
+        if self.gate not in names:
+            raise ValidationError(
+                f"a stack gated on {self.gate!r} needs it among the model's "
+                f"input columns, and they are {names[:12]}"
+                + (" ..." if len(names) > 12 else "")
+                + ". Add the feature to the dataset, or gate on one it has; a "
+                "step that replaces columns (pca) leaves none to gate on."
+            )
+        return names.index(self.gate)
+
+    def _meta_inputs(self, X: np.ndarray, predictions: np.ndarray) -> np.ndarray:
+        """What the meta-model weighs: the bases' predictions, or, gated,
+        (1 - z) and z times them."""
+        if self.gate_column_ is None:
+            return predictions
+        values = X[:, self.gate_column_].astype("float64")
+        z = np.searchsorted(self.gate_values_, values, side="right") / max(
+            len(self.gate_values_), 1
+        )
+        # A missing gate value sits at the middle: both regimes' weights,
+        # equally.
+        z = np.where(np.isfinite(values), z, 0.5)[:, None]
+        return np.hstack([(1.0 - z) * predictions, z * predictions])
 
     def stack_report(self) -> Dict[str, Any]:
-        """The learned combination, as a fold or the refit records it."""
+        """The learned combination, as a fold or the refit records it.
+        Gated, `weights` is each base's weight at the median gate value,
+        and the two regimes' weights are reported beside it."""
         names = self._names()
-        return {
-            "weights": dict(zip(names, map(float, self.meta_.coef_))),
-            "intercept": float(self.meta_.intercept_),
-            "inner_rows": self.inner_rows_,
-            "inner_correlation": dict(zip(names, self.inner_correlations_)),
-        }
+        coef = np.asarray(self.meta_.coef_, dtype=float)
+        report: Dict[str, Any] = {}
+        if self.gate_column_ is None:
+            report["weights"] = dict(zip(names, map(float, coef)))
+        else:
+            low, high = coef[: len(names)], coef[len(names) :]
+            report["gate"] = self.gate
+            report["weights"] = dict(zip(names, map(float, (low + high) / 2.0)))
+            report["weights_low_gate"] = dict(zip(names, map(float, low)))
+            report["weights_high_gate"] = dict(zip(names, map(float, high)))
+        report["intercept"] = float(self.meta_.intercept_)
+        report["inner_rows"] = self.inner_rows_
+        report["inner_correlation"] = dict(zip(names, self.inner_correlations_))
+        return report
 
 
 def stacking_run_warnings(
@@ -288,6 +347,11 @@ register_estimator(
                 ),
             ),
             "inner_folds": ParamBound("int", minimum=2, maximum=10),
+            "gate": ParamBound(
+                "str",
+                allow_none=True,
+                note="an input feature id; each base then gets a weight per gate regime",
+            ),
         },
         compatibility=(_base_is_required,),
     ),

@@ -19,7 +19,7 @@ installed. They are listed from a static declaration so this document is
 the same on every machine; `list_modeling_capabilities` reports which of
 them the running install actually has.
 
-## Features (40)
+## Features (41)
 
 | id | scope | temporal | lookback | requires | default params | description |
 |---|---|---|---|---|---|---|
@@ -46,6 +46,7 @@ them the running install actually has.
 | `risk.garch_volatility` | entity | pit_safe | 505 | Close | `horizon=1`, `refit_every=21`, `window=504` | GARCH(1,1) annualized volatility forecast for the next `horizon` bars, from parameters refit every `refit_every` bars on the trailing `window` log returns (a date-fixed grid) and the shocks since. |
 | `risk.garman_klass_volatility` | entity | pit_safe | 20 | Open, High, Low, Close | `period=20` | Garman-Klass OHLC realized volatility (annualized). |
 | `risk.hmm_stress_probability` | entity | pit_safe | 505 | Close | `refit_every=21`, `window=504` | Filtered probability (returns through t only, never smoothed) that t is in the higher-variance state of a two-state Gaussian HMM refit every `refit_every` bars on the trailing `window` log returns (a date-fixed grid). |
+| `risk.kalman_beta` | entity | pit_safe | 253 | Close | `delta=0.0001`, `refit_every=21`, `window=252` | Kalman-filtered beta of the entity's log returns on DatasetSpec.benchmark's (a random-walk slope, `delta` its drift rate), restarted every `refit_every` bars on the trailing `window` (a date-fixed grid); the value at t reads returns through t only. |
 | `risk.parkinson_volatility` | entity | pit_safe | 20 | High, Low | `period=20` | Parkinson high-low range realized volatility (annualized). |
 | `risk.realized_semivariance` | entity | pit_safe | 21 | Close | `period=20` | Annualized downside volatility: root mean squared negative log return over `period` bars. |
 | `risk.realized_volatility` | entity | pit_safe | 20 | Open, High, Low, Close | `period=20` | Yang-Zhang realized volatility (annualized). |
@@ -88,7 +89,7 @@ Parameter values are bounded as well as named; see [15_modeling.md](15_modeling.
 | regression | `random_forest` | `sklearn.ensemble._forest.RandomForestRegressor` | `max_depth`, `max_features`, `max_samples`, `min_samples_leaf`, `n_estimators` | sample weights, importances |
 | regression | `ridge` | `sklearn.linear_model._ridge.Ridge` | `alpha`, `fit_intercept`, `max_iter` | sample weights, coefficients |
 | regression | `sgd` | `sklearn.linear_model._stochastic_gradient.SGDRegressor` | `alpha`, `eta0`, `fit_intercept`, `l1_ratio`, `learning_rate`, `loss`, `max_iter`, `penalty`, `random_state`, `tol` | sample weights, coefficients |
-| regression | `stacked` | `standard_quant_tools.modeling.estimators.stacking.StackedRegressor` | `base`, `inner_folds` | sample weights |
+| regression | `stacked` | `standard_quant_tools.modeling.estimators.stacking.StackedRegressor` | `base`, `gate`, `inner_folds` | sample weights |
 | survival | `cox_ph` | `standard_quant_tools.modeling.estimators.survival.CoxPHRegressor` | `alpha`, `max_iter`, `tol` | sample weights, coefficients |
 
 ### Optional
@@ -104,7 +105,7 @@ Parameter values are bounded as well as named; see [15_modeling.md](15_modeling.
 | survival | `xgboost_aft` | *optional: `xgboost`* | `aft_loss_distribution`, `aft_loss_distribution_scale`, `colsample_bytree`, `learning_rate`, `max_depth`, `min_child_weight`, `n_estimators`, `reg_alpha`, `reg_lambda`, `subsample` |
 | survival | `xgboost_cox` | *optional: `xgboost`* | `colsample_bytree`, `learning_rate`, `max_depth`, `min_child_weight`, `n_estimators`, `reg_alpha`, `reg_lambda`, `subsample` |
 
-## Preprocessing steps (10)
+## Preprocessing steps (11)
 
 Composed in order by `PreprocessingSpec.steps`; each is fitted on the fold's training rows and its state applied to the test rows, then persisted with the model as `preprocessing_state.json`. `normalization='pooled'` resolves to `winsorize` then `zscore`; `'cross_sectional'` to `cross_sectional_standardize`.
 
@@ -112,11 +113,12 @@ Composed in order by `PreprocessingSpec.steps`; each is fitted on the fold's tra
 |---|---|---|---|---|---|
 | `cross_sectional_rank` |  |  | stateless | yes | Replace each value with its rank inside that date's cross-section, mapped to [-0.5, 0.5] — the same mapping the forward_return_rank TARGET uses, so feature and label share a scale. Immune to the fat tails that move a mean and a standard deviation, so pair it with a rank target for a model judged on cross-sectional IC. Stateless: nothing crosses the fold boundary. A one-entity date has no cross-section and becomes NaN. |
 | `cross_sectional_standardize` | `clip_sigma` | `clip_sigma=3.0` | stateless | yes | Standardize within each date's cross-section and clip at clip_sigma, so what reaches the model is each entity's position relative to its peers that day. Stateless: nothing crosses the fold boundary. |
-| `group_demean` |  | `groups={}` | stateless | yes | Subtract each date's GROUP mean, so the model sees an entity's position within its sector rather than its sector's move. `groups` is an entity -> label map and is a PARAMETER, not a lookup: a sector read at fit time would neutralise differently next month, so a registered model would not reproduce, and it would apply today's classification to history. Stateless. A group of one, and an entity with no group, are NaN rather than a fabricated zero. |
+| `group_demean` | `groups` | `groups={}` | stateless | yes | Subtract each date's GROUP mean, so the model sees an entity's position within its sector rather than its sector's move. `groups` is an entity -> label map and is a PARAMETER, not a lookup: a sector read at fit time would neutralise differently next month, so a registered model would not reproduce, and it would apply today's classification to history. Stateless. A group of one, and an entity with no group, are NaN rather than a fabricated zero. |
 | `impute` | `fill_value`, `strategy` | `fill_value=0.0`, `strategy='median'` | fitted on train | yes | Fill NaN with the training fold's median or mean, or a constant. A missing test value receives the TRAINING statistic, never the test fold's own. |
 | `missing_indicator` |  |  | stateless | yes | Add a <column>__missing indicator (1.0 where NaN) for every input column, keeping the originals. Meaningful once the dataset's missing-data policy lets NaN reach the engine; pair with impute. |
 | `pca_whiten` | `n_components`, `whiten` | `n_components=8`, `whiten=True` | fitted on train | no | Replace the columns with their leading n_components principal components, fitted on the training fold and scaled to unit variance when whiten is set. Not column-wise: every output depends on every input. Refuses NaN; put impute before it. |
 | `quantile_transform` | `n_quantiles`, `output` | `n_quantiles=1000`, `output='normal'` | fitted on train | yes | Map each column through its training-fold empirical distribution: rank-gauss for output='normal', a uniform [0, 1] for 'uniform'. Removes the shape of the distribution entirely, tails included. |
+| `residualize` | `min_names`, `on` | `min_names=5`, `on=[]` | stateless | no | On each date, regress every other column on the `on` columns across that date's entities (OLS with an intercept) and keep the residual -- the equity runtime's residualize. E.g. on=['risk.rolling_beta'] takes the beta-explained part out of momentum. Stateless; the `on` columns pass through; a date with fewer than len(on) + min_names usable names is NaN. |
 | `robust_scale` | `scale_to_normal` | `scale_to_normal=True` | fitted on train | yes | Centre by the training median and scale by the median absolute deviation, which a single extreme print cannot move; scale_to_normal makes the MAD a consistent estimate of the standard deviation on Gaussian data. |
 | `winsorize` | `lower`, `upper` | `lower=0.01`, `upper=0.99` | fitted on train | yes | Clip each column to its training-fold quantiles, so a single extreme print cannot set the scale for everything that follows. |
 | `zscore` |  |  | fitted on train | yes | Centre and scale each column by its training-fold mean and standard deviation. Leaves the market factor inside every feature; pair with cross_sectional_standardize for a model judged on cross-sectional IC. |

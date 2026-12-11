@@ -59,7 +59,7 @@ import pandas as pd
 from standard_quant_tools._blas import single_threaded_blas
 from standard_quant_tools.error import ValidationError
 
-__all__ = ["STEPS", "normalize_scores"]
+__all__ = ["STEPS", "normalize_scores", "residualize_rows"]
 
 STEPS = ("winsorize", "zscore", "rank", "group_demean", "residualize")
 
@@ -186,9 +186,12 @@ def _group_demean_rows(values: np.ndarray, codes: np.ndarray) -> np.ndarray:
     return out
 
 
-def _residualize_rows(
+def residualize_rows(
     values: np.ndarray, exposures: List[np.ndarray], min_names: int
 ) -> np.ndarray:
+    """Each row (a date) of `values` less its OLS fit on an intercept and
+    the same row of each exposure: the per-date `residualize`, shared with
+    the modeling pipeline's step of that name."""
     out = np.full_like(values, np.nan)
     k = len(exposures)
     with single_threaded_blas():
@@ -371,9 +374,7 @@ def normalize_scores(
         elif step == "group_demean":
             values = _group_demean_rows(values, codes)
         else:
-            values = _residualize_rows(
-                values, list(exposure_values.values()), min_names
-            )
+            values = residualize_rows(values, list(exposure_values.values()), min_names)
         introduced = int((before & np.isnan(values)).sum())
         nan_by_step[step] = introduced
         if introduced:

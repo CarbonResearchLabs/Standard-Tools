@@ -1493,6 +1493,15 @@ class SearchSpec(BaseModel):
             "evaluate_model_portfolio is where costs are money."
         ),
     )
+    instability_penalty: float = Field(
+        0.0,
+        ge=0.0,
+        le=10.0,
+        description="Selects on the inner folds' mean score less this times "
+        "their standard deviation, so a candidate that won one inner fold "
+        "and lost the rest is passed over. Each candidate reports both, and "
+        "whether it is on the mean-vs-spread frontier.",
+    )
 
     @model_validator(mode="after")
     def _turnover_penalty_matches_scoring(self) -> "SearchSpec":
@@ -1849,6 +1858,13 @@ class ModelSpec(BaseModel):
         description="How much compute the experiment may spend; refused, not "
         "truncated, when the plan exceeds it.",
     )
+    auxiliary_targets: List[str] = Field(
+        default_factory=list,
+        max_length=4,
+        description="Other labels of the dataset (by name) fitted jointly "
+        "through shared hidden layers -- estimator 'mlp', task 'regression'. "
+        "Predictions and metrics stay the primary label's.",
+    )
     preprocessing: PreprocessingSpec = Field(default_factory=PreprocessingSpec)
     ranking: RankingSpec = Field(
         default_factory=RankingSpec,
@@ -1916,6 +1932,23 @@ class ModelSpec(BaseModel):
             raise ValueError(
                 "search.scoring='concordance' is the survival task's score; "
                 f"task={self.task!r} has no event indicator to compute it from."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _auxiliary_targets_share_a_network(self) -> "ModelSpec":
+        if not self.auxiliary_targets:
+            return self
+        if self.task != "regression" or self.estimator.type != "mlp":
+            raise ValueError(
+                "auxiliary_targets are learned through the hidden layers one "
+                "network shares across its outputs: task='regression' with "
+                f"estimator 'mlp'. This spec is task={self.task!r}, estimator "
+                f"{self.estimator.type!r}, which would fit each label on its own."
+            )
+        if len(set(self.auxiliary_targets)) != len(self.auxiliary_targets):
+            raise ValueError(
+                f"auxiliary_targets names a label twice: {self.auxiliary_targets}."
             )
         return self
 

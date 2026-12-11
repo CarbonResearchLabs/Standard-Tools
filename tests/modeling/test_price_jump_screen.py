@@ -571,6 +571,7 @@ class TestTheRecord:
             "feature_ids",
             "rows",
             "target_id",
+            "targets",
             "warnings",
         ]
 

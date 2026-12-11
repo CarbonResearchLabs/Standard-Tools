@@ -443,6 +443,12 @@ class BuildModelDatasetResult(BaseModel):
         ),
     )
     feature_ids: List[str]
+    targets: List[str] = Field(
+        default_factory=list,
+        description="The labels a target.horizons build carries, by name (the "
+        "first is the primary): what run_model_experiment's `target` and "
+        "`spec.auxiliary_targets` take. Empty for a one-label build.",
+    )
     data_sources: Dict[str, str] = Field(
         default_factory=dict,
         description="Entity -> the feed its bars came from, '<provider>:<dataset>' "

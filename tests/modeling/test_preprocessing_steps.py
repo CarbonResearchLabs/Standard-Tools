@@ -331,7 +331,7 @@ class TestTheEngineLabelsByThePipelineOutput:
 
 
 class TestTheCatalog:
-    def test_all_ten_steps_are_registered_with_their_flags(self):
+    def test_all_eleven_steps_are_registered_with_their_flags(self):
         reported = {
             e["id"]: e for e in modeling_capabilities()["preprocessing"]["steps"]
         }
@@ -352,8 +352,13 @@ class TestTheCatalog:
             "missing_indicator",
             "impute",
             "pca_whiten",
+            # The equity runtime's per-date residualize, on the long panel.
+            "residualize",
         }
         assert reported["pca_whiten"]["column_wise"] is False
+        assert reported["residualize"]["stateless"] is True
+        assert reported["residualize"]["column_wise"] is False
+        assert reported["residualize"]["params"] == ["min_names", "on"]
         assert reported["missing_indicator"]["stateless"] is True
         assert reported["impute"]["params"] == ["fill_value", "strategy"]
         # Stateless for the reason cross_sectional_standardize is: each
@@ -365,10 +370,8 @@ class TestTheCatalog:
         # time would neutralise differently next month, so a registered
         # model would not reproduce.
         assert reported["group_demean"]["stateless"] is True
-        # `params` lists the SCHEMA's bounded names and `groups` is an
-        # entity -> label map, not a bounded scalar, so it is advertised
-        # through `default_params` instead. A reader of the catalog still
-        # sees that the parameter exists, which matters: the step refuses
-        # without it.
-        assert reported["group_demean"]["params"] == []
+        # `groups` is a bounded entity -> label map. Left out of the schema,
+        # it was refused by name when a spec passed it, so the step could
+        # not be reached from a spec at all.
+        assert reported["group_demean"]["params"] == ["groups"]
         assert reported["group_demean"]["default_params"] == {"groups": {}}

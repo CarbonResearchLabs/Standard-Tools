@@ -493,6 +493,16 @@ to be a table here, and the table said 21 entries when the registry held
   HAC t 2.94, and LightGBM 0.039, t 2.63, where `risk.realized_volatility`
   alone had t 1.43 and the ten-feature model none; eight specifications
   were compared to find that, so it is a lead, not a finding.
+- `risk.kalman_beta` is the beta of the entity's log returns on the
+  benchmark's as `analysis.cointegration`'s Kalman filter tracks it (the
+  filter `kalman_hedge_ratio` runs, a random-walk slope drifting at
+  `delta`), restarted at each grid date on the trailing `window` with the
+  window's return variance as its observation noise, and run forward to
+  the next. Each value is the filtered slope given the returns through t.
+  On a planted beta stepping from 0.5 to 1.5 it settles within 0.1 of each
+  and is half as noisy as a 60-bar rolling regression (standard deviation
+  0.054 against 0.104), at the price of a slower turn: it was still at 0.97
+  a hundred bars after the step, where the rolling beta was at 1.46.
 - `volume.amihud_illiquidity` is Amihud's price impact: mean `|return|`
   per dollar traded over the window, per million. Twice the volume is
   half the value; a bar with no volume is left out of the mean rather
@@ -1340,11 +1350,13 @@ when it selects.
 
 
 **What this is not.** One estimator emitting several horizons at once —
-multi-OUTPUT — is a different change and is not done. It would alter the
-out-of-sample prediction schema, `ModelManifest.target_id` and every
-consumer of a single `prediction` column, including `portfolio_eval`'s
-date × entity pivot. What is here gives one panel, N comparable models, and
-the horizon curve; a joint fit does not.
+multi-OUTPUT — is not done. It would alter the out-of-sample prediction
+schema, `ModelManifest.target_id` and every consumer of a single
+`prediction` column, including `portfolio_eval`'s date × entity pivot. What
+is here gives one panel, N comparable models, and the horizon curve.
+`ModelSpec.auxiliary_targets` fits an MLP on several of these labels at once
+and still predicts one: see [Several labels, one
+network](#several-labels-one-network).
 
 
 ---
@@ -1595,26 +1607,60 @@ truth. Both facts are the point: history is worth having, and a network is
 not free. If an MLP over the lag columns cannot beat a ridge over the same
 columns, a TCN's extra machinery has even less to justify it.
 
-### Why there is no multi-output estimator
+Then measured on real data, with the recurrent model given its best case:
+a torch GRU (16 units, 12 epochs) registered for the run only and fed each
+row's lag columns as a sequence. The data was 29 Databento Nasdaq names over
+2018-06 to 2025-11, with four features × ten lags, a 5-day label and the
+same folds for every model:
+
+| model | rank IC | HAC t | R² |
+|---|---|---|---|
+| ridge | +0.0074 | +0.61 | -0.036 |
+| mlp over the lag columns | -0.0101 | -1.18 | -0.093 |
+| gru over the same lags | -0.0239 | -2.03 | -0.041 |
+
+None of the three beat the null. The GRU ranked worst, with the most
+confident wrong sign of the three, and took 115 s against ridge's 7.
+Nothing here pays for a torch dependency.
+
+### Several labels, one network
 
 `MultiOutputRegressor` fits one estimator per output, so it is
 arithmetically identical to running N experiments against a panel
 registered with N labels — which `TargetSpec.horizons` already does, over
 the same rows and folds. Only a shared-parameter model computes anything
-new, so that is what was measured, on three labels driven by one shared
-latent — the most favourable case such a model can be given:
+new. Measured first on three labels driven by one shared latent — the most
+favourable case such a model can be given — a shared-head MLP reached a
+mean R² of +0.0014 over three independent ones (h20: 0.2034 against
+0.1993). That is too little to be worth a prediction per horizon: the OOS
+frame, `ModelManifest.target_id`, `portfolio_eval`'s pivot, the backtest
+bridge and `score_predictions` would all change shape for it.
 
-| model | h1 | h5 | h20 |
-|---|---|---|---|
-| 3 independent MLPs | 0.5299 | 0.3331 | 0.1993 |
-| 1 shared-head MLP | 0.5300 | 0.3331 | 0.2034 |
+So the joint fit predicts ONE label. `ModelSpec(auxiliary_targets=["h21"])`
+on a `horizons=[5, 21]` dataset (`build_model_dataset` returns the names in
+`targets`) fits the `mlp` on the primary and the named labels as outputs of
+the same hidden layers, each standardized on the rows fitted so no label's
+units decide the loss; early stopping scores their mean R², on the same
+held-out rows of each. What comes out is the primary's prediction, in its
+units: metrics, conformal intervals, the registry and scoring see one label
+as they always have. The auxiliary labels are a regularizer on what the
+layers learn, nothing more.
 
-**+0.0014 mean R2.** Against that, the OOS frame would grow a column per
-horizon, `ModelManifest.target_id` would stop being a single value, and
-`portfolio_eval`'s pivot, the backtest bridge and `score_predictions` would
-all change shape. Run the horizons as separate experiments instead — they
-already share the panel, the rows and the folds, which is what made them
-comparable in the first place.
+- A row is trained on only once EVERY label it carries has closed: the
+  purge reads the latest of its label ends, and a row whose longest label
+  has not closed (the last rows of the sample) is left out, with a note
+  saying how many. Purging on the primary's end alone fails
+  `test_auxiliary_targets.py`.
+- Regression with `mlp` only — ridge or a booster would fit each label on
+  its own, which is the N-experiments case above — and at most four
+  auxiliary labels, refused by name otherwise.
+- Measured on a planted nonlinear signal under heavy noise, with an
+  auxiliary label carrying the same signal under little: out-of-sample R²
+  0.066 → 0.079 and 0.082 → 0.086 on two seeds, against a ceiling of about
+  0.09. On 29 Databento Nasdaq names over 2018-2025 (h5 primary, h21
+  auxiliary, 13 folds) the network overfit less — R² -0.114 → -0.071 —
+  and ranked worse: rank IC 0.023 → 0.014. Neither beat the null. Treat it
+  as a regularizer to try, not a default.
 
 ### A stacked estimator, cross-fitted inside every fold
 
@@ -1648,6 +1694,22 @@ purge fails `test_stacked_estimator.py`.
   out-of-sample R² of 0.050, LightGBM 0.327 and the stack 0.324, weighting
   LightGBM 0.84 to 0.95. On ten Databento names over 2019-2025 the deployed
   refit weighted ridge and LightGBM 0 and 0, and the run said so.
+- **Gated on a feature: a mixture of experts.** `params.gate` names one of
+  the model's input columns, and each base then gets two weights, one for
+  a row whose gate is low and one for a row whose gate is high: a row's
+  weight on base k is `(1 - z) a_k + z b_k`, `z` its gate value's rank
+  among the training window's. The prediction is `sum_k g_k(x) f_k(x)` with
+  the gate learned, like the plain weights, by non-negative least squares
+  on the inner out-of-sample predictions. A rank and not the value, so a
+  pipeline that scales the column leaves the gate as it was. The fold
+  records carry `weights_low_gate` and `weights_high_gate` beside
+  `weights`, the weight at the median gate. On a planted target that is
+  `f0` where the gate is low and `sin(3 f1)` where it is high, the gated
+  stack's out-of-sample R² was 0.461 against the plain stack's 0.341. On
+  the 29 Databento names, gated on `risk.hmm_stress_probability`, ridge and
+  LightGBM stacked to a rank IC of 0.031 (t 1.89) against the plain
+  stack's 0.011, ridge carrying the calm regime and nothing the stressed
+  one; below the null's bar all the same.
 - `build_model_ensemble(method='stacked')` is the other stack: it weights
   models already registered, walk-forward over their out-of-sample
   predictions, and publishes a series rather than a model `score_model`
@@ -2491,6 +2553,31 @@ per-column form cannot express it holds `{"legacy": false, "note": ...}`
 rather than `{}`, which `apply_preprocessing` read as the identity, and it
 refuses that marker.
 
+### Taking an exposure out: `residualize`
+
+`StepSpec(type="residualize", params={"on": ["risk.rolling_beta"]})`
+regresses every other column on the `on` columns within each date's
+cross-section (OLS with an intercept) and keeps the residual. A momentum
+feature on a panel of high- and low-beta names carries the market's move
+in proportion to beta, and a model fed it learns the beta and reports it as
+momentum. The arithmetic is the equity runtime's `residualize`
+(`equity.normalize.residualize_rows`), shared rather than written twice, and
+a test holds the two to 1e-12 on the same frame.
+
+- A name missing any input is NaN. A date with fewer than
+  `len(on) + min_names` usable names (default 5) is NaN.
+- The `on` columns pass through unchanged.
+- It is stateless, like `group_demean`: each date's regression reads only
+  that date's names, which a live model also has.
+- This is the honest form of the `residual_ols` that a derived feature is
+  refused. That operator would have regressed over an entity's whole
+  history, test window included.
+
+A step parameter can now be a list of column names or an entity → label
+map, each checked by type. That is also what lets `group_demean` take its
+`groups` from a spec: until now the schema declared no `groups`
+parameter, so a spec that passed one was refused by name.
+
 `ctx` carries the rows' dates and entities, because a cross-sectional step
 has to know which rows share a date. It never carries the target: a step
 that could read the label would be a step that could leak it.
@@ -2747,6 +2834,20 @@ reshuffled every date, one a little lower and perfectly stable: at
 penalty zero the first wins, at a penalty that prices the reshuffling
 the second does, and the search report carries `turnover_penalty` beside
 every candidate's score.
+
+### Steady across the inner folds
+
+A candidate that won one inner fold and lost the rest has a high mean
+score and a wide spread, and the mean alone selects it.
+`SearchSpec.instability_penalty` makes the search maximize the inner
+folds' mean **less** the penalty times their standard deviation. Every
+candidate in the report carries `mean_score`, `score_std` and
+`on_frontier` — whether no other candidate scored at least as well on
+average and at least as steadily — so the trade-off the selection made is
+visible, and it is made inside the inner folds, where choosing cannot
+touch the outer test rows. Planted: a candidate exact on one inner fold
+and noise on three against one a fifth-right on all four; at penalty zero
+the first wins, at one the second.
 
 ---
 
@@ -5217,7 +5318,7 @@ every size and is not gated.
 Not built here, and not accidentally half-built either:
 
 - **Semantic feature search** — `list_features` is a plain catalog
-  lookup. A catalog of forty entries doesn't need ranking; revisited
+  lookup. A catalog of forty-one entries doesn't need ranking; revisited
   only if the catalog grows large enough that it does.
 - **Point-in-time fundamentals beyond Polygon** — Polygon's quarterly and
   annual financials are the shipped point-in-time source, and a registered

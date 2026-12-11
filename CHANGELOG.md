@@ -1,5 +1,62 @@
 # Changelog
 
+## A stack can switch its weights on a regime, an MLP can learn from a second horizon, a search can prefer the steady candidate, and a beta comes from a Kalman filter
+
+- **A stacked estimator can be gated on a feature, as a mixture of
+  experts.** `params.gate` names an input column. Each base then gets one
+  weight for a low gate and one for a high gate, mixed by the row's rank
+  of that gate within the training window and fitted by the same
+  non-negative least squares on inner out-of-sample predictions.
+  - On a planted two-regime target: out-of-sample R² 0.461 against the
+    plain stack's 0.341.
+  - On 29 Databento Nasdaq names over 2018-2025, gated on the HMM stress
+    probability: rank IC 0.031 (HAC t 1.89) against 0.011 for the plain
+    stack. Ridge carried the calm regime and nothing carried the stressed
+    one. It is still below the null's bar.
+  - The fold records carry both sets of weights.
+- **An MLP can be fitted on auxiliary labels and still predict one.**
+  `ModelSpec.auxiliary_targets=["h21"]` on a multi-horizon dataset makes
+  the network's hidden layers serve the extra labels too, each
+  standardized. Metrics, intervals, the registry and scoring see one label.
+  - A row is trained on only once every label it carries has closed: the
+    purge reads the latest label end, and rows whose longest label is still
+    open are left out with a note.
+  - On a planted signal: out-of-sample R² 0.066 → 0.079.
+  - On the Databento names: R² -0.114 → -0.071, and rank IC 0.023 → 0.014.
+    It works as a regularizer, not as a default.
+  - `build_model_dataset` now returns the dataset's label names, which an
+    agent needs in order to name them.
+- **A search can penalize a candidate that won one inner fold and lost the
+  rest.** `SearchSpec.instability_penalty` makes the search maximize the
+  inner folds' mean less the penalty times their spread. Every candidate
+  reports `mean_score`, `score_std` and whether it is on the mean-versus-
+  spread frontier.
+- **`risk.kalman_beta`**: the entity's beta on the benchmark, tracked by
+  the library's own Kalman hedge-ratio filter and restarted on the trailing
+  window at each refit date.
+  - On a planted step it was half as noisy as a 60-bar rolling beta and
+    slower to turn.
+  - 41 built-in features.
+- **`residualize` is a preprocessing step.** It regresses the other
+  columns on the `on` columns within each date's cross-section and keeps
+  the residual, using the same arithmetic as the equity runtime's
+  `residualize`.
+  - Step parameters can now be lists of column names or entity → label
+    maps.
+  - Until now `group_demean`'s `groups` was refused when passed through a
+    spec, so that step could not be used from a spec at all.
+- **The GARCH feature no longer divides by zero at a persistence of one.**
+  It now uses the library's clamped variance path
+  (`analysis.garch.forecast_variance_path`) instead of re-deriving it. Real
+  data had produced exactly that persistence.
+- **The walk-forward fold loop is its own class**
+  (`modeling.folds.FoldExecutor`): the per-fold search, preparation, fit
+  and record. `engine.py` drops by about 570 lines and fifteen imports
+  that were no longer used, with no change in behaviour.
+- **No recurrent model.** A torch GRU over 29 names, four features × ten
+  lags, ranked worst of three: rank IC -0.024 (t -2.03), against the MLP's
+  -0.010 and ridge's +0.007 on the same folds. Torch stays out.
+
 ## Real Databento bars build clean datasets, models can be stacked inside every fold, and two features come from a fitted GARCH and HMM
 
 - **Databento's depth-feed daily bars are UTC days, and served Saturdays

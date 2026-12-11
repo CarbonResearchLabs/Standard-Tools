@@ -21,7 +21,7 @@ import pandas as pd
 import pytest
 
 from standard_quant_tools import _blas
-from standard_quant_tools.modeling import engine
+from standard_quant_tools.modeling import engine, folds
 from standard_quant_tools.modeling.engine import run_experiment
 from standard_quant_tools.modeling.specs import (
     ComputeBudgetSpec,
@@ -92,7 +92,7 @@ def _record_fits(monkeypatch):
     seen = []
     lock = threading.Lock()
     in_search = threading.Event()
-    real_fit, real_search = engine._fit, engine.search_best_params
+    real_fit, real_search = engine._fit, folds.search_best_params
 
     def fit(estimator, *args, **kwargs):
         threads = max(
@@ -110,7 +110,7 @@ def _record_fits(monkeypatch):
             in_search.clear()
 
     monkeypatch.setattr(engine, "_fit", fit)
-    monkeypatch.setattr(engine, "search_best_params", search)
+    monkeypatch.setattr(folds, "search_best_params", search)
     return seen
 
 

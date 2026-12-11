@@ -33,7 +33,7 @@ from standard_quant_tools.error import ValidationError
 class ParamBound:
     """One parameter's accepted type and range."""
 
-    kind: str  # "int" | "float" | "bool" | "str" | "estimators"
+    kind: str  # "int" | "float" | "bool" | "str" | "estimators" | "names" | "labels"
     minimum: Optional[float] = None
     maximum: Optional[float] = None
     choices: Optional[Tuple[Any, ...]] = None
@@ -52,6 +52,33 @@ class ParamBound:
             from .stacking import validate_base_list
 
             validate_base_list(estimator, name, value)
+            return
+
+        if self.kind == "names":
+            # A list of column ids, e.g. the columns a step regresses on.
+            if not isinstance(value, (list, tuple)) or not all(
+                isinstance(v, str) and v for v in value
+            ):
+                raise ValidationError(
+                    f"estimator {estimator!r}: parameter {name!r} must be a list "
+                    f"of column names, got {value!r}."
+                )
+            if len(set(value)) != len(value):
+                raise ValidationError(
+                    f"estimator {estimator!r}: parameter {name!r} names a "
+                    f"column twice: {list(value)!r}."
+                )
+            return
+
+        if self.kind == "labels":
+            # An entity -> label map, e.g. each ticker's sector.
+            if not isinstance(value, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+            ):
+                raise ValidationError(
+                    f"estimator {estimator!r}: parameter {name!r} must map each "
+                    f"entity to a label, both strings; got {value!r}."
+                )
             return
 
         if self.kind == "bool":

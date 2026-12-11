@@ -402,6 +402,7 @@ class TestFeatureRegistry:
             "risk.bipower_variation",
             "risk.garch_volatility",
             "risk.hmm_stress_probability",
+            "risk.kalman_beta",
             "volume.amihud_illiquidity",
             "volume.volume_surprise",
             "risk.garman_klass_volatility",

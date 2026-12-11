@@ -293,6 +293,41 @@ def rank_turnover(
     return float(per_date.mean()) if per_date.notna().any() else 0.0
 
 
+def _candidate(
+    params: Dict[str, Any], fold_scores: List[Any], instability_penalty: float
+) -> Dict[str, Any]:
+    """
+    One candidate's record: its inner folds' mean score and their spread,
+    and the objective the search maximizes -- the mean less
+    `instability_penalty` times the spread. A candidate that scored well on
+    one inner fold and badly on the rest is the one a penalty passes over.
+    """
+    finite = [float(s) for s in fold_scores if s is not None and np.isfinite(s)]
+    mean = float(np.mean(finite)) if finite else float("nan")
+    spread = float(np.std(finite)) if finite else float("nan")
+    return {
+        "params": params,
+        "score": mean - float(instability_penalty) * spread if finite else mean,
+        "mean_score": mean,
+        "score_std": spread,
+        "n_folds_scored": len(finite),
+    }
+
+
+def _mark_frontier(results: List[Dict[str, Any]]) -> None:
+    """`on_frontier`: no other candidate scored at least as well on average
+    AND at least as steadily across the inner folds, and better on one."""
+    scored = [r for r in results if np.isfinite(r["mean_score"])]
+    for r in results:
+        r["on_frontier"] = r in scored and not any(
+            o is not r
+            and o["mean_score"] >= r["mean_score"]
+            and o["score_std"] <= r["score_std"]
+            and (o["mean_score"] > r["mean_score"] or o["score_std"] < r["score_std"])
+            for o in scored
+        )
+
+
 def _score(
     task: str,
     scoring: str,
@@ -578,6 +613,7 @@ def search_best_params(
             turnover_penalty=float(getattr(search_spec, "turnover_penalty", 0.0)),
         )
 
+    penalty = float(getattr(search_spec, "instability_penalty", 0.0))
     if search_spec.method == "tpe":
         results = _tpe_trials(
             search_spec, base_params, random_seed, score_fold, len(inner_frames)
@@ -617,16 +653,11 @@ def search_best_params(
                 [score_fold(merged, i) for i in range(n_folds)]
                 for merged in merged_candidates
             ]
-        results = []
-        for params, fold_scores in zip(candidates, per_candidate):
-            finite = [s for s in fold_scores if s is not None and np.isfinite(s)]
-            results.append(
-                {
-                    "params": params,
-                    "score": float(np.mean(finite)) if finite else float("nan"),
-                    "n_folds_scored": len(finite),
-                }
-            )
+        results = [
+            _candidate(params, fold_scores, penalty)
+            for params, fold_scores in zip(candidates, per_candidate)
+        ]
+    _mark_frontier(results)
 
     scored = [r for r in results if np.isfinite(r["score"])]
     if not scored:
@@ -649,6 +680,7 @@ def search_best_params(
             else reported_parallelism
         ),
         "turnover_penalty": float(getattr(search_spec, "turnover_penalty", 0.0)),
+        "instability_penalty": penalty,
         "embargo": int(embargo),
         # Per inner fold. Zero everywhere means the training window
         # carried no label ends, not that nothing overlapped.
@@ -736,15 +768,12 @@ def _tpe_trials(
                 if trial.should_prune():
                     pruned = True
                     break
-        value = float(np.mean(finite)) if finite else float("nan")
-        results.append(
-            {
-                "params": params,
-                "score": value,
-                "n_folds_scored": len(finite),
-                "pruned": pruned,
-            }
+        record = _candidate(
+            params, finite, float(getattr(search_spec, "instability_penalty", 0.0))
         )
+        record["pruned"] = pruned
+        results.append(record)
+        value = record["score"]
         if pruned:
             raise optuna.TrialPruned()
         if not np.isfinite(value):

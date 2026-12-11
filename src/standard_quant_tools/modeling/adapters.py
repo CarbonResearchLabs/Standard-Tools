@@ -77,6 +77,13 @@ class FitArrays:
     sample_weight: Optional[np.ndarray] = None
     group: Optional[np.ndarray] = None
     index: Optional[SampleIndex] = None
+    #: The names of `X`'s columns, in order: the pipeline's output columns,
+    #: the same on every fold and the refit. Handed to an estimator that
+    #: reads one of them by name (a stack gated on a feature).
+    columns: Optional[List[str]] = None
+    #: The auxiliary labels of the same rows, one column each, for a spec
+    #: with `auxiliary_targets`; None otherwise.
+    auxiliary: Optional[np.ndarray] = None
 
 
 def _exposes_coefficients(estimator_cls: type) -> bool:
@@ -209,7 +216,13 @@ class ModelAdapter:
         rows of `X`, in the same order; an adapter that reorders the rows
         reorders the index with them.
         """
-        return FitArrays(X=X.to_numpy(), y=y, sample_weight=weights, index=index)
+        return FitArrays(
+            X=X.to_numpy(),
+            y=y,
+            sample_weight=weights,
+            index=index,
+            columns=list(X.columns),
+        )
 
     def score(self, estimator: Any, X: pd.DataFrame) -> np.ndarray:
         """
@@ -381,6 +394,7 @@ class RankingAdapter(ModelAdapter):
             sample_weight=None if weights is None else weights[order],
             group=group_sizes(reordered.dates),
             index=reordered,
+            columns=list(X.columns),
         )
 
     def metrics(self, model_spec, estimator, X, y_true, score, dates, train_y):
@@ -422,6 +436,7 @@ class SurvivalAdapter(ModelAdapter):
             y=np.asarray(y, dtype=float),
             sample_weight=weights,
             index=index,
+            columns=list(X.columns),
         )
 
     def score(self, estimator: Any, X: pd.DataFrame) -> np.ndarray:

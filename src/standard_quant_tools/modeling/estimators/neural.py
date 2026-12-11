@@ -334,7 +334,45 @@ class _TimeOrderedEarlyStopping:
 
 class PanelMLPRegressor(_TimeOrderedEarlyStopping, MLPRegressor):
     """MLPRegressor whose architecture is two bounded integers, and whose
-    early stopping can be handed its validation rows."""
+    early stopping can be handed its validation rows.
+
+    SEVERAL LABELS, ONE NETWORK. Handed a 2-D `y` -- the primary label
+    first, then a spec's `auxiliary_targets` -- it fits them as outputs of
+    the same hidden layers, so what is learned for one is shared with the
+    others. Each column is standardized on the rows fitted, so no label's
+    units decide the loss, and early stopping scores the mean R2 across
+    them (scikit-learn's own multi-output score). `predict` returns the
+    primary alone, in its own units: everything downstream -- metrics,
+    conformal intervals, scoring -- sees one label.
+    """
+
+    def fit(self, X, y, *, X_val=None, y_val=None, sample_weight_val=None, **kwargs):
+        # A one-label fit is handed on untouched and leaves nothing behind
+        # that a plain fit does not: its pickle is the bytes it always was.
+        self.__dict__.pop("target_mean_", None)
+        self.__dict__.pop("target_scale_", None)
+        if np.ndim(y) == 2 and np.shape(y)[1] > 1:
+            y = np.asarray(y, dtype=np.float64)
+            mean, scale = y.mean(axis=0), y.std(axis=0)
+            scale = np.where(scale > 0, scale, 1.0)
+            self.target_mean_, self.target_scale_ = mean, scale
+            y = (y - mean) / scale
+            if y_val is not None:
+                y_val = (np.asarray(y_val, dtype=np.float64) - mean) / scale
+        return super().fit(
+            X,
+            y,
+            X_val=X_val,
+            y_val=y_val,
+            sample_weight_val=sample_weight_val,
+            **kwargs,
+        )
+
+    def predict(self, X):
+        out = super().predict(X)
+        if self.__dict__.get("target_scale_") is None:
+            return out
+        return out[:, 0] * self.target_scale_[0] + self.target_mean_[0]
 
     def __init__(
         self,

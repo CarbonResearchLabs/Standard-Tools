@@ -644,6 +644,82 @@ class PCAWhiten(Preprocessor):
         return pd.DataFrame(projected, index=X.index, columns=columns)
 
 
+class Residualize(Preprocessor):
+    """
+    On each date, regress every other column on the `on` columns across
+    that date's entities and keep what they do not explain.
+
+    A momentum feature on a panel of high- and low-beta names carries the
+    market's move in proportion to each name's beta; a model fitted on it
+    learns the beta and reports it as momentum. Residualizing momentum on
+    `risk.rolling_beta` leaves the part beta does not predict that day.
+
+    The arithmetic is the equity runtime's `residualize`
+    (`equity.normalize.residualize_rows`): an intercept and one slope per
+    `on` column, per date, by OLS; a name missing any input is NaN, and a
+    date with fewer than `len(on) + min_names` usable names is NaN. The
+    `on` columns pass through unchanged.
+
+    Stateless, as `group_demean` is: each date's regression reads that
+    date's own cross-section, which a live model also has, so nothing
+    crosses the fold boundary -- the honest form of the regression
+    `DerivedFeatureSpec` refuses as `residual_ols`, which would have run
+    over an entity's whole history. Not column-wise: each output reads the
+    `on` columns as well as its own.
+    """
+
+    id = "residualize"
+    stateless = True
+    column_wise = False
+
+    def fit(self, X: pd.DataFrame, ctx: FoldContext) -> Dict[str, Any]:
+        return {}
+
+    def transform(self, X: pd.DataFrame, state: Dict[str, Any], ctx: FoldContext):
+        from standard_quant_tools.equity.normalize import residualize_rows
+
+        on = [str(c) for c in (self.params.get("on") or [])]
+        if not on:
+            raise ValidationError(
+                "residualize needs `on`: the columns to regress the others on "
+                "each date, e.g. ['risk.rolling_beta']."
+            )
+        missing = [c for c in on if c not in X.columns]
+        if missing:
+            raise ValidationError(
+                f"residualize: `on` names {missing}, which are not among the "
+                f"columns reaching this step ({list(X.columns)[:12]})."
+            )
+        if len(on) >= X.shape[1]:
+            raise ValidationError(
+                "residualize: every column is in `on`, so there is nothing "
+                "left to residualize."
+            )
+        if ctx.dates is None or ctx.entities is None or len(ctx.dates) != len(X):
+            raise ValidationError(
+                "residualize regresses within each date's cross-section and "
+                "needs the date and entity of every row."
+            )
+        day, d = np.unique(np.asarray(ctx.dates), return_inverse=True)
+        name, e = np.unique(np.asarray(ctx.entities).astype(str), return_inverse=True)
+
+        def wide(column: str) -> np.ndarray:
+            grid = np.full((len(day), len(name)), np.nan)
+            grid[d, e] = X[column].to_numpy(dtype=np.float64)
+            return grid
+
+        exposures = [wide(c) for c in on]
+        out = X.copy()
+        for column in X.columns:
+            if column in on:
+                continue
+            residual = residualize_rows(
+                wide(column), exposures, int(self.params["min_names"])
+            )
+            out[column] = residual[d, e]
+        return out
+
+
 QUANTILE = ParamBound("float", 0.0, 1.0)
 
 register_preprocessor(
@@ -729,8 +805,34 @@ register_preprocessor(
             "a fabricated zero."
         ),
         cls=GroupDemean,
-        schema=EstimatorParamSchema(bounds={}),
+        schema=EstimatorParamSchema(
+            bounds={
+                "groups": ParamBound("labels", note="entity -> group label"),
+            }
+        ),
         default_params={"groups": {}},
+    )
+)
+
+register_preprocessor(
+    PreprocessorDefinition(
+        id=Residualize.id,
+        description=(
+            "On each date, regress every other column on the `on` columns "
+            "across that date's entities (OLS with an intercept) and keep the "
+            "residual -- the equity runtime's residualize. E.g. "
+            "on=['risk.rolling_beta'] takes the beta-explained part out of "
+            "momentum. Stateless; the `on` columns pass through; a date with "
+            "fewer than len(on) + min_names usable names is NaN."
+        ),
+        cls=Residualize,
+        schema=EstimatorParamSchema(
+            bounds={
+                "on": ParamBound("names", note="input column ids to regress on"),
+                "min_names": ParamBound("int", 2, 10_000),
+            }
+        ),
+        default_params={"on": [], "min_names": 5},
     )
 )
 

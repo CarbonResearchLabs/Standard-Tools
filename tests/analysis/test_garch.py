@@ -405,3 +405,25 @@ class TestALineSearchStallAtTheMaximumIsConverged:
         result = self._forecast_with_stop(monkeypatch, status=1, success=False)
         assert result["gradient_norm"] < 1e-4
         assert result["converged"] is False
+
+
+class TestForecastVariancePath:
+    """The h-step path the forecast and the modeling feature share."""
+
+    def test_unit_persistence_gives_a_finite_path(self):
+        """A fit can land at alpha + beta = 1 on real returns, where the
+        unconditional variance omega / (1 - persistence) does not exist; the
+        path is computed at the clamp instead of dividing by zero."""
+        from standard_quant_tools.analysis.garch import forecast_variance_path
+
+        for persistence in (1.0, 1.02):
+            path = forecast_variance_path(2e-6, persistence, 4e-4, 21)
+            assert np.isfinite(path).all()
+            assert path[0] == pytest.approx(4e-4)
+
+    def test_a_stationary_path_decays_toward_the_long_run_level(self):
+        from standard_quant_tools.analysis.garch import forecast_variance_path
+
+        path = forecast_variance_path(2e-6, 0.9, 4e-4, 200)
+        assert path[-1] == pytest.approx(2e-6 / 0.1, rel=1e-6)
+        assert np.all(np.diff(path) < 0)

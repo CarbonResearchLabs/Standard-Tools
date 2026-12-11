@@ -420,6 +420,35 @@ class GarchFilter:
         return resid / np.sqrt(sigma2), math.sqrt(max(next_var, _MIN_SIGMA2))
 
 
+#: The persistence the forecast is computed at when the fit's is 1 or more.
+_MAX_PERSISTENCE = 0.9999
+
+
+def forecast_variance_path(
+    omega: float, persistence: float, next_variance: float, horizon: int
+) -> np.ndarray:
+    """
+    The conditional variance of each of the next `horizon` observations,
+    the first being `next_variance` (the deterministic one-step value).
+
+    A fit with persistence >= 1 is non-stationary: the unconditional
+    variance omega/(1-persistence) does not exist. It is computed at a
+    persistence of 0.9999 instead, which keeps the recursion finite, but
+    the level it decays toward is then an artifact of that clamp
+    (~omega*10000), NOT an estimated quantity -- `converged` is always False
+    for such a fit, so check it before reading a long horizon's value.
+
+    `next_variance` is already the T+1 value, so step h=1,2,...,horizon
+    takes exponent h-1 -- 0 at the first -- or the first value would apply
+    one spurious extra decay step and stop matching the one-step forecast.
+    """
+    persistence_safe = min(persistence, _MAX_PERSISTENCE)
+    long_run_var = omega / (1.0 - persistence_safe)
+    h = np.arange(0, horizon, dtype=float)
+    path = long_run_var + (persistence_safe**h) * (next_variance - long_run_var)
+    return np.clip(path, _MIN_SIGMA2, None)
+
+
 def garch_volatility_forecast(
     returns: pd.Series,
     forecast_horizon: int = 10,
@@ -571,22 +600,10 @@ def garch_volatility_forecast(
     # forecast's own h=1 base are supposed to mean.
     current_var = float(omega + alpha * resid_sq[-1] + beta * sigma2[-1])
 
-    # A fit with persistence >= 1 is non-stationary: the unconditional
-    # variance omega/(1-persistence) does not exist. The clamp below keeps the
-    # forecast recursion finite, but it means long_run_annualized_vol is then
-    # an artifact of the 0.9999 clamp (~omega*10000), NOT an estimated
-    # quantity — `converged` is always False in that case, so check it before
-    # using long_run_annualized_vol for anything.
-    persistence_safe = min(persistence, 0.9999)
-    long_run_var = omega / (1.0 - persistence_safe)
-
-    # current_var above is already the (deterministic, not decayed) T+1
-    # value, so forecast step h=1,2,...,horizon needs exponent h-1 -- h=0 at
-    # the first output -- or forecast_annualized_vol[0] would silently apply
-    # one spurious extra decay step and stop matching current_annualized_vol.
-    h = np.arange(0, forecast_horizon, dtype=float)
-    forecast_var = long_run_var + (persistence_safe**h) * (current_var - long_run_var)
-    forecast_var = np.clip(forecast_var, _MIN_SIGMA2, None)
+    long_run_var = omega / (1.0 - min(persistence, _MAX_PERSISTENCE))
+    forecast_var = forecast_variance_path(
+        omega, persistence, current_var, forecast_horizon
+    )
 
     diagnostics = _residual_diagnostics(resid, sigma2)
 

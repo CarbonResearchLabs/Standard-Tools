@@ -42,7 +42,7 @@ scoped to four categories rather than all of them, so it advertises 61 of the
 | Runtime | Tools | Schema cost | Categories | Deep documentation |
 |---|---:|---:|---|---|
 | `research` | 46 | 75 KB | `screener`, `analysis`, `quant_research` | [08_analysis.md](08_analysis.md), [23_inference.md](23_inference.md) |
-| `modeling` | 38 | 215 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
+| `modeling` | 38 | 217 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
 | `backtest` | 35 | 102 KB | `backtest_execution`, `backtest_validation`, `custom_signal` | [04_backtesting.md](04_backtesting.md), [24_overfitting.md](24_overfitting.md) |
 | `meta` | 25 | 25 KB | `discovery`, `provenance` | [27_meta.md](27_meta.md), [10_auditability.md](10_auditability.md) |
 | `portfolio` | 23 | 57 KB | `portfolio_risk` | [05_portfolio.md](05_portfolio.md) |
@@ -51,7 +51,7 @@ scoped to four categories rather than all of them, so it advertises 61 of the
 | `microstructure` | 17 | 31 KB | *(one surface)* | [22_microstructure.md](22_microstructure.md) |
 | `equity` | 15 | 16 KB | `stock_selection`, `fundamentals` | [33_equity.md](33_equity.md) |
 | `derivatives` | 13 | 26 KB | *(one surface)* | [21_derivatives.md](21_derivatives.md) |
-| `feature_lab` | 11 | 50 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
+| `feature_lab` | 11 | 51 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
 | `allocation` | 10 | 43 KB | *(one surface)* | [31_allocation.md](31_allocation.md) |
 | `finance` | 9 | 23 KB | *(one surface)* | [32_finance.md](32_finance.md) |
 | **Total** | **281** | | | |

@@ -69,6 +69,7 @@ class TestListFeatures:
             "risk.bipower_variation",
             "risk.garch_volatility",
             "risk.hmm_stress_probability",
+            "risk.kalman_beta",
         }
 
 
