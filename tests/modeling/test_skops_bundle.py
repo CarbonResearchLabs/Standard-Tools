@@ -57,6 +57,15 @@ from .test_survival import _planted
 needs_skops = pytest.mark.skipif(not skops_available(), reason="skops is not installed")
 
 
+def _threads(mapper):
+    """A bin mapper's fit-time thread count, under either scikit-learn name."""
+    return getattr(mapper, serialization.mapper_threads_attribute(mapper))
+
+
+def _set_threads(mapper, value):
+    setattr(mapper, serialization.mapper_threads_attribute(mapper), value)
+
+
 class _NotOurs:
     """A type this registry never writes."""
 
@@ -1209,11 +1218,11 @@ class TestTheBundleOfAHistogramBoostingModel:
             X, models["ridge"].predict(X)
         )
         twins = [copy.deepcopy(model) for _ in range(2)]
-        twins[0]._bin_mapper.n_threads = 2
-        twins[1]._bin_mapper.n_threads = 9
+        _set_threads(twins[0]._bin_mapper, 2)
+        _set_threads(twins[1]._bin_mapper, 9)
         paths = [dump_estimator(tmp_path, f"hgb{i}", m) for i, m in enumerate(twins)]
         assert Path(paths[0]).read_bytes() == Path(paths[1]).read_bytes()
-        assert [m._bin_mapper.n_threads for m in twins] == [2, 9]
+        assert [_threads(m._bin_mapper) for m in twins] == [2, 9]
         restored = load_estimator(paths[0])
-        assert restored._bin_mapper.n_threads is None
+        assert _threads(restored._bin_mapper) is None
         assert np.array_equal(restored.predict(X), model.predict(X))

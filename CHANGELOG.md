@@ -1,6 +1,6 @@
 # Changelog
 
-## The BLAS thread limit holds under threadpoolctl 3.8, and the suite runs on pandas 3
+## The BLAS thread limit holds under threadpoolctl 3.8, and the suite runs on pandas 3 and scikit-learn 1.10
 
 - **threadpoolctl 3.8 lets only the first Python thread that sets
   OpenBLAS's thread count change it**, and ignores every other thread
@@ -12,6 +12,14 @@
   3.7 and 3.8.
 - **`combine_factor_scores` wrote into an array pandas 3 returns
   read-only**, and failed on every call there; it now makes a new one.
+- **scikit-learn 1.10 renamed the histogram-boosting bin mapper's
+  `n_threads` to `max_n_threads`**, the same fit-time thread count, and the
+  dump that records it as None so a model's bytes do not depend on the
+  machine failed on every histogram-boosting model. It now reads whichever
+  name the installed version has. 1.10 also widened a tree's node record
+  from 64 bytes to 96, with its padding at 90-96 rather than 57-64; the
+  zeroing already read the layout off scikit-learn's dtype, and its tests
+  now do too. They pass under 1.9 and 1.10.
 - **A provenance test compared a list holding None with `approx`**, which
   newer pytest refuses; it checks where the undefined bars are, then the
   values.

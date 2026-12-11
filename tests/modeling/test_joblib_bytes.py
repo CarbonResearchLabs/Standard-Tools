@@ -98,7 +98,27 @@ def _planted_padding(model, value):
     for tree in _trees(model):
         nodes = _nodes(tree)
         records = nodes.view("u1").reshape(nodes.size, nodes.dtype.itemsize)
-        records[:, 57:] = value
+        records[:, _PADDING] = value
+
+
+def _threads(mapper):
+    """A bin mapper's fit-time thread count, under either scikit-learn name."""
+    return getattr(mapper, serialization.mapper_threads_attribute(mapper))
+
+
+def _set_threads(mapper, value):
+    setattr(mapper, serialization.mapper_threads_attribute(mapper), value)
+
+
+def _padding_slice():
+    """The node record's trailing padding, read off scikit-learn's dtype."""
+    from sklearn.tree._tree import NODE_DTYPE
+
+    ((start, stop),) = serialization._padding_runs(NODE_DTYPE)
+    return slice(start, stop)
+
+
+_PADDING = _padding_slice()
 
 
 class TestTheNodeRecords:
@@ -107,8 +127,12 @@ class TestTheNodeRecords:
         dtype rather than assumed."""
         X, y = _data()
         nodes = _nodes(_trees(_forest(X, y))[0])
-        assert nodes.dtype.itemsize == 64
-        assert serialization._padding_runs(nodes.dtype) == ((57, 64),)
+        # 57 bytes of fields in 64 to scikit-learn 1.9; 90 in 96 from
+        # 1.10, which added a categorical bitset and a split kind.
+        assert (nodes.dtype.itemsize, serialization._padding_runs(nodes.dtype)) in (
+            (64, ((57, 64),)),
+            (96, ((90, 96),)),
+        )
 
     def test_two_identical_fits_give_one_file(self, tmp_path):
         X, y = _data()
@@ -175,7 +199,7 @@ class TestTheNodeRecords:
         for tree in _trees(dirty):
             nodes = _nodes(tree)
             records = nodes.view("u1").reshape(nodes.size, nodes.dtype.itemsize)
-            assert not records[:, 57:].any()
+            assert not records[:, _PADDING].any()
 
     def test_a_gradient_boosting_model_s_trees_are_reached(self, tmp_path):
         """Its trees sit in an object array of shape (n_estimators, 1)."""
@@ -200,7 +224,7 @@ class TestTheFitTimeThreadCount:
         for limit in (1, 4):
             with _blas.openmp_thread_limit(limit):
                 models[limit] = _hgb(X, y)
-            recorded[limit] = models[limit]._bin_mapper.n_threads
+            recorded[limit] = _threads(models[limit]._bin_mapper)
         if recorded[1] == recorded[4]:
             pytest.skip("this machine runs both limits on one thread")
         one, four = models[1]._predictors, models[4]._predictors
@@ -214,9 +238,9 @@ class TestTheFitTimeThreadCount:
             for limit, model in models.items()
         }
         assert written[1] == written[4]
-        assert {k: m._bin_mapper.n_threads for k, m in models.items()} == recorded
+        assert {k: _threads(m._bin_mapper) for k, m in models.items()} == recorded
         loaded = joblib.load(io.BytesIO(written[1]))
-        assert loaded._bin_mapper.n_threads is None
+        assert _threads(loaded._bin_mapper) is None
         for model in (models[4], loaded):
             assert np.array_equal(model.predict(X), models[1].predict(X))
 
@@ -226,10 +250,10 @@ class TestTheFitTimeThreadCount:
         X, y = _data()
         model = _hgb(X, y)
         copies = [copy.deepcopy(model) for _ in range(2)]
-        copies[0]._bin_mapper.n_threads = 3
-        copies[1]._bin_mapper.n_threads = 7
+        _set_threads(copies[0]._bin_mapper, 3)
+        _set_threads(copies[1]._bin_mapper, 7)
         assert _saved(tmp_path, copies[0], "a") == _saved(tmp_path, copies[1], "b")
-        assert [c._bin_mapper.n_threads for c in copies] == [3, 7]
+        assert [_threads(c._bin_mapper) for c in copies] == [3, 7]
 
     def test_nested_bin_mappers_are_reached(self, tmp_path):
         """A calibrated classifier's per-fold models, and the quantile
@@ -252,7 +276,7 @@ class TestTheFitTimeThreadCount:
             assert len(mappers) == (3 if name == "calibrated" else 2)
             twin = copy.deepcopy(obj)
             for mapper in serialization._trees_and_bin_mappers(twin)[1]:
-                mapper.n_threads = 5
+                _set_threads(mapper, 5)
             assert _saved(tmp_path, obj, f"{name}_a") == _saved(
                 tmp_path, twin, f"{name}_b"
             )
@@ -260,7 +284,7 @@ class TestTheFitTimeThreadCount:
     def test_restored_when_the_dump_fails(self, tmp_path, monkeypatch):
         X, y = _data()
         model = _hgb(X, y)
-        model._bin_mapper.n_threads = 6
+        _set_threads(model._bin_mapper, 6)
 
         def fail(*_args, **_kwargs):
             raise OSError("planted: the disk is full")
@@ -268,7 +292,7 @@ class TestTheFitTimeThreadCount:
         monkeypatch.setattr(_artifacts, "save_joblib", fail)
         with pytest.raises(OSError, match="planted"):
             serialization.save_joblib(tmp_path, "model", model)
-        assert model._bin_mapper.n_threads == 6
+        assert _threads(model._bin_mapper) == 6
 
 
 def _booster_fit(library, jobs):
@@ -420,9 +444,9 @@ class TestARegistration:
             for tree in trees:
                 nodes = _nodes(tree)
                 records = nodes.view("u1").reshape(nodes.size, nodes.dtype.itemsize)
-                padding.append(bool(records[:, 57:].any()))
+                padding.append(bool(records[:, _PADDING].any()))
             seen.append(
-                (name, len(trees), padding, [m.n_threads for m in mappers], mappers)
+                (name, len(trees), padding, [_threads(m) for m in mappers], mappers)
             )
             return real(directory, name, obj)
 
@@ -450,8 +474,8 @@ class TestARegistration:
             model = joblib.load(_artifacts.run_dir(model_id) / "model.joblib")
             if estimator == "hist_gradient_boosting":
                 assert threads == [None]
-                assert model._bin_mapper.n_threads is None
+                assert _threads(model._bin_mapper) is None
                 # Put back on the registered model once written.
-                assert mappers[0].n_threads is not None
+                assert _threads(mappers[0]) is not None
             else:
                 assert n_trees == 4 and not any(padding)

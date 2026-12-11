@@ -512,6 +512,13 @@ def _booster_without_threads(booster: Any) -> Any:
     return stand_in
 
 
+def mapper_threads_attribute(mapper: Any) -> str:
+    """The name of a bin mapper's fit-time OpenMP thread count:
+    `max_n_threads` from scikit-learn 1.10, `n_threads` before it. Same
+    count, same default of None, renamed."""
+    return "max_n_threads" if hasattr(mapper, "max_n_threads") else "n_threads"
+
+
 @contextmanager
 def reproducible_state(obj: Any) -> Iterator[None]:
     """
@@ -519,7 +526,8 @@ def reproducible_state(obj: Any) -> Iterator[None]:
 
     Every fitted tree's node padding is zeroed, in place and for good: the
     bytes belong to no field and are never read. Every histogram-boosting
-    bin mapper's `n_threads` -- the OpenMP thread count its model was
+    bin mapper's `n_threads` (`max_n_threads` from scikit-learn 1.10)
+    -- the OpenMP thread count its model was
     fitted under -- reads None, scikit-learn's own default for a bin
     mapper, and is restored on exit, so the model in memory is left as it
     was. scikit-learn reads that count only when the bin mapper bins data,
@@ -540,13 +548,14 @@ def reproducible_state(obj: Any) -> Iterator[None]:
     trees, mappers, lightgbm = _fitted_parts(obj)
     for tree in trees:
         _zero_node_padding(tree)
-    recorded = [(mapper, mapper.n_threads) for mapper in mappers]
+    recorded = [(mapper, mapper_threads_attribute(mapper)) for mapper in mappers]
+    recorded = [(m, name, getattr(m, name)) for m, name in recorded]
     boosted = [
         (model, model.n_jobs, getattr(model, "_Booster", None)) for model in lightgbm
     ]
     try:
-        for mapper, _threads in recorded:
-            mapper.n_threads = None
+        for mapper, name, _threads in recorded:
+            setattr(mapper, name, None)
         for model, _jobs, booster in boosted:
             # Set as an attribute: `set_params` would also copy the value
             # into the model's `_other_params`, which is pickled too.
@@ -555,8 +564,8 @@ def reproducible_state(obj: Any) -> Iterator[None]:
                 model._Booster = _booster_without_threads(booster)
         yield
     finally:
-        for mapper, threads in recorded:
-            mapper.n_threads = threads
+        for mapper, name, threads in recorded:
+            setattr(mapper, name, threads)
         for model, jobs, booster in boosted:
             model.n_jobs = jobs
             if booster is not None:
