@@ -1526,13 +1526,14 @@ def _fit(
         kwargs["sample_weight"] = weights
     if group is not None:
         kwargs["group"] = group
-    if not kwargs:
-        estimator.fit(X, y)
-        _predict_on_one_thread(estimator)
-        return stopping
     try:
         estimator.fit(X, y, **kwargs)
+    except ValueError as exc:
+        _refuse_missing_features(exc, estimator, X, columns)
+        raise
     except TypeError as exc:
+        if not kwargs:
+            raise
         unsupported = " or ".join(sorted(kwargs))
         raise ValidationError(
             f"run_model_experiment: estimator {type(estimator).__name__} does not "
@@ -1542,6 +1543,48 @@ def _fit(
         ) from exc
     _predict_on_one_thread(estimator)
     return stopping
+
+
+def _refuse_missing_features(
+    exc: ValueError, estimator: Any, X: Any, columns: "List[str] | None"
+) -> None:
+    """
+    Name the cause when an estimator refuses NaN in its features.
+
+    The panel is complete-case, so a NaN here was made by a preprocessing
+    step on purpose, where its answer would not be a measurement:
+    `group_demean` for a group of one or an unmapped entity, and
+    `cross_sectional_rank` or `residualize` on a date with too few names.
+    An estimator that handles missing values fits through them; one that
+    does not used to surface the library's own traceback, which names
+    neither the step nor the fix. Returns without raising when the error
+    is something else.
+    """
+    if "NaN" not in str(exc):
+        return
+    try:
+        holes = np.isnan(np.asarray(X, dtype=float))
+    except (TypeError, ValueError):
+        return
+    if holes.ndim != 2 or not holes.any():
+        return
+    per_column = holes.sum(axis=0)
+    names = list(columns) if columns is not None else []
+    named = [
+        f"{names[i] if i < len(names) else f'column {i}'} ({int(n):,} rows)"
+        for i, n in enumerate(per_column)
+        if n
+    ]
+    raise ValidationError(
+        f"run_model_experiment: {type(estimator).__name__} does not accept missing "
+        f"values, and the preprocessed features hold NaN in {', '.join(named)}. "
+        "A preprocessing step makes NaN where its answer is not a measurement: "
+        "group_demean for a group of one or an entity missing from `groups`, "
+        "cross_sectional_rank and residualize on a date with too few names. Add "
+        '{"type": "impute"} after that step, map every entity to a group of two '
+        "or more, or use an estimator that accepts missing values, such as "
+        "hist_gradient_boosting."
+    ) from exc
 
 
 def _fit_quantile_models(

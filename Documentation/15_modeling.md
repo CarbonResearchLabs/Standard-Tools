@@ -2663,6 +2663,32 @@ map, each checked by type. That is also what lets `group_demean` take its
 `groups` from a spec: until now the schema declared no `groups`
 parameter, so a spec that passed one was refused by name.
 
+**Where these steps leave NaN.** `group_demean` leaves NaN for a group of
+one and for an entity the map omits. `residualize` and
+`cross_sectional_rank` leave NaN on a date with too few names. The NaN is
+deliberate: the alternative is a fabricated zero. An estimator that accepts
+missing values fits through it. One that does not, such as ridge, is
+refused by name, with the columns and row counts and three remedies:
+
+- an `impute` step after the one that made the NaN;
+- a groups map with two or more names in every group;
+- an estimator that accepts missing values.
+
+It used to reach the agent as scikit-learn's own traceback. An agent probe
+found it, with one name of 29 alone in its sector.
+
+On the probe's real data (29 Databento Nasdaq names, 2018-2025, a 5-day
+label, eight features, ridge, 13 expanding folds), every model's rank IC
+moved within noise:
+
+| preprocessing | rank IC | HAC t |
+|---|---|---|
+| pooled z-score | +0.0221 | +1.29 |
+| rolling beta residualized, sector-demeaned, imputed | +0.0205 | +1.25 |
+| Kalman beta residualized, sector-demeaned, imputed | +0.0267 | +1.61 |
+
+None beat the null.
+
 `ctx` carries the rows' dates and entities, because a cross-sectional step
 has to know which rows share a date. It never carries the target: a step
 that could read the label would be a step that could leak it.

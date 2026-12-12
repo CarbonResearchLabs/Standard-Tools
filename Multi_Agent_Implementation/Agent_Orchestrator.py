@@ -17,14 +17,15 @@ hardcoded count to go stale here). Calling one spins up a fresh,
 independently-scoped run_agent() session for that worker and returns its
 final answer as the tool result.
 
-The workers span TWO registries. Seven draw from the 46-tool analysis and
-backtest surface; two — Model Research and Model Builder — draw from the
-separate 8-tool modeling runtime (standard_quant_tools.modeling.agent),
-which the library never merges into the first. The orchestrator does not
+The workers span THREE registries. Seventeen draw from the 232-tool analysis
+surface; two — Model Research and Model Builder — draw from the separate
+39-tool modeling runtime (standard_quant_tools.modeling.agent), and one from
+the 11-tool feature_lab runtime beside it, which the library never merges
+into the first. The orchestrator does not
 need to know that: a delegate call looks the same either way, and each
 worker carries its own registry (see worker_agents.py). That is the point
 of routing through workers rather than through one flat tool list — a
-second registry costs one more worker, not a redesign.
+new registry costs one more worker, not a redesign.
 
 Why this helps over a single flat agent with every tool loaded: a worker
 that was never given run_sma_backtest cannot mistakenly call it instead of

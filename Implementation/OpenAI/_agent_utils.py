@@ -168,12 +168,13 @@ def route_request(
 # not merge them (see Documentation/15_modeling.md):
 #
 #   "analysis"     standard_quant_tools.agent          232 tools, 17 categories
-#   "modeling"     standard_quant_tools.modeling.agent  38 tools, one pipeline
+#   "modeling"     standard_quant_tools.modeling.agent  39 tools, one pipeline
 #   "feature_lab"  standard_quant_tools.modeling.agent  11 tools, exploratory
 #
-# 132 + 16 + 9 is the 157-tool whole surface. The analysis surface is itself
-# divided into six RUNTIMES -- research, backtest, portfolio, microstructure,
-# derivatives, meta -- and naming one of those instead gives a dispatch table
+# 232 + 39 + 11 is the 282-tool whole surface. The analysis surface is itself
+# divided into eleven RUNTIMES -- data, research, backtest, portfolio,
+# microstructure, meta, derivatives, delta_one, allocation, finance, equity --
+# and naming one of those instead gives a dispatch table
 # that refuses anything it does not own. That is the
 # difference between narrowing what a model is shown and enforcing what it
 # can run. See Documentation/19_runtimes.md.
@@ -236,9 +237,9 @@ def _registry_tools(registry: str, categories=None):
     A registry's tool schemas in OpenAI format, optionally narrowed to a set
     of router categories.
 
-    Category routing is an ANALYSIS-registry idea: it exists because 46
+    Category routing is an ANALYSIS-registry idea: it exists because 232
     similarly-shaped tools cause selection ambiguity. The modeling runtime is
-    eight tools in one ordered pipeline with no taxonomy to route across, so
+    one ordered pipeline with no taxonomy to route across, so
     a category filter here is a caller mistake rather than a harmless no-op
     -- accepting it silently would hide that the request was never narrowed.
     """
@@ -323,9 +324,9 @@ def run_agent(
     None (the default) loads every tool, identical to this function's
     behavior before this parameter existed.
 
-    registry: which tool registry to load -- "analysis" for the 46-tool
+    registry: which tool registry to load -- "analysis" for the 232-tool
     analysis/backtest surface (the default, and this function's behavior
-    before the parameter existed), or "modeling" for the separate 8-tool
+    before the parameter existed), or "modeling" for the separate 39-tool
     model-construction pipeline. The registry also decides which dispatch
     function executes the calls, so the two never mix.
 

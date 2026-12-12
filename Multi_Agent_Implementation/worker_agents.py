@@ -1266,7 +1266,7 @@ in-sample number as out-of-sample.""",
 def _first_sentence(text: str, limit: int = 160) -> str:
     """The opening claim of a tool description, capped.
 
-    The full descriptions are written for a model choosing between 157
+    The full descriptions are written for a model choosing between 282
     tools and run to paragraphs. What a scope listing needs is the one
     line that says whether this is the tool you want; the rest is already
     in the schema the worker is handed.

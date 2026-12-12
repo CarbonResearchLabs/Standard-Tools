@@ -146,3 +146,55 @@ def test_both_steps_run_inside_an_experiment():
     )
     # The residual is the planted signal, which predicts the target.
     assert out["oos_metrics"]["cs_ic_mean"] > 0.5
+
+
+def _experiment(frame, steps, estimator="ridge"):
+    return run_experiment(
+        {
+            "panel": frame,
+            "feature_ids": ["momentum", "beta"],
+            "target_id": "forward_return:1",
+            "data_hash": "residualize",
+        },
+        ModelSpec(
+            task="regression",
+            estimator={"type": estimator},
+            validation=ValidationSpec(
+                scheme="expanding", train_window=20, test_window=5, embargo=1
+            ),
+            preprocessing={"steps": steps},
+        ),
+        dataset_id="residualize",
+        register=False,
+    )
+
+
+class TestANameAloneInItsGroup:
+    """A group of one is NaN by design. Ridge cannot fit through it, and the
+    refusal used to be the library's traceback, naming neither the step nor
+    the fix. Found by an agent probe that put one name in its own sector."""
+
+    def _frame(self):
+        frame = _panel(5)
+        frame["target"] = frame["signal"]
+        frame = frame.drop(columns=["signal"])
+        position = {d: i for i, d in enumerate(DATES)}
+        frame["label_end_date"] = [
+            DATES[min(position[d] + 1, len(DATES) - 1)] for d in frame["date"]
+        ]
+        groups = {name: "A" for name in NAMES}
+        groups[NAMES[0]] = "alone"
+        return frame, [{"type": "group_demean", "params": {"groups": groups}}]
+
+    def test_the_refusal_names_the_columns_and_the_fix(self):
+        frame, steps = self._frame()
+        with pytest.raises(ValidationError) as caught:
+            _experiment(frame, steps)
+        message = str(caught.value)
+        assert "momentum" in message and "group of one" in message
+        assert '"impute"' in message
+
+    def test_an_impute_step_after_it_fits(self):
+        frame, steps = self._frame()
+        out = _experiment(frame, steps + [{"type": "impute"}])
+        assert out["oos_metrics"]["cs_ic_mean"] > 0.5

@@ -680,7 +680,7 @@ rate limit whether or not anything is mutated. See
 
 **Thirteen runtimes, one server.** Seventeen of the nineteen categories come
 from the 232-tool analysis surface, spread across eleven runtimes; the other two
-are the separate 38-tool `modeling` and 11-tool `feature_lab` runtimes. They
+are the separate 39-tool `modeling` and 11-tool `feature_lab` runtimes. They
 stay apart inside — `dispatch_for(entry)` returns that tool's own RUNTIME's
 dispatcher (`modeling_dispatch` for modeling, the Runtime's `dispatch` for
 every other runtime, `feature_lab` included), so schemas and executor are

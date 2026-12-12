@@ -556,10 +556,10 @@ spec option is generated into
 | **Targets** | 18 — six buildable from prices (`forward_return`, `forward_return_vol_scaled`, `forward_return_rank`, `forward_return_market_neutral`, `forward_direction`, `triple_barrier`), the other twelve arriving through `register_external_panel` |
 | **Tasks** | `regression`, `classification`, `ranking`, `survival` — each behind a `ModelAdapter` that owns how its arrays are built, scored and measured |
 | **Estimators** | 20 always available, 8 more when their library is installed. scikit-learn throughout, plus `lightgbm`/`xgboost`, quantile-regression forms, LambdaRank rankers, a panel MLP and a stack of regressors cross-fitted inside each fold |
-| **Validation** | walk-forward (rolling or expanding), purged K-fold and combinatorial purged CV, all with a target-overlap purge |
-| **Preprocessing** | pooled or cross-sectional normalization |
+| **Validation** | walk-forward (rolling or expanding), purged K-fold and combinatorial purged CV, all with a target-overlap purge; or `run_prequential_model`, which walks the dates once and learns each row only after its label has closed (recursive least squares or SGD) |
+| **Preprocessing** | an ordered pipeline of steps, each fitted on the training rows only: pooled, robust or cross-sectional scaling, ranks, a quantile (rank-Gauss) transform, winsorizing, imputation, a missing-value indicator, whitening, demeaning within a sector map, and residualizing on chosen columns per date |
 | **Weighting** | none, label uniqueness, time decay, or both |
-| **Search** | optional grid, random or TPE search on each fold's training window |
+| **Search** | optional grid, random or TPE search on each fold's training window, with an optional penalty on the spread of inner-fold scores and successive halving of the candidates (`early_pruning`) |
 
 Everything past the defaults is opt-in behind an explicit spec field, so an
 existing `ModelSpec` predicts exactly what it predicted before.

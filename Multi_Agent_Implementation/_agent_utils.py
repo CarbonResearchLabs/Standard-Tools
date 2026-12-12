@@ -137,7 +137,7 @@ def _to_anthropic_tools(openai_tools: list[dict[str, Any]]) -> list[ToolParam]:
 # not merge them (see Documentation/15_modeling.md):
 #
 #   "analysis"     standard_quant_tools.agent          232 tools, 17 categories
-#   "modeling"     standard_quant_tools.modeling.agent  38 tools, one pipeline
+#   "modeling"     standard_quant_tools.modeling.agent  39 tools, one pipeline
 #   "feature_lab"  standard_quant_tools.modeling.agent  11 tools, exploratory
 #
 # They have identical shapes -- same OpenAI-format schema, same
@@ -241,9 +241,9 @@ def run_agent(
     stays scoped to its own workflow.
 
     registry: which tool registry tool_names is drawn from -- "analysis"
-    for the 46-tool analysis/backtest surface (the default, and what every
+    for the 232-tool analysis/backtest surface (the default, and what every
     worker used before the modeling runtime existed), or "modeling" for the
-    separate 8-tool model-construction pipeline. The registry chosen here
+    separate 39-tool model-construction pipeline. The registry chosen here
     also decides which dispatch function executes the calls.
 
     Returns the final text response from the model.

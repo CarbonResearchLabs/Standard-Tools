@@ -5,17 +5,17 @@ Claude drives the MODELING runtime end to end: catalog the features, build a
 panel, judge those features before fitting anything, fit and walk-forward
 validate a model, then evaluate its out-of-sample predictions as a portfolio.
 
-This is the one example script that does not use the 46-tool analysis
-surface. `standard_quant_tools.modeling.agent` is a separate 8-tool registry
+This is the one example script that does not use the 232-tool analysis
+surface. `standard_quant_tools.modeling.agent` is a separate 39-tool registry
 that the library never merges into the other one (Documentation/15_modeling.md
 explains why), so this script passes registry="modeling" to run_agent() and
-gets those eight tools and their own dispatch function together.
+gets those tools and their own dispatch function together.
 
 There is no route_request() call here either, and that is not an oversight:
-the router exists to narrow 46 similarly-shaped tools down to the relevant
-category. Eight tools in one ordered pipeline have nothing to narrow -- every
-one of them is used, in sequence -- so routing would be overhead with no
-selection ambiguity to remove.
+the router exists to narrow 232 similarly-shaped tools down to the relevant
+category. The modeling tools are one ordered pipeline rather than a taxonomy
+of look-alikes, so there is nothing to narrow, and routing would be overhead
+with no selection ambiguity to remove.
 """
 
 import sys
@@ -53,8 +53,11 @@ HORIZON = 5  # forward-return horizon, in bars
 
 SYSTEM_PROMPT = """You are a quantitative researcher building a cross-sectional return model.
 
-You have eight tools, and they form ONE ORDERED PIPELINE. Later steps depend
-on ids returned by earlier ones, so do not reorder them or skip ahead.
+The steps below use seven of the modeling tools as ONE ORDERED PIPELINE.
+Later steps depend on ids returned by earlier ones, so do not reorder them or
+skip ahead. The other tools (planning, preprocessing previews, searches,
+ensembles, a model that learns as its labels close) are there when a step
+calls for one; their descriptions say when.
 
 Step 1 — Establish what this install can do
   list_modeling_capabilities. Read which estimators, targets, tasks and
@@ -140,7 +143,7 @@ if __name__ == "__main__":
 
     _header("Agentic Model Builder — Claude Haiku")
     _log("Log file", str(log_file))
-    _log("Registry", "modeling (16 tools)")
+    _log("Registry", "modeling")
     _log("Universe", f"{len(UNIVERSE)} tickers")
     _log("Period", f"{START_DATE} → {END_DATE}")
     _log("Horizon", f"{HORIZON} bars")

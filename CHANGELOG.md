@@ -1,5 +1,35 @@
 # Changelog
 
+## An estimator that cannot fit through a missing value says which step made it and how to fix it, and the example agents describe the registries as they are
+
+- **A NaN from a preprocessing step is refused by name.**
+  - `group_demean` makes NaN for a name alone in its group, and
+    `residualize` and `cross_sectional_rank` do on a date with too few
+    names. An estimator that refused it, such as ridge, used to surface
+    scikit-learn's own traceback.
+  - The run now refuses with the columns and their row counts, the steps
+    that make NaN, and three remedies: an `impute` step after them, a groups
+    map with two or more names in every group, or an estimator that accepts
+    missing values.
+  - `group_demean`'s description says to follow it with `impute`.
+  - Found by driving every recent feature through the modeling runtime's
+    dispatch on 29 Databento names, with one name alone in its sector. The
+    other 18 checks passed: two labels, both residualizing steps, the
+    halving plan (224 fits against 462), the instability penalty and its
+    frontier, the gated stack, the auxiliary label, and the online model
+    scored and simulated.
+- **The example agents' counts are current.**
+  - `Agent_Model_Builder.py` told its model "You have eight tools", and its
+    docstrings said the analysis surface had 46 tools and the modeling
+    registry 8; they are 232 and 39.
+  - The four `_agent_utils.py` copies said the whole surface was 157 tools
+    in six runtimes; it is 282 in thirteen.
+  - The orchestrator said seven workers drew on two registries; twenty draw
+    on three.
+- The module reference's modeling table names the preprocessing steps, the
+  online mode and successive halving. The README and the documentation
+  index describe both.
+
 ## A model can learn as its labels close, a search can halve its candidates fold by fold, and three ideas that lost on real data are recorded rather than shipped
 
 - **`run_prequential_model`: a model that learns as its labels close.**

@@ -802,7 +802,8 @@ register_preprocessor(
             "next month, so a registered model would not reproduce, and it "
             "would apply today's classification to history. Stateless. A "
             "group of one, and an entity with no group, are NaN rather than "
-            "a fabricated zero."
+            "a fabricated zero: follow it with an `impute` step unless the "
+            "estimator accepts missing values."
         ),
         cls=GroupDemean,
         schema=EstimatorParamSchema(

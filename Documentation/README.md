@@ -57,7 +57,7 @@ Walk-forward-validated models, and the generated catalog of everything they can 
 
 | Guide | What it covers |
 |---|---|
-| [15 · Modeling Runtime (`standard_quant_tools.modeling`)](15_modeling.md) | The separate 38-tool modeling runtime: feature catalog and feature report, regression/classification/ranking/survival targets, leakage-purged walk-forward validation, sample weighting, the model adapters, point-in-time joins, the content-addressed model registry with signed manifests, lifecycle stages and drift monitoring, the model→backtest bridge, portfolio evaluation of OOS predictions, and what's explicitly deferred |
+| [15 · Modeling Runtime (`standard_quant_tools.modeling`)](15_modeling.md) | The separate 39-tool modeling runtime: feature catalog and feature report, regression/classification/ranking/survival targets, leakage-purged walk-forward validation, online learning as labels close, hyperparameter search with successive halving, sample weighting, the model adapters, point-in-time joins, the content-addressed model registry with signed manifests, lifecycle stages and drift monitoring, the model→backtest bridge, portfolio evaluation of OOS predictions, and what's explicitly deferred |
 | [29 · Modeling reference](29_modeling_reference.md) | **Generated** from the modeling registries: every feature, estimator (with bounded parameters and capabilities), target and spec option; a test fails when it drifts |
 
 ## <img src="assets/chip-06.svg" height="22" alt=""> Backtesting

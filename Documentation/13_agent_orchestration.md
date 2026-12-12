@@ -319,7 +319,7 @@ _MODEL_RESEARCH_TOOLS = ["list_modeling_capabilities", "list_features",
                          "describe_estimator", ...]        # 18, up to the dataset
 _MODEL_BUILDER_TOOLS  = ["run_model_experiment", "inspect_model",
                          "score_model", "backtest_model_signal",
-                         "promote_model", "attest_model_package", ...]  # 20, after it
+                         "promote_model", "attest_model_package", ...]  # 21, after it
 ```
 
 The cut is at the dataset. Everything up to "is this dataset worth fitting"
