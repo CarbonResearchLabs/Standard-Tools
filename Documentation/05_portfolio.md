@@ -1317,6 +1317,29 @@ observations. A second publish at the same `run_id` is refused, so the tool
 is not advertised as safe to repeat. Without a `run_id` nothing is written
 and the result is what it was.
 
+**Why there is no forecast covariance.** A GARCH-forecast covariance was
+built and measured, then removed. It used each asset's GARCH(1,1) variance
+over the holding period, around a Ledoit-Wolf correlation of the
+GARCH-standardized returns (constant conditional correlation). The test
+used 29 Databento Nasdaq names from 2018 to 2025: 323 weeks, each sized
+from the trailing 252 days and held 5 days. The bias statistic is the
+standard deviation of the realized return over the forecast volatility,
+and 1 is ideal.
+
+| method | bias, 200 random long-short books | bias, minimum-variance book | QLIKE |
+|---|---|---|---|
+| `ledoit_wolf` | 0.986 | 1.244 | -8.528 |
+| `ewma_shrunk` | 0.953 | 1.218 | -8.542 |
+| GARCH forecast | 0.947 | 1.463 | -8.553 |
+
+As an average variance forecast it was slightly the best (lowest QLIKE).
+As a risk model for an optimizer it was the worst: the minimum-variance
+book's realized risk ran 46% above its forecast, against 24% for
+`ledoit_wolf`. The optimizer leans into whichever names the per-asset fits
+call calm, and their fitting noise becomes the book's risk. The optimizer
+is what a covariance here is for, so `ledoit_wolf` stays the default and no
+forecast method is offered.
+
 ## Return streams on one calendar
 
 `portfolio.streams` is where the library puts several dated return series on

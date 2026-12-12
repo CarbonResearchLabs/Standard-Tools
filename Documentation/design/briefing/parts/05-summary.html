@@ -13,7 +13,7 @@ pure-Python fallback when it is not built.</p>
     number is a position. A model that is handed a library meant for people also gets untyped returns, silent
     defaults and hundreds of functions it was never meant to call.</p>
     <h4>The approach</h4>
-    <p>The agent chooses; the library computes. <strong>281 tools</strong> sit in <strong>thirteen runtimes</strong>,
+    <p>The agent chooses; the library computes. <strong>282 tools</strong> sit in <strong>thirteen runtimes</strong>,
     each a separate dispatch table, and a client is served one runtime rather than the whole surface. Inputs are
     validated, unknown arguments refused, bulk values passed between runtimes as typed <span class="mono">sqt://</span>
     references, and a call through <span class="mono">dispatch()</span> can leave a hash-chained decision record that
@@ -35,11 +35,11 @@ pure-Python fallback when it is not built.</p>
 </div>
 
 <div class="stats">
-  <div class="stat blue"><div class="n">281</div><div class="d">LLM-callable tools, each Pydantic in and Pydantic out, with function-calling schemas</div></div>
+  <div class="stat blue"><div class="n">282</div><div class="d">LLM-callable tools, each Pydantic in and Pydantic out, with function-calling schemas</div></div>
   <div class="stat green"><div class="n">13</div><div class="d">runtimes, each an execution boundary that refuses the tools it does not own</div></div>
   <div class="stat red"><div class="n">19,256</div><div class="d">Python tests in nine layers, plus 16 C++ test executables with 95,816 checks</div></div>
   <div class="stat mint"><div class="n">274×</div><div class="d">rolling Hurst with the C++ extension, against the same module's Python path</div></div>
-  <div class="stat amber"><div class="n">744 KB</div><div class="d">of schema on the whole surface, about 190,000 tokens: the reason a client is served one runtime</div></div>
+  <div class="stat amber"><div class="n">751 KB</div><div class="d">of schema on the whole surface, about 192,000 tokens: the reason a client is served one runtime</div></div>
   <div class="stat"><div class="n">21 / 21</div><div class="d">planted mutations killed: the suite notices a defect, not only that it runs</div></div>
 </div>
 

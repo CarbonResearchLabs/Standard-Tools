@@ -146,6 +146,10 @@ _MODEL_BUILDER_TOOLS = [
     "list_models",
     "compare_models",
     "score_predictions",
+    # The other way to run a model: walked once in date order, learning only
+    # from labels that have closed. Its output is a predictions reference,
+    # scored and simulated like an ensemble's.
+    "run_prequential_model",
     # The two doors onto what a model is worth. attach_model_outcomes joins
     # the realized label onto a predictions reference, which is what makes
     # this runtime's own output scoreable at all; backtest_model_signal

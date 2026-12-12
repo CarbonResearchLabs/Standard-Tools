@@ -23,7 +23,7 @@ from standard_quant_tools.mcp.catalog import (  # noqa: E402
 )
 from standard_quant_tools.mcp.server import LONG_RUNNING  # noqa: E402
 
-DATE = "10 December 2026"
+DATE = "12 December 2026"
 
 
 def first_sentence(text, limit=175):

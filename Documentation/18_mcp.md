@@ -170,15 +170,15 @@ that most often causes the disconnect.
 
 ## Choosing what to serve
 
-The 281 tools cost about **744 KB of schema, ~190,000 tokens**, held for the
+The 282 tools cost about **751 KB of schema, ~192,000 tokens**, held for the
 whole session. That is the constraint the whole design manages, so this is
 the first decision, not a tuning knob.
 
 That wall has already been hit and passed. Over the wire, at full detail, a
-tool averages 3,041 bytes, and the session ceiling that used to be 180,000
-would buy about 59 tools. There are 281. **In registry order the whole
+tool averages 3,056 bytes, and the session ceiling that used to be 180,000
+would buy about 59 tools. There are 282. **In registry order the whole
 surface crosses that ceiling at its 59th tool, and taken smallest first only
-133 of the 281 fit.** No amount of schema-shrinking brings it back — which
+133 of the 282 fit.** No amount of schema-shrinking brings it back — which
 is why scoping stopped being an optimization and became the way the server
 is meant to be run. Serving `--runtime all` is a diagnostic, not a deployment.
 
@@ -194,11 +194,11 @@ sqt-mcp --print-budget
 
 ```
 runtime              tools    bytes   ~tokens
-modeling                38  219,082    54,770
+modeling                39  225,848    56,462
 backtest                35  104,806    26,201
 research                46   76,380    19,095
 portfolio               23   58,108    14,527
-feature_lab             11   51,242    12,810
+feature_lab             11   52,193    13,048
 delta_one               18   46,746    11,686
 allocation              10   44,228    11,057
 data                    21   37,336     9,334
@@ -207,14 +207,14 @@ derivatives             13   26,355     6,588
 meta                    25   25,374     6,343
 finance                  9   23,772     5,943
 equity                  15   16,604     4,151
-all                    281  761,726   190,431
+all                    282  769,443   192,360
 
-  a client is served ONE runtime: modeling is the most expensive at 219,082 bytes (29% of the total).
+  a client is served ONE runtime: modeling is the most expensive at 225,848 bytes (29% of the total).
 
 category             tools    bytes   ~tokens
-modeling                38  219,082    54,770
+modeling                39  225,848    56,462
 portfolio_risk          23   58,108    14,527
-feature_lab             11   51,242    12,810
+feature_lab             11   52,193    13,048
 backtest_execution      12   49,737    12,434
 backtest_validation     21   46,913    11,728
 delta_one               18   46,746    11,686
@@ -234,7 +234,7 @@ screener                 2    3,018       754
 ```
 
 **The total is a number nobody pays.** The row that matters is the runtime
-a client is actually served, and the most expensive of those is 214 KB at
+a client is actually served, and the most expensive of those is 221 KB at
 full detail — 29% of the whole surface.
 
 There is deliberately **no fixed per-runtime limit**. There was one, at
@@ -310,23 +310,23 @@ A **thinned** tool is still listed and still callable. What it loses is its
 argument schema: the listing carries the name, the first sentence of the
 description, and an instruction to call `describe_tool` for the rest. Every
 tool's first sentence is written to stand alone in 180 characters or fewer,
-and a test holds all 281 to it. The cut used to fall at the first ". " or
+and a test holds all 282 to it. The cut used to fall at the first ". " or
 the 180th character: the first split "vs." and the second stopped 43 longer
 first sentences mid-clause, 46 tools in all — `run_portfolio_optimization`
 and `estimate_trade_cost` among them, both thinned by `auto` in
-`portfolio`. Measured across the whole surface, that is 537 bytes a tool
-against 3,041 — **82% smaller**.
+`portfolio`. Measured across the whole surface, that is 538 bytes a tool
+against 3,056 — **82% smaller**.
 
 `auto` is the mode worth using. It thins the **most expensive** tools and
 stops as soon as the runtime fits `--detail-budget` (32 KB by default):
 
 | runtime | full | `auto` | thinned by `auto` | thin |
 |---|---:|---:|---:|---:|
-| `modeling` | 228 KB | 43 KB | 20 | 21 KB |
+| `modeling` | 235 KB | 44 KB | 21 | 21 KB |
 | `backtest` | 111 KB | 43 KB | 16 | 19 KB |
 | `research` | 86 KB | 46 KB | 16 | 24 KB |
 | `portfolio` | 64 KB | 40 KB | 6 | 13 KB |
-| `feature_lab` | 54 KB | 30 KB | 1 | 7 KB |
+| `feature_lab` | 55 KB | 30 KB | 1 | 7 KB |
 | `delta_one` | 52 KB | 36 KB | 4 | 10 KB |
 | `allocation` | 48 KB | 31 KB | 1 | 7 KB |
 | `data` | 42 KB | 38 KB | 1 | 12 KB |
@@ -491,7 +491,7 @@ the record of its own decisions is not audited by it.
 
 ### Why `--output-schemas` is off
 
-Every one of the 281 tools has a typed Pydantic return, so the server can
+Every one of the 282 tools has a typed Pydantic return, so the server can
 declare an output schema for all of them — and does return
 `structuredContent` on every call regardless. Declaring the schemas as well
 roughly doubles the surface. That was assumed to be free before it was
@@ -644,7 +644,7 @@ establish. Set `SQT_AUDIT_ENABLED=0` to turn record writing off.
 
 ## Safety
 
-Every one of the 281 tools declares `readOnlyHint: true` and
+Every one of the 282 tools declares `readOnlyHint: true` and
 `destructiveHint: false`, and a test asserts it. This library does not place
 orders, hold positions, or mutate anything outside its own artifact store.
 

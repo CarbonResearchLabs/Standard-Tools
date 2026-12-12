@@ -46,7 +46,7 @@ from standard_quant_tools.error import ValidationError
 from .dataset.alignment import LABEL_END_COL
 from .preprocessing.base import datetime_values, refuse_mixed_time_zones
 from .specs import ModelSpec
-from .validation.search import inner_fold_count, n_search_candidates
+from .validation.search import inner_fold_count, n_search_candidates, n_search_fits
 from .validation.walk_forward import (
     build_splitter,
     contiguous_runs,
@@ -109,20 +109,20 @@ def fit_count(
     """
     per_fit = fits_per_estimator(model_spec)
     total = per_fit  # the full-panel refit
-    candidates = 0
     if model_spec.search is not None:
-        candidates = n_search_candidates(model_spec.search)
         # The final search on the full panel that chooses the deployed
         # parameters (findings D14). The whole axis supports at least as
         # many inner folds as any training window cut from it.
-        total += candidates * int(model_spec.search.inner_splits)
+        total += n_search_fits(model_spec.search, int(model_spec.search.inner_splits))
     for i in range(int(n_folds)):
         inner = (
             int(n_inner_folds[i])
             if n_inner_folds is not None
             else (int(model_spec.search.inner_splits) if model_spec.search else 0)
         )
-        total += per_fit + candidates * inner
+        total += per_fit + (
+            n_search_fits(model_spec.search, inner) if model_spec.search else 0
+        )
     return int(total)
 
 
@@ -415,7 +415,11 @@ def plan_experiment(
             if search is not None
             else 0
         )
-        n_fits = per_fit + n_candidates * n_inner * fits_inside_one(model_spec)
+        n_fits = per_fit + (
+            n_search_fits(search, n_inner) * fits_inside_one(model_spec)
+            if search is not None
+            else 0
+        )
         span = {
             "train_start": _date_label(date_values[train_pos[0]]),
             "train_end": _date_label(date_values[train_pos[-1]]),
@@ -466,7 +470,9 @@ def plan_experiment(
         else 0
     )
     n_fits_final_search = int(
-        n_candidates * n_inner_final * fits_inside_one(model_spec)
+        n_search_fits(search, n_inner_final) * fits_inside_one(model_spec)
+        if search is not None
+        else 0
     )
     final_search_hash = (
         _content_hash(

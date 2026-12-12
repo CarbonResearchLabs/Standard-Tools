@@ -1,5 +1,50 @@
 # Changelog
 
+## A model can learn as its labels close, a search can halve its candidates fold by fold, and three ideas that lost on real data are recorded rather than shipped
+
+- **`run_prequential_model`: a model that learns as its labels close.**
+  The dates are walked once, in order. Each date is predicted by the model
+  as it stands, then the model is updated with every row whose label
+  closed before the next date. No prediction comes from a model that has
+  seen its own outcome; rewriting every open label leaves earlier
+  predictions bit-identical, which a test holds.
+  - Learners: recursive least squares (`ridge`, and an optional `halflife`
+    in dates for forgetting) or the `sgd` estimator through `partial_fit`.
+  - With no forgetting, every date's model equals the ridge regression of
+    the labels closed so far, to 1e-8.
+  - It publishes predictions with their outcomes, for `score_predictions`
+    and `evaluate_predictions_portfolio`, and a hash-chained checkpoint of
+    the coefficients every 21 dates.
+  - Stateless preprocessing only.
+  - On 29 Databento Nasdaq names it matched walk-forward ridge (rank IC
+    +0.0013 against +0.0012) in 0.7 s. Neither beat the null.
+- **Successive halving in grid and random search.** `early_pruning=True`
+  now works for every method:
+  - each inner fold scores only the better half, rounded up, of those
+    still running;
+  - the winner is chosen among the candidates that reached the last fold;
+  - the plan counts the exact fits before anything runs: 15 instead of 32
+    for eight candidates over four inner folds.
+  - Under `tpe` the field is optuna's median pruner, as before.
+- **The full-panel refit moved out of `engine.py`** into
+  `modeling.refit`, as the fold loop did, with no change in behaviour.
+  `engine.py` is 2,431 lines.
+- **Measured and not shipped.**
+  - A GARCH-forecast covariance (per-asset GARCH variances around a
+    Ledoit-Wolf correlation) had the best QLIKE over 323 weeks on the 29
+    names. As the optimizer's risk model it was the worst: the
+    minimum-variance book's realized risk ran 46% above its forecast,
+    against 24% for `ledoit_wolf`.
+  - A GJR (asymmetric) GARCH forecast worse out of sample than GARCH(1,1):
+    QLIKE +0.0073 over 39,585 one-step forecasts, block t +2.34.
+  - A Markov-switching regression would add the regime-dependent alpha the
+    gated stack over the HMM's filtered stress probability already gives.
+  - Each is recorded in the guides with its numbers.
+- **The counts and schema sizes are current.** 282 tools, 39 in
+  `modeling`. The MCP budget tables in `18_mcp.md` and the briefing were
+  re-measured from the live server; the `feature_lab` row had drifted
+  since the Kalman-beta feature.
+
 ## A stack can switch its weights on a regime, an MLP can learn from a second horizon, a search can prefer the steady candidate, and a beta comes from a Kalman filter
 
 - **A stacked estimator can be gated on a feature, as a mixture of

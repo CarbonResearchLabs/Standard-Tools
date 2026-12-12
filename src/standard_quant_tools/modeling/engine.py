@@ -27,7 +27,7 @@ from sklearn.ensemble import (
     RandomForestRegressor,
 )
 
-from standard_quant_tools._blas import openmp_thread_limit, single_threaded_blas
+from standard_quant_tools._blas import single_threaded_blas
 from standard_quant_tools.error import ValidationError
 
 from . import artifacts as _artifacts
@@ -55,13 +55,8 @@ from .estimators.trees import (
 from .folds import FoldExecutor
 from .monitoring import feature_profile, reference_sample
 from .plan import plan_experiment
-from .preprocessing import (
-    FoldContext,
-    fit_and_apply_pipeline,
-    fit_pipeline,
-    legacy_stats,
-    step_types,
-)
+from .preprocessing import FoldContext, fit_and_apply_pipeline, step_types
+from .refit import refit_deployed
 from .registry.model_registry import new_model_id, save_model
 from .samples import SampleIndex, datetime_values
 from .specs import TASKS, ModelSpec, targets_for_task
@@ -73,7 +68,6 @@ from .validation.comparison import (
 )
 from .validation.conformal import conformal_radius, held_out_residuals
 from .validation.diagnostics import summarize_importance
-from .validation.distributional import quantile_column
 from .validation.metrics import (
     aggregate_cross_sectional_ic,
     average_fold_metrics,
@@ -2258,135 +2252,28 @@ def run_experiment(
     # deployed pipeline is the validated pipeline. A cross-sectional model
     # fits nothing per column, so its persisted statistics are empty and
     # the manifest's `preprocessing` field says which transform to apply.
-    full_features = panel[feature_ids]
-    # The same pipeline the folds ran, fitted once on the whole panel. Its
-    # state is what gets persisted and what scoring applies; the legacy
-    # per-column statistics file is projected from it for one release so an
-    # older reader of `preprocessing_stats.json` keeps loading.
-    full_state, full_X = fit_pipeline(
-        model_spec.preprocessing.resolved_steps,
-        full_features,
-        FoldContext.from_frame(panel),
+    refit = refit_deployed(
+        model_spec=model_spec,
+        panel=panel,
+        feature_ids=feature_ids,
+        model_columns=model_columns,
+        adapter=adapter,
+        estimator_cls=estimator_cls,
+        deployed_params=deployed_params,
+        horizon=horizon,
+        quantile=quantile,
+        threads_kind=threads_kind,
+        budget_asked=budget_asked,
+        budget=budget,
+        early_stopping_notes=early_stopping_notes,
     )
-    full_stats = legacy_stats(full_state)
-    if model_columns is not None and list(full_X.columns) != model_columns:
-        raise ValidationError(
-            "run_model_experiment: the preprocessing pipeline produced "
-            f"{list(full_X.columns)[:6]} on the full-panel refit and "
-            f"{model_columns[:6]} on the folds. The deployed estimator would "
-            "be fitted on different columns than the ones that were validated."
-        )
-    full_y = _labels(model_spec, panel)
-    # The refit runs alone, after the folds, on the whole budget: a forest
-    # builds its trees on it and is put back on one thread before it
-    # predicts or is written down, so the deployed model carries no budget.
-    refit_jobs, refit_openmp_threads = _fit_threads(
-        threads_kind,
-        budget_asked,
-        budget,
-        int(full_X.shape[0]) * int(full_X.shape[1]),
+    final_estimator = refit.estimator
+    full_state, full_stats = refit.preprocessing_state, refit.preprocessing_stats
+    refit_stopping = refit.stopping
+    distribution_state, quantile_models = (
+        refit.distribution_state,
+        refit.quantile_models,
     )
-    refit_exact = refit_openmp_threads is not None
-    final_estimator = _instantiate(
-        estimator_cls,
-        deployed_params,
-        model_spec.random_seed,
-        n_jobs=refit_jobs,
-        exact_n_jobs=refit_exact,
-    )
-    # The deployed estimator is calibrated the same way the folds were. A
-    # model validated with calibrated probabilities and deployed without
-    # would report one threshold's behaviour and exhibit another's.
-    final_estimator = _calibrated(
-        final_estimator,
-        model_spec,
-        len(full_y),
-        y=full_y,
-        row_dates=datetime_values(panel["date"]),
-        row_label_end=(
-            datetime_values(panel[LABEL_END_COL])
-            if LABEL_END_COL in panel.columns
-            else None
-        ),
-    )
-    # Refit through the SAME adapter the folds used. The deployed model is
-    # what actually scores, so fitting it differently from the one that was
-    # validated is the quietest way to make a validation number describe
-    # something else -- for a ranker that would mean no grading and no
-    # grouping at all.
-    # WEIGHTED THE SAME WAY THE FOLDS WERE. This passed None, so a model
-    # validated under weighting.method='time_decay' was DEPLOYED
-    # UNWEIGHTED while the manifest still recorded the weighted config --
-    # which is precisely what the comment above says not to do. On a
-    # regime-switching panel the two fits disagreed in sign on 4 of 10
-    # as-of predictions, Spearman 0.75.
-    #
-    # `_fold_sample_weights` needs only `date`, `entity` and optionally the
-    # label-end column, all of which the full panel carries, so this is the
-    # same function the folds call rather than a second weighting path.
-    full_index = SampleIndex.from_frame(panel)
-    full_weights = _fold_sample_weights(model_spec, full_index)
-    full_arrays = with_auxiliary(
-        model_spec,
-        adapter.prepare(model_spec, full_index, full_X, full_y, full_weights),
-        panel,
-    )
-    with openmp_thread_limit(refit_openmp_threads):
-        refit_stopping = _fit(
-            final_estimator,
-            full_arrays.X,
-            full_arrays.y,
-            full_arrays.sample_weight,
-            group=full_arrays.group,
-            index=full_arrays.index,
-            horizon=horizon,
-            notes=early_stopping_notes,
-            columns=full_arrays.columns,
-            auxiliary=full_arrays.auxiliary,
-        )
-        # The deployed distribution, fitted the way the folds' were: one
-        # quantile model per level on the full panel, and a conformal
-        # radius read off held-out blocks of it. Persisted with the model
-        # so scoring emits the same columns the validation reported on.
-        distribution_state: "Dict[str, Any] | None" = None
-        quantile_models: "Dict[str, Any] | None" = None
-        if quantile is not None or model_spec.intervals is not None:
-            distribution_state = {
-                "quantiles": [float(q) for q in model_spec.quantiles],
-                "columns": {quantile_column(q): float(q) for q in model_spec.quantiles},
-                "conformal": None,
-            }
-            if quantile is not None:
-                fitted = _fit_quantile_models(
-                    estimator_cls,
-                    quantile,
-                    deployed_params,
-                    model_spec,
-                    full_arrays,
-                    n_jobs=refit_jobs,
-                    exact_n_jobs=refit_exact,
-                    horizon=horizon,
-                    notes=early_stopping_notes,
-                )
-                quantile_models = {quantile_column(q): m for q, m in fitted.items()}
-            if model_spec.intervals is not None:
-                radius, n_calibration = _conformal_radius(
-                    estimator_cls,
-                    deployed_params,
-                    model_spec,
-                    full_arrays,
-                    n_jobs=refit_jobs,
-                    exact_n_jobs=refit_exact,
-                    horizon=horizon,
-                    notes=early_stopping_notes,
-                )
-                distribution_state["conformal"] = {
-                    "method": model_spec.intervals.method,
-                    "alpha": float(model_spec.intervals.alpha),
-                    "calibration_folds": int(model_spec.intervals.calibration_folds),
-                    "radius": float(radius),
-                    "n_calibration": int(n_calibration),
-                }
     if hasattr(final_estimator, "stack_report"):
         from .estimators.stacking import stacking_run_warnings
 

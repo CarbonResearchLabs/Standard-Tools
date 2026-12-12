@@ -16,7 +16,7 @@ The map: every module's API, the runtimes an agent is served, and every tool wit
 |---|---|
 | [00 · Module reference](00_module_reference.md) | Every public module's API surface in one place |
 | [19 · Runtimes and the Handoff Interconnect](19_runtimes.md) | The thirteen parallel runtimes and why scoping is enforced at dispatch rather than advertised; the typed handoff references that carry bulk values between them; pre-flight tool validation |
-| [20 · Tool index](20_tool_index.md) | **Generated** index of all 281 tools by runtime, with the description the model sees and every argument name |
+| [20 · Tool index](20_tool_index.md) | **Generated** index of all 282 tools by runtime, with the description the model sees and every argument name |
 
 ## <img src="assets/chip-02.svg" height="22" alt=""> Data
 

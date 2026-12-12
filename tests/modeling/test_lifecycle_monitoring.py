@@ -313,5 +313,5 @@ class TestMonitoring:
             )
 
     def test_the_surface_grew_by_exactly_two(self):
-        assert len(MODELING_TOOL_DISPATCH) == 38
+        assert len(MODELING_TOOL_DISPATCH) == 39
         assert {"promote_model", "monitor_model"} <= set(MODELING_TOOL_DISPATCH)

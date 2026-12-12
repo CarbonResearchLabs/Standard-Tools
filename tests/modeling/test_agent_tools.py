@@ -178,6 +178,7 @@ class TestModelingDispatch:
             "inspect_model",
             "evaluate_model_portfolio",
             "evaluate_predictions_portfolio",
+            "run_prequential_model",
             "score_prediction_intervals",
             "compare_signals",
             "predict_survival_curve",

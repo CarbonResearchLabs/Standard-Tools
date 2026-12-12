@@ -163,6 +163,11 @@ from .portfolio_tools import (  # noqa: F401
     EvaluatePredictionsPortfolioInput,
     evaluate_predictions_portfolio,
 )
+from .prequential_tools import (  # noqa: F401
+    RUN_PREQUENTIAL_MODEL_DESCRIPTION,
+    RunPrequentialModelInput,
+    run_prequential_model,
+)
 from .preview_tools import (  # noqa: F401
     PLAN_MODEL_EXPERIMENT_DESCRIPTION,
     PREVIEW_PREPROCESSING_DESCRIPTION,
@@ -4042,6 +4047,11 @@ _MODELING_TOOL_DEFS: List[tuple] = [
         EvaluatePredictionsPortfolioInput,
     ),
     (
+        "run_prequential_model",
+        RUN_PREQUENTIAL_MODEL_DESCRIPTION,
+        RunPrequentialModelInput,
+    ),
+    (
         "backtest_model_signal",
         "Turn a registered model's out-of-sample predictions into a "
         "tradeable signal panel and publish it. Price it with "
@@ -4514,6 +4524,7 @@ MODELING_TOOL_DISPATCH = {
         evaluate_predictions_portfolio,
         EvaluatePredictionsPortfolioInput,
     ),
+    "run_prequential_model": (run_prequential_model, RunPrequentialModelInput),
     "list_models": (list_models, ListModelsInput),
     "promote_model": (promote_model, PromoteModelInput),
     "attest_model_package": (attest_model_package, AttestModelPackageInput),

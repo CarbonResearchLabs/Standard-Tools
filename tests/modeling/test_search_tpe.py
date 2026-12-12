@@ -90,8 +90,11 @@ class TestTheSpec:
             )
         with pytest.raises(PydanticValidationError, match="tpe"):
             SearchSpec(param_grid={"alpha": [1.0]}, max_trials=5)
-        with pytest.raises(PydanticValidationError, match="tpe"):
-            SearchSpec(method="random", param_grid={"alpha": [1.0]}, early_pruning=True)
+        # early_pruning is read by every method: under random and grid it
+        # is successive halving.
+        assert SearchSpec(
+            method="random", param_grid={"alpha": [1.0]}, early_pruning=True
+        ).early_pruning
         with pytest.raises(PydanticValidationError, match="at least one axis"):
             SearchSpec(method="tpe")
         with pytest.raises(PydanticValidationError, match="at least one parameter"):

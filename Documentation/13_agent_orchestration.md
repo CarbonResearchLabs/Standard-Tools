@@ -44,16 +44,16 @@ categorization only ever needs to be correct in one place.
 ## Three registries, thirteen runtimes
 
 Everything above concerns the 232-tool analysis and backtest surface. There
-are two more: `standard_quant_tools.modeling.agent`, 38 tools, and the
+are two more: `standard_quant_tools.modeling.agent`, 39 tools, and the
 11-tool `feature_lab` runtime — neither of which the library merges into the
-first, see [15_modeling.md](15_modeling.md) for why. 232 + 38 + 11 is the
-281-tool whole surface. The example implementations keep the same
+first, see [15_modeling.md](15_modeling.md) for why. 232 + 39 + 11 is the
+282-tool whole surface. The example implementations keep the same
 separation, and it shows up in three places:
 
 | | Analysis registry | Modeling registry |
 |---|---|---|
 | Module | `standard_quant_tools.agent` | `standard_quant_tools.modeling.agent` |
-| Size | 232 tools, 17 categories, 11 runtimes | 38 tools, one ordered pipeline |
+| Size | 232 tools, 17 categories, 11 runtimes | 39 tools, one ordered pipeline |
 | Narrowing | `route_request()` → `categories=` | nothing to narrow — the pipeline runs in sequence |
 | Single-agent script | `Agent_*.py` (eleven of the thirteen, spanning `research`, `backtest`, `portfolio` and `meta`; the other runtimes have no script of their own yet) | `Agent_Model_Builder.py`; `Agent_Model_Backtester.py` spans both |
 | Workers | 17 | 2 (`model_research`, `model_builder`), plus `feature_lab` on its own runtime |
@@ -62,7 +62,7 @@ Each `_agent_utils.py` names a registry once and gets that registry's tool
 schemas **and** its dispatch function together:
 
 ```python
-run_agent(..., registry="modeling")     # 38 tools, modeling_dispatch
+run_agent(..., registry="modeling")     # 39 tools, modeling_dispatch
 run_agent(..., registry="analysis")     # 232 tools, dispatch  (the default)
 ```
 

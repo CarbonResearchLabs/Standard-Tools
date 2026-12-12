@@ -246,6 +246,45 @@ def n_search_candidates(search_spec: Any) -> int:
     return int(size)
 
 
+def halving(search_spec: Any) -> bool:
+    """Successive halving: grid or random search with `early_pruning`."""
+    return search_spec.method != "tpe" and bool(
+        getattr(search_spec, "early_pruning", False)
+    )
+
+
+def n_search_fits(search_spec: Any, n_inner: int) -> int:
+    """
+    Candidate fits one search makes over `n_inner` inner folds. Under
+    successive halving the k-th fold scores ceil(N / 2^k) candidates
+    whatever they scored, so the count is exact before anything is fitted;
+    otherwise every candidate is fitted on every fold (for tpe, an upper
+    bound that pruning can only lower).
+    """
+    n = n_search_candidates(search_spec)
+    if not halving(search_spec):
+        return n * int(n_inner)
+    total = 0
+    for _ in range(int(n_inner)):
+        total += n
+        n = -(-n // 2)
+    return total
+
+
+def _halve(alive: List[int], per_candidate: List[List[Any]]) -> List[int]:
+    """The better half of `alive` by mean score over the folds scored so
+    far, ties to the earlier candidate; a candidate with no finite score
+    sorts last."""
+
+    def running(c: int) -> float:
+        finite = [s for s in per_candidate[c] if s is not None and np.isfinite(s)]
+        return float(np.mean(finite)) if finite else float("-inf")
+
+    keep = -(-len(alive) // 2)
+    ranked = sorted(alive, key=lambda c: (-running(c), c))
+    return sorted(ranked[:keep])
+
+
 def search_pool_workers(
     method: str, n_candidates: int, n_inner_folds: int, max_parallelism: int
 ) -> int:
@@ -625,7 +664,36 @@ def search_best_params(
         workers = search_pool_workers(
             search_spec.method, len(merged_candidates), n_folds, int(max_parallelism)
         )
-        if workers > 1:
+        if halving(search_spec):
+            # Successive halving: every candidate on the first inner fold,
+            # then the better half by running mean on the next, and so on.
+            # Fold by fold, so a fold's survivors are known before it runs;
+            # the pool, when there is one, scores a fold's survivors side
+            # by side after the first has fitted its preprocessing.
+            per_candidate = [[] for _ in merged_candidates]
+            alive = list(range(len(merged_candidates)))
+            for i in range(n_folds):
+                if i:
+                    alive = _halve(alive, per_candidate)
+                per_candidate[alive[0]].append(
+                    score_fold(merged_candidates[alive[0]], i)
+                )
+                rest = alive[1:]
+                if workers > 1 and rest:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        scores = list(
+                            pool.map(
+                                lambda c: score_fold(merged_candidates[c], i), rest
+                            )
+                        )
+                else:
+                    scores = [score_fold(merged_candidates[c], i) for c in rest]
+                for c, score in zip(rest, scores):
+                    per_candidate[c].append(score)
+            finished = set(alive)
+        elif workers > 1:
             # The first candidate runs alone, so each inner fold's
             # preprocessing is fitted once and cached before anything
             # reads it; every remaining (candidate, fold) pair is then
@@ -657,6 +725,9 @@ def search_best_params(
             _candidate(params, fold_scores, penalty)
             for params, fold_scores in zip(candidates, per_candidate)
         ]
+        if halving(search_spec):
+            for c, record in enumerate(results):
+                record["pruned"] = c not in finished
     _mark_frontier(results)
 
     scored = [r for r in results if np.isfinite(r["score"])]
@@ -667,7 +738,12 @@ def search_best_params(
             "reason": "no candidate could be scored on any inner fold",
             "candidates": results,
         }
-    best = max(scored, key=lambda r: r["score"])
+    # Under halving a pruned candidate's mean covers only the early folds it
+    # reached, which is not comparable with a survivor's; it cannot win.
+    finalists = (
+        [r for r in scored if not r["pruned"]] if halving(search_spec) else scored
+    ) or scored
+    best = max(finalists, key=lambda r: r["score"])
     report = {
         "searched": True,
         "method": search_spec.method,
@@ -702,7 +778,7 @@ def search_best_params(
             key=lambda r: (-r["score"] if np.isfinite(r["score"]) else float("inf")),
         ),
     }
-    if search_spec.method == "tpe":
+    if search_spec.method == "tpe" or halving(search_spec):
         report["n_trials_pruned"] = sum(1 for r in results if r.get("pruned"))
     return {**base_params, **best["params"]}, report
 

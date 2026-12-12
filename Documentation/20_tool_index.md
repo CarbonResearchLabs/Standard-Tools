@@ -34,7 +34,7 @@ scoping an MCP session -- see [18_mcp.md](18_mcp.md).
 Two tools (`run_backtest_optimization`, `scan_pairs`) are long-running and
 are served only with `--enable-long-running`. A default MCP session is also
 scoped to four categories rather than all of them, so it advertises 61 of the
-281 below; `--runtime all --enable-long-running` serves every one.
+282 below; `--runtime all --enable-long-running` serves every one.
 
 
 ## The runtimes
@@ -42,7 +42,7 @@ scoped to four categories rather than all of them, so it advertises 61 of the
 | Runtime | Tools | Schema cost | Categories | Deep documentation |
 |---|---:|---:|---|---|
 | `research` | 46 | 75 KB | `screener`, `analysis`, `quant_research` | [08_analysis.md](08_analysis.md), [23_inference.md](23_inference.md) |
-| `modeling` | 38 | 217 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
+| `modeling` | 39 | 221 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
 | `backtest` | 35 | 102 KB | `backtest_execution`, `backtest_validation`, `custom_signal` | [04_backtesting.md](04_backtesting.md), [24_overfitting.md](24_overfitting.md) |
 | `meta` | 25 | 25 KB | `discovery`, `provenance` | [27_meta.md](27_meta.md), [10_auditability.md](10_auditability.md) |
 | `portfolio` | 23 | 57 KB | `portfolio_risk` | [05_portfolio.md](05_portfolio.md) |
@@ -54,7 +54,7 @@ scoped to four categories rather than all of them, so it advertises 61 of the
 | `feature_lab` | 11 | 51 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
 | `allocation` | 10 | 43 KB | *(one surface)* | [31_allocation.md](31_allocation.md) |
 | `finance` | 9 | 23 KB | *(one surface)* | [32_finance.md](32_finance.md) |
-| **Total** | **281** | | | |
+| **Total** | **282** | | | |
 
 ---
 
@@ -622,6 +622,13 @@ Fit + walk-forward validate + register a model from a persisted dataset. Returns
 
 **Required:** `dataset_id`, `spec`  
 **Optional:** `target`
+
+#### `run_prequential_model`
+
+Run a model that learns as its labels close, on a built dataset. The dates are walked once in order, each date predicted by the model as it stands, then updated with every row whose label closed before the next date: no prediction ever comes from a model that has seen its own outcome. learner 'rls' (recursive least squares; params ridge, halflife in dates for forgetting) or 'sgd' (the sgd estimator's params, updated by partial_fit). Stateless preprocessing steps only. Publishes the predictions WITH their realized target: pass the ref to score_predictions (with the returned horizon) for the headline test, or to evaluate_predictions_portfolio. Not a registered model: there is no refit to deploy, and checkpoints carry each version's coefficients chained by hash. Walk-forward run_model_experiment remains the comparison: same dataset, same label.
+
+**Required:** `dataset_id`, `run_id`, `name`  
+**Optional:** `target`, `learner`, `params`, `preprocessing`, `checkpoint_every`
 
 #### `score_model`
 

@@ -1949,9 +1949,9 @@ class TestUserVisibleCountsAreReal:
 
         runtimes = _build()
         assert len(runtimes) == 13
-        assert sum(len(r.tool_names) for r in runtimes.values()) == 281
-        assert len(build_catalog()) == 281
-        # 281 minus the 38 modeling and 11 feature_lab tools, which are
+        assert sum(len(r.tool_names) for r in runtimes.values()) == 282
+        assert len(build_catalog()) == 282
+        # 282 minus the 39 modeling and 11 feature_lab tools, which are
         # deliberately outside the analysis facade.
         assert len(TOOL_CATEGORY) == 232
 
@@ -2101,12 +2101,16 @@ class TestTheDeployedModelIsFitLikeTheValidatedOne:
         UNWEIGHTED while the manifest recorded the weighted config."""
         import inspect
 
-        from standard_quant_tools.modeling import engine
+        from standard_quant_tools.modeling import refit
 
-        source = inspect.getsource(engine)
+        # The refit moved out of the engine into its own module, verbatim.
+        source = inspect.getsource(refit)
         # The weights are read off the refit's own sample index and handed
         # to the adapter; the line that passed None is gone.
-        assert "full_weights = _fold_sample_weights(model_spec, full_index)" in source
+        assert (
+            "full_weights = _engine._fold_sample_weights(model_spec, full_index)"
+            in source
+        )
         assert (
             "adapter.prepare(model_spec, full_index, full_X, full_y, full_weights)"
             in source

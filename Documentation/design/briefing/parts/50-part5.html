@@ -61,7 +61,7 @@ tool's own description or refusal.</p>
   <thead><tr><th>Limit</th><th>What it means in practice</th></tr></thead>
   <tbody>
     <tr><td class="strong">No option-chain data</td><td>The derivatives tools take quotes as arguments. Nothing in the library fetches a chain, and no description implies otherwise.</td></tr>
-    <tr><td class="strong">The whole surface does not fit a session</td><td>744 KB of schema is about 190,000 tokens. A client is served one runtime, by design; serving all thirteen is a diagnostic.</td></tr>
+    <tr><td class="strong">The whole surface does not fit a session</td><td>751 KB of schema is about 192,000 tokens. A client is served one runtime, by design; serving all thirteen is a diagnostic.</td></tr>
     <tr><td class="strong">An audit trail is not certification</td><td>It detects tampering; it does not prevent it, and it is not a regulatory attestation. <span class="mono">sqt keygen</span> is for local development; a real deployment signs through its own key service.</td></tr>
     <tr><td class="strong">In-sample is in-sample</td><td>An allocation's reported Sharpe, a factor model's fit and a full-refit model's scores are in-sample, and are labelled so. Out-of-sample figures come from the walk-forward tools.</td></tr>
     <tr><td class="strong">pandas is required</td><td>Polars interop covers a growing subset of functions; pandas stays the default and required backend.</td></tr>

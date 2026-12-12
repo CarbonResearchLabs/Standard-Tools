@@ -29,7 +29,7 @@ tool #233 would make the ambiguity problem worse, not better.
 
 So `standard_quant_tools.modeling` is a **second registry**:
 `modeling.agent.get_modeling_tools()` / `modeling.agent.modeling_dispatch()`,
-with exactly 38 tools, never merged into `agent.get_agent_tools()` /
+with exactly 39 tools, never merged into `agent.get_agent_tools()` /
 `agent.TOOL_CATEGORY`. It reuses this codebase's existing indicator/analysis
 math, the Parquet artifact store (`backtest.artifacts`), and the audit
 pipeline (`audit.dispatch._run_and_record`) — the shared deterministic
@@ -41,7 +41,7 @@ core stays one thing; only the agent-facing vocabulary is separate.
            ┌──────────────┴──────────────┐
            │                              │
      agent.get_agent_tools()      modeling.agent.get_modeling_tools()
-    (232 tools, 11 runtimes)     (38 tools, one pipeline)
+    (232 tools, 11 runtimes)     (39 tools, one pipeline)
            │                              │
            └──────────────┬───────────────┘
                           │
@@ -51,7 +51,7 @@ core stays one thing; only the agent-facing vocabulary is separate.
 
 ---
 
-## The 38 modeling tools
+## The 39 modeling tools
 
 The runtime is one ordered pipeline: **describe → build → check → fit →
 inspect → score**. The table follows that order rather than alphabetical,
@@ -89,6 +89,7 @@ because the order is the point.
 | `score_predictions` | a predictions reference → accuracy metrics, cross-sectional IC and ICIR, a predict-the-mean baseline, `beats_null` and a `headline` block (the test a run makes of its own headline, on these predictions: the mean per-date rank IC against zero by a t over its long-run variance from the series' lowest cosine frequencies, min(⌊0.4 n^(2/3)⌋, ⌊n / (3 × `horizon`)⌋) of them for n dates, read against Student's t with as many degrees of freedom, or an AUC or concordance against 0.5), `prediction_turnover` (the bridge between an IC and a net-of-cost P&L), and an effective sample size adjusted for overlapping forward returns and for outcomes that move together across entities, with the two bounds it lies between. `beats_baseline` compares r2 with the constant, which on a ranked label judges the predictions' scale and not their order: read `beats_null` for the headline. Pass `train_mean`: without it the baseline is the TEST set's own mean, whose R2 is zero by construction — an oracle no forecaster could have met. A `train_mean` off the outcomes' scale (one whose baseline error is past the float range) is refused by name rather than scored as an infinite baseline |
 | `evaluate_model_portfolio` | `model_id` + `PredictionTransformSpec` + `PortfolioSimSpec` → OOS predictions turned into target weights and simulated as one shared-cash account, returning Sharpe/drawdown/turnover/exposure plus a persisted weights artifact |
 | `evaluate_predictions_portfolio` | a predictions reference (an ensemble, an external alpha, a scored run) + `task` + the same `PredictionTransformSpec` and `PortfolioSimSpec` → the same simulation as `evaluate_model_portfolio`, inheriting interval, provider, calendar and window from a `dataset_id` or taking them explicitly. Provenance names the reference and its producer, not a model id, and says so |
+| `run_prequential_model` | `dataset_id` + `learner` (`rls` or `sgd`) → a model that learns as its labels close: each date predicted by the model as it stands, then updated with every row whose label closed before the next date, so no prediction comes from a model that has seen its own outcome. Publishes the predictions with their realized target (for `score_predictions`, with the returned `horizon`, or `evaluate_predictions_portfolio`) and a hash-chained checkpoint every `checkpoint_every` dates carrying the coefficients. Stateless preprocessing only. See [Learning as the labels close](#learning-as-the-labels-close) |
 | `score_prediction_intervals` | a predictions reference carrying quantile or `lower`/`upper` columns → whether the intervals cover: pinball loss per quantile, the crossing rate, and coverage against the nominal level, pooled or `by` date or entity, because a band that covered 97% in calm and 62% in a selloff is one pooled number away from looking fine. These metrics used to run inside the engine's fold loop and be averaged into one number |
 | `compare_signals` | three modes: two prediction references (`paired`, a circular block bootstrap on the per-date IC difference, its draws widened by sqrt(n / (n - block)) and the result's `bootstrap_scheme` and `bootstrap_scale` saying so), two per-date IC series (`ic_series`, with the headline's long-run variance beside the naive one — its lowest cosine frequencies for the dates and `horizon` — unless `hac_lag` names a Newey-West lag), or a set of p-values from anywhere (`adjust`, under Holm, Bonferroni or Benjamini-Hochberg). Always says that this controls the error of THESE tests and not for the candidates having been selected on the same sample, which is `run_reality_check`'s job |
 | `predict_survival_curve` | `model_id` + `as_of` + `universe` (+ `times`) → the survival curve a survival model learned, per entity, and the horizon at which it crosses one half, under every gate `score_model` enforces. The experiment kept the integrated Brier score and discarded the matrix; `score_model` returns the risk. Honest that the level is the baseline's and that a median past the grid is unknown, not never |
@@ -493,6 +494,14 @@ to be a table here, and the table said 21 entries when the registry held
   HAC t 2.94, and LightGBM 0.039, t 2.63, where `risk.realized_volatility`
   alone had t 1.43 and the ten-feature model none; eight specifications
   were compared to find that, so it is a lead, not a finding.
+
+  **No asymmetric GARCH.** A GJR term lets a negative shock raise
+  variance more than a positive one, and on equities its fitted asymmetry
+  is usually positive. Here the median was 0.066 across 29 Databento names
+  refitted monthly on 504 days. Out of sample it still forecast worse:
+  over 39,585 one-step forecasts its QLIKE was 0.0073 above GARCH(1,1)'s
+  (block t +2.34). The extra parameter fits the window's leverage effect
+  and pays for it out of sample, so `analysis.garch` stays symmetric.
 - `risk.kalman_beta` is the beta of the entity's log returns on the
   benchmark's as `analysis.cointegration`'s Kalman filter tracks it (the
   filter `kalman_hedge_ratio` runs, a random-walk slope drifting at
@@ -1709,11 +1718,87 @@ purge fails `test_stacked_estimator.py`.
   the 29 Databento names, gated on `risk.hmm_stress_probability`, ridge and
   LightGBM stacked to a rank IC of 0.031 (t 1.89) against the plain
   stack's 0.011, ridge carrying the calm regime and nothing the stressed
-  one; below the null's bar all the same.
+  one; below the null's bar all the same. This is also why there is no
+  Markov-switching regression. Regime-dependent alpha is what it would
+  add, and a stack gated on the HMM's filtered stress probability is
+  exactly that: each regime's weights fitted on out-of-sample predictions,
+  with a filtered probability that cannot read ahead. A Markov-switching
+  fit would also need its own smoothing kept out of the features.
 - `build_model_ensemble(method='stacked')` is the other stack: it weights
   models already registered, walk-forward over their out-of-sample
   predictions, and publishes a series rather than a model `score_model`
   can deploy.
+
+### Learning as the labels close
+
+`run_prequential_model` is a second way to run a model on a dataset,
+beside walk-forward. It is not a fold scheme. The dates are walked once,
+in order, and on each date:
+
+1. every row whose label closed BEFORE the date (`label_end_date` < date)
+   is learned from, oldest label first;
+2. the date's rows are predicted by the model as it then stands;
+3. those rows wait until their own labels close.
+
+No prediction comes from a model that has seen its own outcome or any
+label still open when it was made. That is walk-forward's purge, kept row
+by row. A test rewrites every label still open at a date and requires that
+date's predictions, and all earlier ones, unchanged; a learner that read
+labels closing *on* the date fails it.
+
+`estimators/online.py` keeps `partial_fit` out of walk-forward for the
+reason this mode exists: a model warm-started across folds carries rows
+inside the next fold's purge. Here there are no folds to carry them into.
+
+The two learners:
+
+- **`rls`**: recursive least squares, a Kalman filter on a linear model's
+  coefficients. `ridge` is the prior precision (default 1). With no
+  `halflife`, every date's model is exactly the ridge regression of every
+  label closed so far, intercept included, and a test solves that
+  regression directly and matches it to 1e-8. With a `halflife` in dates,
+  older rows' information halves every `halflife` dates. On a planted slope
+  that flips sign halfway, a 10-date half-life reaches a correlation above
+  0.6 after the flip where the unforgetting learner cannot.
+- **`sgd`**: the registered `sgd` regressor, its parameters checked as
+  that estimator's, updated by `partial_fit` on each date's newly closed
+  rows.
+
+Preprocessing is stateless steps only (`cross_sectional_rank`,
+`cross_sectional_standardize`, `group_demean`, `residualize`,
+`missing_indicator`). A fitted step would need a streaming state of its
+own, and one is refused by name. A learner predicts nothing until it has
+learned from ten rows per coefficient.
+
+The predictions are published WITH their realized target, so
+`score_predictions` (given the returned `horizon`) and
+`evaluate_predictions_portfolio` read the reference as it stands. It is
+not a registered model, since there is no refit to deploy. Instead every
+`checkpoint_every` dates (21), and at the end, a checkpoint records:
+
+- the date and the rows learned from so far;
+- the latest label end among them;
+- the coefficients, intercept first;
+- a hash chained to the previous checkpoint's, so a version names the one
+  it grew from.
+
+Measured on 29 Databento Nasdaq names over 2018-2025, with five features
+cross-sectionally standardized and a 5-day label, each run scored by
+`score_predictions`:
+
+| model | rank IC | HAC t | time |
+|---|---|---|---|
+| walk-forward ridge (504-day window, 63-day folds) | +0.0012 | +0.07 | -- |
+| `rls`, nothing forgotten | +0.0013 | +0.10 | 0.7 s |
+| `rls`, half-life 126 dates | +0.0029 | +0.21 | 0.7 s |
+| `rls`, half-life 21 dates | -0.0101 | -0.90 | 0.8 s |
+| `sgd`, constant step | -0.0065 | -0.46 | 1.1 s |
+
+The unforgetting learner agrees with walk-forward ridge, as the arithmetic
+says it should. It predicts from 2018-09 rather than 2020-09, because it
+needs no training window, so its dates are not the same ones. None beat
+the null on this feature set. The mode is worth having for a relationship
+that drifts and for the lineage, not for an edge this data showed.
 
 ### The two optional boosters, and why they are worth installing
 
@@ -2848,6 +2933,33 @@ visible, and it is made inside the inner folds, where choosing cannot
 touch the outer test rows. Planted: a candidate exact on one inner fold
 and noise on three against one a fifth-right on all four; at penalty zero
 the first wins, at one the second.
+
+### Successive halving
+
+`early_pruning=True` under `grid` or `random` scores every candidate on
+the first inner fold. On each fold after that it scores only the better
+half by running mean, rounded up, so N candidates over four inner folds
+cost N + ⌈N/2⌉ + ⌈N/4⌉ + ⌈N/8⌉ fits instead of 4N. Eight candidates cost
+15 instead of 32.
+
+- **Counted exactly.** The number scored on each fold does not depend on
+  what they scored, so the plan and the budget count the exact fits
+  before anything runs. A grid twice the size costs fewer than twice the
+  fits.
+- **Chosen among finalists.** The winner comes from the candidates that
+  reached the last fold. A pruned candidate's mean covers only the early
+  folds, so it is not comparable with a finalist's, and it cannot win even
+  when that mean is higher. That happens when the finalist did worse
+  later, and the test plants exactly that case.
+- **Reported.** Every candidate carries `pruned`, and the report gives
+  `n_trials_pruned`.
+- **Where it pays.** The inner folds are expanding, so the first is the
+  cheapest; the weak candidates drop out before the expensive folds. It is
+  a fit-count saving for a monotone-ish grid. A candidate that only shows
+  its value on the later folds can be cut early, which is the price of the
+  saving.
+
+Under `tpe` the same field is optuna's median pruner, as above.
 
 ---
 

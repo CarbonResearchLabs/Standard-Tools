@@ -1452,11 +1452,14 @@ class SearchSpec(BaseModel):
     )
     early_pruning: bool = Field(
         False,
-        description="tpe only: stop a trial after an inner fold when its "
-        "running mean is below the median of the completed trials at the "
-        "same fold (optuna's MedianPruner, after three complete trials). "
-        "Fewer fits; a pruned trial keeps the score it had and is reported "
-        "as pruned.",
+        description="Fewer fits. tpe: stop a trial after an inner fold when "
+        "its running mean is below the median of the completed trials at the "
+        "same fold (optuna's MedianPruner, after three complete trials); a "
+        "pruned trial keeps the score it had. grid and random: successive "
+        "halving -- every candidate on the first inner fold, then only the "
+        "better half by running mean on each next one, the winner chosen "
+        "among those that reached the last; the plan counts the exact fits. "
+        "Pruned candidates are reported as pruned.",
     )
     inner_splits: int = Field(
         3, ge=2, description="Inner walk-forward folds used to score a candidate."
@@ -1551,11 +1554,6 @@ class SearchSpec(BaseModel):
             raise ValueError(
                 f"max_trials={self.max_trials} is read by method='tpe' only; "
                 f"method={self.method!r} does not use it."
-            )
-        if self.early_pruning:
-            raise ValueError(
-                f"early_pruning is read by method='tpe' only; method="
-                f"{self.method!r} does not use it."
             )
         return self
 
