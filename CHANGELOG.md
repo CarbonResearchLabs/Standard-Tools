@@ -1,5 +1,69 @@
 # Changelog
 
+## The reality check, the price factors and the GARCH fit run natively, and a profiled pass makes the slowest research paths 3–250× faster
+
+- **Three new native kernels.**
+  - `reality_check_draws`: the Hansen SPA and White bootstraps. 15× on 500
+    candidates × 2,500 days with 2,000 draws (7.4× on one thread). The same
+    draws, so every p-value is unchanged to the bit.
+  - Four rolling price-factor kernels for `compute_price_factors`: 21× on
+    500 names × 1,500 bars, bit-identical.
+  - `garch11_fit`: a port of SciPy's L-BFGS-B from the same three starts,
+    then Newton steps with the exact Hessian. It is 5–19× faster, and across
+    1,884 series it never ended less likely than SciPy's fit. Where they
+    differ, SciPy had stopped early, and the native fit is 0.9 to 35 nats
+    more likely.
+- **The GARCH volatility feature skips what it never reads.**
+  `garch_volatility_forecast(residual_diagnostics=False)` leaves out the
+  residual tests, and the rolling GARCH filter asks for that. The feature
+  now takes half the time, with the same output: about 13× with the native
+  fit.
+- **Existing kernels reach more callers.**
+  - `pairwise_correlation_summary` and the network features use the HRP
+    Pearson kernel (100× at 500 assets).
+  - `combine_scores`, the factor evaluation and the score normalizer rank
+    through `rank_by_date`.
+  - Permutation importance and the circular-shift null score through the
+    correlation kernel directly.
+- **Numpy and algorithmic rewrites.**
+  - Concordance by merge tree: a survival run takes 3.9 s, down from 20.8 s.
+  - The online model in information form: 19×. It differs at round-off, so
+    its state hash changes.
+  - Risk parity is a Newton solve on Spinu's convex form. On a 500-asset
+    factor covariance it converges in 8 steps and 18 ms, where it used to
+    stop at 5,000 iterations after 4.5 s without converging.
+  - Point-in-time fundamentals walk plain lists: 7–70×.
+  - Also faster: Kyle and Roll windows, the historical VaR series, VPIN,
+    Baum-Welch, relative strength, the grid backtest's indicator cache, the
+    block bootstrap, the futures hedge backtest, the audit hashing fast
+    paths and the data-quality checks.
+  - Hashes are byte-identical wherever the arithmetic is.
+- **The Donchian and VWAP state machines are branch-free.** They no longer
+  call into the C runtime per bar. At 200,000 bars they tie numba, and the
+  VWAP loop beats it. At grid sizes they are still half numba's speed, so
+  a process that has compiled numba keeps using it.
+- **Fixed on the way.**
+  - A correlation over a constant cross-section is exactly 0.0, as
+    documented. It used to be a rounding residue of about 1e-16 when 1/n is
+    inexact.
+  - The panel kernels sum in numpy's own pairwise order, the remainder
+    included.
+  - An undated filing no longer crashes `revenue_growth_yoy`'s pairing.
+  - Kyle lambda reports windows with an undefined slope (`n_undefined`)
+    instead of leaking them into the summary, and refuses a window of one
+    or less.
+  - A constant date z-scores to NaN, not −0.98. A constant score's Pearson
+    IC and Fama-MacBeth's "collinear" label are correct.
+  - Equal infinite risks tie in the concordance. Unscored rows no longer
+    move the ranks in the realized IC.
+  - A frame with a repeated column is refused.
+  - NDCG breaks score ties in row order, where the order used to vary by
+    CPU.
+  - A merge-conflict copy of the allocation runtime's module, shipped in
+    the package by mistake, is removed.
+- Tables, and the honest misses, are in
+  [Documentation/16_performance.md](Documentation/16_performance.md).
+
 ## An estimator that cannot fit through a missing value says which step made it and how to fix it, and the example agents describe the registries as they are
 
 - **A NaN from a preprocessing step is refused by name.**

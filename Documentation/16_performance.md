@@ -67,7 +67,8 @@ the size named:
 | `binomial_lattice` (American put) | **28×** at 200 steps (1.13ms → 0.04ms), **7.2×** at 2,000 (17.8ms → 2.5ms) | — | Against the numpy loop of one expression per level; 26.5× (726 → 27 ms) on 476 contracts at 256 steps priced one call each. Bit for bit on x86. At 5,000 steps 1.5× only: 2.6% of the nodes are subnormal (below 2.2e-308, far out of the money) and both paths spend most of their time on them. |
 | `regime_em_step` (`detect_regimes`, 100 EM iterations) | **3.6–4.6×** (2,000–5,000 returns, 2–4 regimes: 21.5–57.6ms → 4.8–16.1ms) | — | numpy's `exp` stays numpy's (its own SIMD routine on some x86 machines, the C library's elsewhere) and is now the larger part of a step; the kernel does the rest of the step and the convergence test in numpy's summation order, bit for bit. The regime tool with prices from the disk cache: 2.7–3.7×. |
 | `garch11_variance_recursion` (n = 2 000, warm steady-state) | **0.8×** (10.8ms → 12.9ms, i.e. slightly *slower*) | 219ms → 4.8ms first call | The whole point of this port is the cold-start column, not this one — see below. |
-| `kalman_filter_*`, `donchian_state_machine`, `vwap_reversion_state_machine` | not separately re-measured | same cold-start pattern as GARCH/ADX above | |
+| `kalman_filter_*` | not separately re-measured | same cold-start pattern as GARCH/ADX above | |
+| `donchian_state_machine`, `vwap_reversion_state_machine` (raw kernel) | **0.5×** at 2,500 bars; tied to **1.8×** at 200,000 | same cold-start pattern | Branch-free since 2026-12-14; see the sixth finding below. |
 
 ¹ **This is C++ vs. numba, not C++ vs. interpreted Python** — numba is fully functional on this dev machine (NumPy 2.0.2), so the "Python fallback" path for RSI/ADX/PSAR/GARCH/Kalman/signal-state-machines actually means *numba-JIT-compiled*, already close to C speed once warm. On a machine where numba is broken or unavailable (e.g. NumPy 2.4+, which is what originally motivated porting RSI/ADX/PSAR to C++ in the first place), the true comparison is C++ vs. an *interpreted* Python loop, which would show much larger gains than this table — those older, unmeasured "10–30×"-style estimates are directionally right for that scenario, just not what this table reports. Hurst and cointegration have no numba path at all, so their numbers above are already the "real" comparison either way.
 
@@ -178,6 +179,58 @@ runs at 1.19–1.45× of numba from 200k to 2M bars where it ran at
 0.82–0.92×, with the previous build's bits. The numba fallback pays for
 its new gap test: 0.83× its previous speed at 2k bars, 0.93× at 200k and
 0.99× at 2M.
+
+**A scan for what native code could still do (2026-12-14).** Every hot
+path was profiled at the size an agent calls it with. Each proposal was
+then re-measured by a second pass that tried to refute it, and only
+proposals that survived were built. Three needed new C++. Many more needed
+only an existing kernel wired in, or a numpy or algorithmic rewrite. Each
+figure is the public call before and after, on the same machine. Several
+were run while other work loaded it, so the ratios, from interleaved runs,
+are the figures to rely on.
+
+| Call | Size | Before → after | Change |
+|---|---|---|---|
+| `reality_check`, Hansen SPA (`reality_check_draws`) | 500 candidates × 2,500 days, 2,000 draws | 2,839 → 191 ms (384 ms on one thread) | **15×** (7.4× serial). Same draws, every p-value to the bit |
+| `compute_price_factors`, all six (four rolling kernels) | 500 names × 1,500 bars | 10,606 → 494 ms (1,826 ms on one thread) | **21×** (5.8× serial). Bit-identical |
+| `garch11_fit`: GARCH(1,1) fit | 500 returns | 8.63 → 0.45 ms | **19×**. At 2,520 returns, 5.1× |
+| `risk.garch_volatility` feature | 2,520 bars | 1,228 → 247 ms with the native fit; 164–173 → 91–93 ms more with the residual tests skipped | **about 13×** combined, same output |
+| `forecast_var_series`, filtered historical | 5,000 returns, window 500, refit every 20 | 4,195 → 1,483 ms | **2.8×** |
+| Survival experiment (concordance by merge tree) | 146,800 rows | 20.8 → 3.9 s | **5.3×**. `score_predictions` on 20,000 survival rows: 4,815 → 106 ms |
+| `run_prequential` (information-form RLS) | 146,800 rows | 2,757 → 145 ms | **19×**. Round-off only (6e-12), so its state hash changes |
+| `pairwise_correlation_summary` (the HRP Pearson kernel) | 500 assets × 2,520 days | 4,133 → 41 ms | **100×** |
+| `risk_parity` (Newton on Spinu's convex form) | 500 assets, factor-model covariance | 4.5 s, not converged after 5,000 iterations → 18 ms in 8 steps | **250×**. On positive correlations it is 14 → 12.7 ms at 500 assets and 1.5–1.9 → 0.43 ms at 100 |
+| Point-in-time fundamental features | 32,951 filings, 500 entities | `revenue_growth_yoy` 21.8 → 0.31 s; `roa_ttm` 9.4 → 0.94 s | **7–70×**, bit-identical |
+| `network.avg_correlation` / `network.mst_degree` | 1,000 names × 2,520 bars | 12.8 → 2.2 s / 16.7 → 3.3 s | **5–6×**. pandas' `nancorr` to the bit, and a compiled Prim |
+| `risk.hmm_stress_probability` | 2,520 bars | 648 → 186 ms | **3.5×**, bit-identical |
+| `permutation_test_ic`, circular shift, 200 draws | 200,000 rows | 3,867 → 1,440 ms | **2.7×**, same draws |
+| `relative_strength` | 2,500 dates × 1,000 names | 8.8 → 1.9 s | **4.6×** |
+| `combine_scores`, rank | 2,500 dates × 1,000 names × 3 scores | 5.2 → 1.06 s | **4.9×** |
+| `estimate_covariance` through its audited tool | 200 assets | 363 → 152 ms | **2.4×**. Hashes byte-identical |
+
+Smaller wins, all bit-identical unless noted:
+- rolling Kyle lambda and Roll spread by closed-form windows, about 100× at 20,000 bars;
+- the historical VaR series, about 75×;
+- VPIN's volume buckets, 6×;
+- the parameter-grid backtest's shared indicator cache, 3–6×;
+- the block-bootstrap Sharpe draws, 3–11×;
+- the futures hedge backtest, about 3×.
+
+**A sixth honest finding: the branch-free state machines still trail warm
+numba at grid sizes.** The Donchian and VWAP-reversion loops were rewritten
+under the fourth finding's rules: masks instead of if/else, and the IEEE
+self-compare instead of `std::isnan`. At 200,000 bars they now tie numba
+(Donchian 635 against 609 µs), and the VWAP loop is faster (605 against
+1,097 µs). At 2,500 bars they are still about half numba's speed (6.9
+against 3.6 µs). About 1 µs of that is the binding's argument handling,
+which numba's in-process call does not pay. So the dispatch is unchanged:
+the native kernel serves a cold process, and numba serves a process that
+has already compiled it.
+
+**Not done.** The delta-hedge backtest's `np.exp` was left alone. numpy's
+SIMD `exp` on AVX-512 machines differs in the last bit from the C library's,
+so a swap would change seeded outputs on CI that do not change here. It
+would need its own small native kernel.
 
 Raw C++-only (no Python involved) numbers from `tests/cpp/bench_hurst.cpp` and `tests/cpp/bench_backtest.cpp`, run via `ctest`:
 
