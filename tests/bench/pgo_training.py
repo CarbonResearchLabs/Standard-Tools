@@ -184,6 +184,16 @@ def regression_and_series(c, rng):
         c.garch11_variance_recursion(sq, *params)
         c.garch11_neg_loglik(sq, *params, True)
         c.garch11_neg_loglik_grad(sq, *params, True)
+    z2 = sq / sq.mean()
+    c.garch11_fit(
+        z2,
+        np.array([[0.05, 0.05, 0.9], [0.1, 0.1, 0.8], [0.2, 0.2, 0.6]]),
+        np.array([1e-12, 1e-8, 1e-8]),
+        np.array([np.inf, 1 - 1e-8, 1 - 1e-8]),
+        1e-12,
+        1e-8,
+        2000,
+    )
     # the CUSUM scan of an AR(1) null, at the shapes liquidity_events and
     # the basis detector run it: 200 paths, reference window 30%
     for n in (120, 2_105):

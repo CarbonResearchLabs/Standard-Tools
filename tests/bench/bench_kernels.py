@@ -260,6 +260,22 @@ case(
         )
     )(),
 )
+case(
+    "garch",
+    "garch11_fit(3 starts)",
+    [504, 2_520, 20_000],
+    lambda n: (
+        lambda z=RNG.normal(0, 1, n) ** 2: lambda: c.garch11_fit(
+            z / z.mean(),
+            np.array([[0.05, 0.05, 0.9], [0.1, 0.1, 0.8], [0.2, 0.2, 0.6]]),
+            np.array([1e-12, 1e-8, 1e-8]),
+            np.array([np.inf, 1 - 1e-8, 1 - 1e-8]),
+            1e-12,
+            1e-8,
+            2000,
+        )
+    )(),
+)
 
 
 def main():

@@ -56,6 +56,11 @@ _BINDINGS_WITH_FIRST_ARG_BAD = [
     ("engle_granger", (_BAD_2D, _GOOD_1D, -1, True)),
     ("simulate_forward_paths", (_BAD_2D, 5, 10, 5, 10_000.0, 1)),
     ("garch11_variance_recursion", (_BAD_2D, 1e-6, 0.05, 0.9)),
+    ("garch11_neg_loglik_grad_hess", (_BAD_2D, 1e-6, 0.05, 0.9)),
+    (
+        "garch11_fit",
+        (_BAD_2D, np.ones((1, 3)), np.zeros(3), np.ones(3), 1e-12, 1e-8, 10),
+    ),
     ("kalman_filter_1state", (_BAD_2D, _GOOD_1D, 1e-4, 1e-3)),
     ("kalman_filter_2state", (_BAD_2D, _GOOD_1D, 1e-4, 1e-3)),
     ("donchian_state_machine", (_BAD_2D, _GOOD_1D, _GOOD_1D)),

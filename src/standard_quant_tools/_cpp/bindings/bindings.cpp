@@ -20,6 +20,7 @@
 #include "sqt/rolling_regression.hpp"
 #include "sqt/monte_carlo.hpp"
 #include "sqt/garch.hpp"
+#include "sqt/garch_fit.hpp"
 #include "sqt/signal_state_machines.hpp"
 #include "sqt/numerics.hpp"
 #include "sqt/options.hpp"
@@ -1974,6 +1975,107 @@ PYBIND11_MODULE(_sqt_core, m) {
         "iteration, not two.\n\n"
         "Returns a tuple (nll: float, grad: 1-D float64 array of length 3\n"
         "[d/domega, d/dalpha, d/dbeta]).");
+
+    // ── GARCH(1,1) maximum-likelihood fit ─────────────────────────────────────
+
+    m.def(
+        "garch11_neg_loglik_grad_hess",
+        [](Array1D resid_sq, double omega, double alpha, double beta) -> py::tuple {
+            require_1d(resid_sq, "resid_sq");
+            const double* resid_sq_ptr = resid_sq.data();
+            const auto    n            = static_cast<std::size_t>(resid_sq.size());
+            double nll;
+            py::array_t<double> grad_out(3);
+            py::array_t<double> hess_out({py::ssize_t{3}, py::ssize_t{3}});
+            double* grad_ptr = grad_out.mutable_data();
+            double* hess_ptr = hess_out.mutable_data();
+            {
+                py::gil_scoped_release release;
+                nll = sqt::garch11_neg_loglik_grad_hess(
+                    resid_sq_ptr, n, omega, alpha, beta, grad_ptr, hess_ptr);
+            }
+            return py::make_tuple(nll, grad_out, hess_out);
+        },
+        py::arg("resid_sq"),
+        py::arg("omega"),
+        py::arg("alpha"),
+        py::arg("beta"),
+        "GARCH(1,1) penalized negative log-likelihood, its gradient and its\n"
+        "Hessian in (omega, alpha, beta), in one pass. The value and gradient\n"
+        "are garch11_neg_loglik_grad(..., penalize=True)'s to the bit.\n\n"
+        "Returns a tuple (nll: float, grad: float64[3], hess: float64[3, 3]).");
+
+    m.def(
+        "garch11_fit",
+        [](Array1D resid_sq,
+           py::array_t<double, py::array::c_style | py::array::forcecast> starts,
+           Array1D lower, Array1D upper,
+           double ftol, double gtol, int maxiter) -> py::dict
+        {
+            require_1d(resid_sq, "resid_sq");
+            require_1d(lower, "lower");
+            require_1d(upper, "upper");
+            if (starts.ndim() != 2 || starts.shape(1) != 3)
+                throw std::invalid_argument("starts must be a (k, 3) array");
+            if (lower.size() != 3 || upper.size() != 3)
+                throw std::invalid_argument("lower and upper must have 3 values each");
+            if (maxiter < 0)
+                throw std::invalid_argument("maxiter must be >= 0");
+            const double* resid_sq_ptr = resid_sq.data();
+            const auto    n            = static_cast<std::size_t>(resid_sq.size());
+            for (std::size_t i = 0; i < n; ++i)
+                if (!sqt::numerics::is_finite(resid_sq_ptr[i]))
+                    throw std::invalid_argument("resid_sq must be finite");
+            const double* starts_ptr = starts.data();
+            const auto    n_starts   = static_cast<std::size_t>(starts.shape(0));
+            const double* lower_ptr  = lower.data();
+            const double* upper_ptr  = upper.data();
+            sqt::Garch11FitResult r;
+            {
+                py::gil_scoped_release release;
+                r = sqt::garch11_fit(resid_sq_ptr, n, starts_ptr, n_starts,
+                                     lower_ptr, upper_ptr, ftol, gtol, maxiter);
+            }
+            py::array_t<double> x_out(3);
+            py::array_t<double> grad_out(3);
+            std::copy(r.x, r.x + 3, x_out.mutable_data());
+            std::copy(r.grad, r.grad + 3, grad_out.mutable_data());
+            const char* message = "ABNORMAL: no step along the search path decreased the objective";
+            if (r.status == sqt::Garch11FitStatus::iteration_limit)
+                message = "STOP: TOTAL NO. OF ITERATIONS REACHED LIMIT";
+            else if (r.stop == sqt::Garch11FitStop::gradient)
+                message = "CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL";
+            else if (r.stop == sqt::Garch11FitStop::rel_reduction)
+                message = "CONVERGENCE: RELATIVE REDUCTION OF F <= FTOL";
+            py::dict out;
+            out["x"]       = x_out;
+            out["fun"]     = r.fun;
+            out["jac"]     = grad_out;
+            out["status"]  = static_cast<int>(r.status);
+            out["success"] = r.status == sqt::Garch11FitStatus::converged;
+            out["message"] = message;
+            out["nit"]     = r.nit;
+            out["nfev"]    = r.nfev;
+            out["start"]   = r.start;
+            return out;
+        },
+        py::arg("resid_sq"),
+        py::arg("starts"),
+        py::arg("lower"),
+        py::arg("upper"),
+        py::arg("ftol"),
+        py::arg("gtol"),
+        py::arg("maxiter"),
+        "GARCH(1,1) maximum likelihood on resid_sq from every row of starts\n"
+        "(k, 3), on the box [lower, upper] (upper may be inf), with the soft\n"
+        "stationarity penalty of garch11_neg_loglik: from each start\n"
+        "L-BFGS-B 3.0 with SciPy's defaults, then projected Newton with the\n"
+        "exact Hessian from where it stopped. The start with the lowest\n"
+        "objective wins, the first on a tie.\n\n"
+        "Returns a dict: x, fun, jac (the gradient at x), status (0 converged,\n"
+        "1 iteration limit, 2 line search found no decrease), success,\n"
+        "message, nit (iterations of the winning start), nfev (evaluations\n"
+        "over every start) and start (the winning row).");
 
     // ── Kalman filters (time-varying hedge ratio) ─────────────────────────────
 

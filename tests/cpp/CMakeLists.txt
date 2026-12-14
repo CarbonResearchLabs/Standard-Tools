@@ -81,6 +81,7 @@ sqt_kernel_library(sqt_backtest_impl ON backtest.cpp)
 # simulate_forward_paths runs each path in parallel.
 sqt_kernel_library(sqt_monte_carlo_impl ON monte_carlo.cpp)
 sqt_kernel_library(sqt_garch_impl OFF garch.cpp)
+sqt_kernel_library(sqt_garch_fit_impl OFF garch_fit.cpp garch.cpp)
 sqt_kernel_library(sqt_signals_impl OFF signal_state_machines.cpp)
 sqt_kernel_library(sqt_rolling_regression_impl OFF
     rolling_regression.cpp isa_dispatch.cpp rolling_beta_avx2.cpp)
@@ -145,6 +146,9 @@ add_test(NAME cpp_monte_carlo COMMAND test_monte_carlo)
 
 sqt_cpp_test(test_garch sqt_garch_impl)
 add_test(NAME cpp_garch COMMAND test_garch)
+
+sqt_cpp_test(test_garch_fit sqt_garch_fit_impl)
+add_test(NAME cpp_garch_fit COMMAND test_garch_fit)
 
 sqt_cpp_test(test_signals sqt_signals_impl)
 add_test(NAME cpp_signals COMMAND test_signals)

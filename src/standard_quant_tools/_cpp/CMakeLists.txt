@@ -15,6 +15,7 @@ set(SQT_SOURCES
     src/rolling_regression.cpp
     src/monte_carlo.cpp
     src/garch.cpp
+    src/garch_fit.cpp
     src/signal_state_machines.cpp
     src/isa_dispatch.cpp
     src/rolling_beta_avx2.cpp

@@ -17,14 +17,16 @@ The variance recursion is inherently sequential (sigma2[t] depends on
 sigma2[t-1]) and can't be vectorized across time in plain numpy; it's
 numba-@njit'd instead, the same tool this codebase already uses for
 strategies.py's state-machine loops — no native build step required, unlike
-the optional C++ extension. Fitting (MLE via scipy.optimize, from three
-starting points on returns rescaled to unit mean square) makes a few
-hundred O(n) passes of that recursion; two million bars fit in about a
-second with the C++ kernel.
+the optional C++ extension. Fitting (MLE from three starting points on
+returns rescaled to unit mean square) runs in one native call when the
+extension is built -- SciPy's L-BFGS-B algorithm, then Newton with the
+exact Hessian -- and through scipy.optimize's L-BFGS-B otherwise; either
+makes a few hundred O(n) passes of that recursion.
 """
 
 import logging
 import math
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -90,6 +92,9 @@ _PARAM_NAMES = ("omega", "alpha", "beta")
 _STARTS = ((0.05, 0.90), (0.10, 0.80), (0.20, 0.60))
 
 _BOUNDS = ((1e-12, None), (1e-8, 1.0 - 1e-8), (1e-8, 1.0 - 1e-8))
+#: The same bounds as arrays for the native fit, an absent bound infinite.
+_LOWER = np.array([-np.inf if lo is None else lo for lo, _ in _BOUNDS])
+_UPPER = np.array([np.inf if hi is None else hi for _, hi in _BOUNDS])
 
 #: Tight enough that the stop is decided by the gradient, not by a relative
 #: change in the objective that a flat ridge satisfies early.
@@ -160,13 +165,10 @@ def _garch11_neg_loglik(
     GARCH(1,1) negative log-likelihood -- dispatches to the compiled C++
     kernel when `_sqt_core` is built, otherwise falls back to the numba
     variance recursion plus a NumPy reduction. The C++ path computes the
-    recursion and the NLL sum in one fused native call: unlike
-    _garch11_variance_recursion (which still round-trips a full sigma2
-    array so callers that actually need it, e.g. the final forecast step,
-    still get one), scipy.optimize calls this function every single
-    L-BFGS-B iteration purely for its scalar result, so fusing away that
-    per-iteration array round-trip is the actual performance-relevant part
-    of this port.
+    recursion and the NLL sum in one fused native call, with no sigma2
+    array in between. It reports the fitted log-likelihood; the native fit
+    evaluates the same kernel inside its own call, and only the fallback
+    fit calls this function from scipy.optimize.
     """
     omega, alpha, beta = params
     if HAS_CPP and _cpp_core is not None:
@@ -180,27 +182,6 @@ def _garch11_neg_loglik(
         if persistence >= 1.0:
             nll += 1.0e6 * (persistence - 1.0) ** 2
     return float(nll)
-
-
-def _garch11_neg_loglik_and_grad(
-    params: np.ndarray, resid_sq: np.ndarray, penalize: bool = True
-):
-    """
-    GARCH(1,1) NLL and its analytic gradient in one fused call, for
-    scipy.optimize's `jac=True` convention (`fun` returns `(value, grad)`).
-    C++-only: there is no numba/NumPy analytic-gradient fallback here --
-    when `_sqt_core` isn't built, garch_volatility_forecast doesn't call
-    this at all, and scipy falls back to its own finite-difference
-    gradient with `_garch11_neg_loglik` instead. The analytic gradient was
-    verified against a central-difference numerical check across a grid of
-    random (resid_sq, omega, alpha, beta) inputs before being wired in
-    here (see tests/cpp/test_garch.cpp).
-    """
-    omega, alpha, beta = params
-    nll, grad = _cpp_core.garch11_neg_loglik_grad(
-        resid_sq, omega, alpha, beta, penalize
-    )
-    return float(nll), np.asarray(grad, dtype=float)
 
 
 def _finite_difference_gradient(params: np.ndarray, z2: np.ndarray) -> np.ndarray:
@@ -266,46 +247,62 @@ def _fit_rescaled(z2: np.ndarray):
     Maximum likelihood on squared residuals whose mean is 1, from every
     start in `_STARTS`; the best optimum and the gradient at it.
 
-    Both gradient sources run the same starts, bounds and options, so they
-    reach the same optimum: measured to 1.6e-7 in the parameters and 3e-11
-    nats between them on simulated GARCH(1,1). Before the rescaling they
-    stopped at different wrong points, about 10 nats apart on one real
-    series.
+    With the extension built, one native call fits from every start: from
+    each, the L-BFGS-B algorithm scipy.optimize runs, with its defaults and
+    the bounds and options here, so it takes SciPy's path to the same local
+    optimum, then Newton with the exact Hessian from where it stopped. The
+    second stage matters on the flat ridge of a sample with little ARCH
+    effect, where the relative-reduction test stops L-BFGS-B early -- in
+    measured cases nats short of the optimum, with a gradient the
+    convergence check below still accepts -- and Newton converges to
+    rounding. It only takes steps that lower the objective, so the fit is
+    never worse than L-BFGS-B's own; on GARCH-shaped samples the two agree
+    to about 1e-8 in the parameters. Measured, the fit runs 5 to 20 times
+    faster than driving scipy.optimize from Python, which pays for its own
+    machinery on every one of the few dozen evaluations a start takes.
+
+    Without the extension, scipy.optimize's L-BFGS-B runs from the same
+    starts with a finite-difference gradient. Both report the same fields:
+    `fun`, `x`, `success`, `status` (L-BFGS-B's: 0 converged, 1 iteration
+    limit, 2 line-search stop), `message` and `nit`.
     """
-    analytic = HAS_CPP and _cpp_core is not None
+    if HAS_CPP and _cpp_core is not None:
+        starts = np.array([[1.0 - a - b, a, b] for a, b in _STARTS])
+        fit = _cpp_core.garch11_fit(
+            z2,
+            starts,
+            _LOWER,
+            _UPPER,
+            _OPTIONS["ftol"],
+            _OPTIONS["gtol"],
+            _OPTIONS["maxiter"],
+        )
+        params = np.asarray(fit["x"], dtype=float)
+        best = SimpleNamespace(
+            x=params,
+            fun=float(fit["fun"]),
+            success=bool(fit["success"]),
+            status=int(fit["status"]),
+            message=str(fit["message"]),
+            nit=int(fit["nit"]),
+            nfev=int(fit["nfev"]),
+        )
+        return best, params, np.asarray(fit["jac"], dtype=float)
     best = None
     for alpha0, beta0 in _STARTS:
         x0 = np.array([1.0 - alpha0 - beta0, alpha0, beta0])
-        if analytic:
-            # jac=True: fun returns (value, grad) together, computed in one
-            # fused C++ pass -- one recursion per iteration instead of
-            # scipy's finite-difference estimate of a 3-parameter gradient.
-            opt = _scipy_minimize(  # type: ignore[misc]
-                _garch11_neg_loglik_and_grad,
-                x0,
-                args=(z2, True),
-                method="L-BFGS-B",
-                jac=True,
-                bounds=_BOUNDS,
-                options=_OPTIONS,
-            )
-        else:
-            opt = _scipy_minimize(  # type: ignore[misc]
-                _garch11_neg_loglik,
-                x0,
-                args=(z2, True),
-                method="L-BFGS-B",
-                bounds=_BOUNDS,
-                options=_OPTIONS,
-            )
+        opt = _scipy_minimize(  # type: ignore[misc]
+            _garch11_neg_loglik,
+            x0,
+            args=(z2, True),
+            method="L-BFGS-B",
+            bounds=_BOUNDS,
+            options=_OPTIONS,
+        )
         if best is None or opt.fun < best.fun:
             best = opt
     params = np.asarray(best.x, dtype=float)
-    if analytic:
-        grad = _garch11_neg_loglik_and_grad(params, z2, True)[1]
-    else:
-        grad = _finite_difference_gradient(params, z2)
-    return best, params, grad
+    return best, params, _finite_difference_gradient(params, z2)
 
 
 #: Conventional level for the squared-residual test. A p-value below this is
