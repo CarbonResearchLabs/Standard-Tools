@@ -138,7 +138,9 @@ def _jit_compiled(fn) -> bool:
 # The Donchian and VWAP-reversion hysteresis loops exist twice, as numba
 # functions above and as `_sqt_core` kernels, with identical output. Measured
 # warm, the numba loop is the faster of the two at grid sizes (2,500 bars:
-# 3.1 against 8.9 us for Donchian, 2.5 against 6.6 us for VWAP), but its
+# 3.6 against 6.9 us for Donchian, 2.8 against 5.6 us for VWAP, about 1 us
+# of it the native call's argument handling; at 200,000 bars they tie, and
+# the native VWAP loop is the faster), but its
 # first call compiles for 100-500 ms. So the compiled numba function is used
 # once something in this process has compiled it, and the native kernel
 # otherwise: neither a cold first call nor a warm grid pays for the other.

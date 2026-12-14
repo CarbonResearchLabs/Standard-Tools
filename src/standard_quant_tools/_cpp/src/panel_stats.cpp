@@ -2,6 +2,7 @@
 #include "sqt/panel_stats.hpp"
 
 #include "sqt/numerics.hpp"
+#include "sqt/numpy_sum.hpp"
 #include "sqt/omp_policy.hpp"
 
 #include <algorithm>
@@ -78,46 +79,6 @@ double interpolated_quantile(std::vector<double>& scratch,
     return low_value + frac * (high_value - low_value);
 }
 
-/**
- * Pairwise summation, matching what numpy's reduction actually does.
- *
- * This is not a refinement, it is a correctness requirement for agreeing
- * with the Python path. `Series.mean()` dispatches to numpy, which sums
- * pairwise: error grows as O(log n) rather than the O(n) of a sequential
- * accumulator. Measured on 50,000 return-scale values, the sequential form
- * disagreed with numpy in the 12th significant digit, which propagated to
- * 3.8e-14 on the standardized output -- small in absolute terms and still
- * far larger than this kernel is allowed to be wrong by.
- *
- * The base case uses eight independent accumulators, which is both numpy's
- * layout and what lets the compiler keep the chain in vector registers
- * instead of serializing on one dependency.
- *
- * `value_at(i)` supplies the i-th term, so the same routine serves the
- * plain sum and the sum of squared deviations without materializing either.
- */
-template <typename F>
-double pairwise_sum(const F& value_at, std::size_t begin, std::size_t n) {
-    constexpr std::size_t kBlock = 128;
-    if (n == 0) return 0.0;
-    if (n <= kBlock) {
-        double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        std::size_t i = 0;
-        for (; i + 8 <= n; i += 8) {
-            for (int k = 0; k < 8; ++k) acc[k] += value_at(begin + i + k);
-        }
-        double tail = 0.0;
-        for (; i < n; ++i) tail += value_at(begin + i);
-        return ((acc[0] + acc[1]) + (acc[2] + acc[3])) +
-               ((acc[4] + acc[5]) + (acc[6] + acc[7])) + tail;
-    }
-    // Split on an 8-aligned boundary so each half keeps the same unrolled
-    // base case numpy would have used.
-    std::size_t half = (n / 2) & ~static_cast<std::size_t>(7);
-    if (half == 0) half = n / 2;
-    return pairwise_sum(value_at, begin, half) +
-           pairwise_sum(value_at, begin + half, n - half);
-}
 
 }  // namespace
 
@@ -201,7 +162,7 @@ bool fit_preprocess_stats(const double* values,
         // with pandas requires.
         const double* buffer = scratch.data();
         const double mean =
-            pairwise_sum(
+            numpy_sum::pairwise(
                 [&](std::size_t i) {
                     return std::min(std::max(buffer[i], lo), hi);
                 },
@@ -213,7 +174,7 @@ bool fit_preprocess_stats(const double* values,
             out.stdev[c] = 1.0;
             continue;
         }
-        const double sum_sq = pairwise_sum(
+        const double sum_sq = numpy_sum::pairwise(
             [&](std::size_t i) {
                 const double d = std::min(std::max(buffer[i], lo), hi) - mean;
                 return d * d;
@@ -480,15 +441,26 @@ void average_ranks(const double* values,
  */
 double centered_correlation(const double* x, const double* y, std::size_t n) {
     if (n < 2) return 0.0;
+    // A constant side is decided from the values, not from the variance:
+    // the mean of a constant block is not exactly that constant when 1/n is
+    // inexact (n = 49, 107, ...), which left a variance near 1e-33 and a
+    // correlation of rounding residue where the contract is 0.0.
+    bool x_varies = false;
+    bool y_varies = false;
+    for (std::size_t i = 1; i < n; ++i) {
+        x_varies |= x[i] != x[0];
+        y_varies |= y[i] != y[0];
+    }
+    if (!(x_varies & y_varies)) return 0.0;
     const double inv_n = 1.0 / static_cast<double>(n);
-    const double mean_x = pairwise_sum([x](std::size_t i) { return x[i]; }, 0, n) * inv_n;
-    const double mean_y = pairwise_sum([y](std::size_t i) { return y[i]; }, 0, n) * inv_n;
+    const double mean_x = numpy_sum::pairwise([x](std::size_t i) { return x[i]; }, 0, n) * inv_n;
+    const double mean_y = numpy_sum::pairwise([y](std::size_t i) { return y[i]; }, 0, n) * inv_n;
 
-    const double cov = pairwise_sum(
+    const double cov = numpy_sum::pairwise(
         [&](std::size_t i) { return (x[i] - mean_x) * (y[i] - mean_y); }, 0, n);
-    const double var_x = pairwise_sum(
+    const double var_x = numpy_sum::pairwise(
         [&](std::size_t i) { const double d = x[i] - mean_x; return d * d; }, 0, n);
-    const double var_y = pairwise_sum(
+    const double var_y = numpy_sum::pairwise(
         [&](std::size_t i) { const double d = y[i] - mean_y; return d * d; }, 0, n);
 
     const double denom = std::sqrt(var_x * var_y);
@@ -660,7 +632,7 @@ bool standardize_by_date(const double* values,
             const double* buffer = column.data();
 
             const double mean =
-                n_valid ? pairwise_sum([buffer](std::size_t i) { return buffer[i]; },
+                n_valid ? numpy_sum::pairwise([buffer](std::size_t i) { return buffer[i]; },
                                        0, n_valid) /
                               static_cast<double>(n_valid)
                         : std::numeric_limits<double>::quiet_NaN();
@@ -668,7 +640,7 @@ bool standardize_by_date(const double* values,
             // np.maximum(n_valid - 1.0, 1.0): a single usable entity divides
             // by one instead of zero, and is then caught by the std > 0 test.
             const double denom = static_cast<double>(n_valid > 1 ? n_valid - 1 : 1);
-            const double sum_sq = pairwise_sum(
+            const double sum_sq = numpy_sum::pairwise(
                 [buffer, mean](std::size_t i) {
                     const double delta = buffer[i] - mean;
                     return delta * delta;
@@ -1078,7 +1050,7 @@ bool label_uniqueness(const long long* dates,
     // with numpy's mean.
     const double* weights = out_weights;
     const double total =
-        pairwise_sum([weights](std::size_t i) { return weights[i]; }, 0, n_rows);
+        numpy_sum::pairwise([weights](std::size_t i) { return weights[i]; }, 0, n_rows);
     const double mean = total / static_cast<double>(n_rows);
     if (mean > 0.0) {
         for (std::size_t i = 0; i < n_rows; ++i) out_weights[i] /= mean;
