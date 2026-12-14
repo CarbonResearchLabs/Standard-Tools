@@ -72,6 +72,39 @@ logger = logging.getLogger(__name__)
 #: Amihud needs enough days for a percentile to exist.
 MIN_OBSERVATIONS = 30
 
+#: Elements of one block of windows (rows x window) the rolling moments are
+#: taken over at once, so a long series with a long window never builds a
+#: rows x window temporary larger than this.
+_WINDOW_BLOCK_ELEMENTS = 1 << 22
+
+
+def _rolling_centered_cross(x: np.ndarray, y: np.ndarray, window: int) -> tuple:
+    """Per trailing window, sum((x - mean x)(y - mean y)) and
+    sum((x - mean x)^2).
+
+    The covariance and the OLS slope of every window from these two sums,
+    computed a block of windows at a time over strided views instead of one
+    `np.cov` or `np.linalg.lstsq` call per window. Equal to those to
+    rounding (about 1e-16 relative).
+    """
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    x_windows = sliding_window_view(x, window)
+    y_windows = sliding_window_view(y, window)
+    n_windows = x_windows.shape[0]
+    cross = np.empty(n_windows)
+    x_square = np.empty(n_windows)
+    step = max(1, _WINDOW_BLOCK_ELEMENTS // window)
+    for start in range(0, n_windows, step):
+        rows = slice(start, start + step)
+        xc = x_windows[rows] - x_windows[rows].mean(axis=1, keepdims=True)
+        yc = y_windows[rows] - y_windows[rows].mean(axis=1, keepdims=True)
+        np.multiply(yc, xc, out=yc)
+        cross[rows] = yc.sum(axis=1)
+        np.multiply(xc, xc, out=xc)
+        x_square[rows] = xc.sum(axis=1)
+    return cross, x_square
+
 
 def _require_columns(
     frame: pd.DataFrame, needed: Sequence[str], who: str
@@ -203,30 +236,34 @@ def roll_spread(
             raise ValidationError(
                 f"roll_spread: window={window} is too short for a covariance."
             )
-        estimates: List[Optional[float]] = []
-        window_covs: List[float] = []
-        array = changes.to_numpy()
-        for end in range(window, len(array) + 1):
-            chunk = array[end - window : end]
-            cov = float(np.cov(chunk[1:], chunk[:-1])[0, 1])
-            window_covs.append(cov)
-            estimates.append(2.0 * math.sqrt(-cov) if cov < 0 else None)
-        usable = [e for e in estimates if e is not None]
-        undefined_fraction = 1.0 - len(usable) / len(estimates) if estimates else 1.0
-        spread = float(np.median(usable)) if usable else None
+        # The lag-1 covariance of each window of `window` changes: the
+        # changes from its second onward against those up to its last, so
+        # windows of window - 1 pairs, divided by window - 2 as `np.cov`
+        # divides.
+        array = changes.to_numpy(dtype=float)
+        if len(array) >= window:
+            cross, _ = _rolling_centered_cross(array[1:], array[:-1], window - 1)
+            window_covs = cross / (window - 2)
+        else:
+            window_covs = np.empty(0)
+        negative = window_covs < 0
+        usable = 2.0 * np.sqrt(-window_covs[negative])
+        n_windows = len(window_covs)
+        undefined_fraction = 1.0 - len(usable) / n_windows if n_windows else 1.0
+        spread = float(np.median(usable)) if len(usable) else None
         mean_price = float(values.mean())
         rolling_summary = {
-            "n_windows": len(estimates),
-            "n_undefined": len(estimates) - len(usable),
+            "n_windows": n_windows,
+            "n_undefined": n_windows - len(usable),
             "median_spread": spread,
-            "p25_spread": float(np.percentile(usable, 25)) if usable else None,
-            "p75_spread": float(np.percentile(usable, 75)) if usable else None,
+            "p25_spread": float(np.percentile(usable, 25)) if len(usable) else None,
+            "p75_spread": float(np.percentile(usable, 75)) if len(usable) else None,
         }
         # The median window's covariance against a window-sized standard
         # error, so the significance guard below runs here too. It was
         # NaN, so `significant` was None and a 59 bp estimate was reported
         # against its own 161 bp detection floor with no verdict (findings).
-        covariance = float(np.median(window_covs))
+        covariance = float(np.median(window_covs)) if n_windows else float("nan")
         covariance_se = covariance_se * math.sqrt(len(changes) / window)
 
     # The smallest spread this sample could distinguish from zero. Below
@@ -685,16 +722,33 @@ def kyle_lambda(
     rolling = None
     if window:
         window = int(window)
-        values = []
-        for end in range(window, len(data) + 1):
-            values.append(_fit(data.iloc[end - window : end])[0])
-        if values:
+        if window < 2:
+            raise ValidationError(
+                f"kyle_lambda: window={window} is too short for a slope; a "
+                "rolling window needs at least two bars, and 20 or more to "
+                "mean anything."
+            )
+        if len(data) >= window:
+            # The OLS slope of each trailing window in closed form,
+            # cov(x, y) / var(x). A window whose signed volume does not vary
+            # has no slope; it is counted as undefined and left out of the
+            # summary rather than given lstsq's minimum-norm answer.
+            cross, x_square = _rolling_centered_cross(
+                data["signed"].to_numpy(dtype=float),
+                data["dp"].to_numpy(dtype=float),
+                window,
+            )
+            defined = x_square > 0
+            slopes = np.full(len(cross), np.nan)
+            np.divide(cross, x_square, out=slopes, where=defined)
+            usable = slopes[defined]
             rolling = {
-                "n_windows": len(values),
-                "median_lambda": float(np.median(values)),
-                "p25": float(np.percentile(values, 25)),
-                "p75": float(np.percentile(values, 75)),
-                "latest": float(values[-1]),
+                "n_windows": len(slopes),
+                "n_undefined": int(len(slopes) - len(usable)),
+                "median_lambda": float(np.median(usable)) if len(usable) else None,
+                "p25": float(np.percentile(usable, 25)) if len(usable) else None,
+                "p75": float(np.percentile(usable, 75)) if len(usable) else None,
+                "latest": float(slopes[-1]) if defined[-1] else None,
             }
 
     mean_price = float(frame["close"].mean())
@@ -972,6 +1026,76 @@ def order_flow_imbalance(
     }
 
 
+def _fill_volume_buckets(
+    volume: np.ndarray, signs: np.ndarray, bucket_size: float
+) -> "tuple[List[float], List[float], float]":
+    """Fill equal-volume buckets bar by bar, splitting each bar's volume by
+    the sign of its return: a positive sign is buying, a negative selling,
+    and no sign half of each.
+
+    Returns the buy and sell volume of every closed bucket and the volume
+    left in the open one. A bucket closes once it holds `bucket_size` to
+    within 1e-12 relative; a bar that overflows it is split, the remainder
+    starting the next.
+
+    Most bars neither split nor close a bucket. A run of them is added with
+    `np.cumsum`, which adds left to right exactly as a scalar loop does, so
+    the sums are the same to the last bit; only the bar that ends a run --
+    the one that overflows or closes a bucket -- is walked in scalar code.
+    """
+    volume = np.asarray(volume, dtype=float)
+    to_buy = np.where(signs > 0, volume, np.where(signs < 0, 0.0, volume / 2.0))
+    to_sell = np.where(signs < 0, volume, np.where(signs > 0, 0.0, volume / 2.0))
+    close_at = bucket_size * (1.0 - 1e-12)
+    buys: List[float] = []
+    sells: List[float] = []
+    current_buy = current_sell = filled = 0.0
+    n = len(volume)
+    i = 0
+    span = 1024
+    while i < n:
+        stop = min(n, i + span)
+        run = volume[i:stop]
+        cumulative = np.cumsum(np.concatenate(([filled], run)))
+        # A bar that does not fit in the room left, or that fills it.
+        ends = np.flatnonzero(
+            (run > bucket_size - cumulative[:-1]) | (cumulative[1:] >= close_at)
+        )
+        k = int(ends[0]) if ends.size else stop - i
+        if k > 0:
+            filled = float(cumulative[k])
+            current_buy = float(
+                np.cumsum(np.concatenate(([current_buy], to_buy[i : i + k])))[-1]
+            )
+            current_sell = float(
+                np.cumsum(np.concatenate(([current_sell], to_sell[i : i + k])))[-1]
+            )
+            i += k
+        if not ends.size:
+            span *= 2
+            continue
+        span = max(1024, 2 * k)
+        sign = signs[i]
+        remaining = float(volume[i])
+        while remaining > 0:
+            take = min(remaining, bucket_size - filled)
+            if sign > 0:
+                current_buy += take
+            elif sign < 0:
+                current_sell += take
+            else:
+                current_buy += take / 2.0
+                current_sell += take / 2.0
+            filled += take
+            remaining -= take
+            if filled >= close_at:
+                buys.append(current_buy)
+                sells.append(current_sell)
+                current_buy = current_sell = filled = 0.0
+        i += 1
+    return buys, sells, filled
+
+
 def estimate_vpin(
     ohlcv: pd.DataFrame,
     *,
@@ -1028,31 +1152,11 @@ def estimate_vpin(
     # not move, what `order_flow_imbalance` does with a sign of zero, and
     # what bulk-volume classification gives at a zero standardized return.
     # See the CHANGELOG entry of 2026-09-27.
-    buys: List[float] = []
-    sells: List[float] = []
-    current_buy = current_sell = filled = 0.0
     signs = np.sign(returns.to_numpy())
     undirected_share = (
         float(volume[signs == 0].sum() / total_volume) if total_volume > 0 else 0.0
     )
-    for v, s in zip(volume, signs):
-        remaining = float(v)
-        while remaining > 0:
-            room = bucket_size - filled
-            take = min(remaining, room)
-            if s > 0:
-                current_buy += take
-            elif s < 0:
-                current_sell += take
-            else:
-                current_buy += take / 2.0
-                current_sell += take / 2.0
-            filled += take
-            remaining -= take
-            if filled >= bucket_size * (1.0 - 1e-12):
-                buys.append(current_buy)
-                sells.append(current_sell)
-                current_buy = current_sell = filled = 0.0
+    buys, sells, filled = _fill_volume_buckets(volume, signs, bucket_size)
     # The trailing partial bucket is NOT appended. It held a float residue
     # of one bar, its VPIN was exactly 1.0 by construction, and it landed
     # last -- dominating current_vpin, with 51 buckets reported for 50

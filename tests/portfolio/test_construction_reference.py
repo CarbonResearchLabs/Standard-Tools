@@ -4,10 +4,11 @@ implementations they replaced (see the CHANGELOG entry of 2026-10-01).
 
 Each reference is the pre-change code, verbatim. Two of the three changes
 are exact and compared exactly. `risk_parity` is not bit-identical and
-cannot be: it now updates the marginal-risk vector by one column per
-coordinate step instead of recomputing the whole product, which rounds
-differently in the last bits. It is compared at rtol=1e-12 on the weights,
-with the same iteration count and convergence flag.
+cannot be: the reference is cyclic coordinate descent, and `risk_parity`
+now solves the same first-order conditions by Newton's method on Spinu's
+convex form. Where the reference converges the two agree to within its own
+stopping tolerance, and the Newton weights meet the risk budget to rounding;
+the iteration counts are not comparable (sweeps against Newton steps).
 """
 
 import math
@@ -284,36 +285,31 @@ def _assert_risk_parity_matches(cov, **kwargs):
             construction.risk_parity(cov, **kwargs)
         return None
     actual = construction.risk_parity(cov, **kwargs)
-    assert actual["iterations"] == expected["iterations"]
-    assert actual["converged"] == expected["converged"]
     assert actual["assets"] == expected["assets"]
     assert actual["n_assets"] == expected["n_assets"]
     assert actual["target_shares"] == expected["target_shares"]
     names = expected["assets"]
-    # 12 significant digits, not bit-identical: the marginal-risk vector is
-    # updated one column at a time within a sweep instead of recomputed, so
-    # its last bits differ. It is rebuilt exactly at the start of every
-    # sweep, which keeps the difference at rounding level (measured 1e-14).
-    for key in ("weights", "risk_contributions", "risk_shares"):
+    if expected["converged"]:
+        assert actual["converged"]
+        # The reference stops once a sweep moves no weight by 1e-10, so it
+        # is that far from the solution, give or take its convergence rate.
         np.testing.assert_allclose(
-            [actual[key][a] for a in names],
-            [expected[key][a] for a in names],
-            rtol=1e-12,
-            atol=0.0,
+            [actual["weights"][a] for a in names],
+            [expected["weights"][a] for a in names],
+            rtol=0.0,
+            atol=1e-9,
         )
-    np.testing.assert_allclose(
-        actual["portfolio_volatility"], expected["portfolio_volatility"], rtol=1e-12
-    )
-    # A difference of shares that are equal to ~1e-11: compared absolutely.
-    assert abs(actual["max_share_error"] - expected["max_share_error"]) < 1e-12
-    if actual["converged"]:
+        np.testing.assert_allclose(
+            actual["portfolio_volatility"], expected["portfolio_volatility"], rtol=1e-9
+        )
         assert actual["warnings"] == expected["warnings"]
-    else:
-        assert len(actual["warnings"]) == len(expected["warnings"])
+    if actual["converged"]:
+        # Newton's answer meets the budget to rounding.
+        assert actual["max_share_error"] < 1e-12
     return actual
 
 
-class TestRiskParityMatchesTheFullProduct:
+class TestRiskParityMatchesCoordinateDescent:
     @pytest.mark.parametrize("n_assets,seed", [(5, 0), (30, 1), (120, 2), (235, 3)])
     def test_factor_model_universe(self, n_assets, seed):
         cov = _annual_cov(_factor_returns(n_assets, 2100, seed))
@@ -342,8 +338,36 @@ class TestRiskParityMatchesTheFullProduct:
 
     def test_iteration_limit_reached(self):
         cov = _annual_cov(_factor_returns(40, 500, 7))
-        out = _assert_risk_parity_matches(cov, max_iterations=2)
+        out = construction.risk_parity(cov, max_iterations=2)
         assert not out["converged"] and out["iterations"] == 2
+        assert any("DID NOT CONVERGE in 2 iterations" in w for w in out["warnings"])
+
+    @pytest.mark.parametrize("n_assets,seed", [(30, 7), (120, 8)])
+    def test_mixed_sign_correlations_converge_in_a_few_steps(self, n_assets, seed):
+        """Loadings of both signs on five factors: correlations of both
+        signs, on which coordinate descent took hundreds to thousands of
+        sweeps (and at 100 assets did not converge in 5,000, 1.4 s). Newton
+        takes a handful of steps to the budget, with a budget other than
+        equal too."""
+        rng = np.random.default_rng(seed)
+        factors = rng.normal(0.0, 0.01, (400, 5))
+        loadings = rng.normal(0.0, 3.0, (n_assets, 5))
+        returns = factors @ loadings.T + rng.normal(0.0, 0.01, (400, n_assets))
+        names = [f"A{i:03d}" for i in range(n_assets)]
+        cov = pd.DataFrame(np.cov(returns, rowvar=False), names, names)
+        budget = rng.uniform(0.5, 2.0, n_assets)
+        for kwargs in ({}, {"budget": budget}):
+            out = construction.risk_parity(cov, **kwargs)
+            assert out["converged"] and out["iterations"] <= 15
+            assert out["max_share_error"] < 1e-12
+            weights = np.array([out["weights"][a] for a in names])
+            contributions = weights * (cov.to_numpy() @ weights)
+            target = (
+                budget / budget.sum() if kwargs else np.full(n_assets, 1 / n_assets)
+            )
+            np.testing.assert_allclose(
+                contributions / contributions.sum(), target, rtol=0, atol=1e-12
+            )
 
     def test_one_asset_is_refused_by_both(self):
         _assert_risk_parity_matches(pd.DataFrame([[0.04]], index=["A"], columns=["A"]))

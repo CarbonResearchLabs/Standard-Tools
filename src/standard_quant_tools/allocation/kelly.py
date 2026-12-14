@@ -171,12 +171,15 @@ def _max_drawdowns(paths: np.ndarray) -> np.ndarray:
     wealth starts at 1 before the first return, so the first period counts.
     A period returning -1 or less is a total loss, -1.
     """
-    ruined = np.any(paths <= -1.0, axis=1)
-    safe = np.where(paths <= -1.0, 0.0, paths)
-    log_wealth = np.cumsum(np.log1p(safe), axis=1)
-    peak = np.maximum(np.maximum.accumulate(log_wealth, axis=1), 0.0)
-    depth = np.expm1(np.min(log_wealth - peak, axis=1))
-    depth = np.minimum(depth, 0.0)
+    lost = paths <= -1.0
+    ruined = lost.any(axis=1)
+    # One log-wealth array and one peak array, worked in place.
+    log_wealth = np.log1p(np.where(lost, 0.0, paths) if ruined.any() else paths)
+    np.cumsum(log_wealth, axis=1, out=log_wealth)
+    peak = np.maximum.accumulate(log_wealth, axis=1)
+    np.maximum(peak, 0.0, out=peak)
+    np.subtract(log_wealth, peak, out=log_wealth)
+    depth = np.minimum(np.expm1(log_wealth.min(axis=1)), 0.0)
     return np.where(ruined, -1.0, depth)
 
 

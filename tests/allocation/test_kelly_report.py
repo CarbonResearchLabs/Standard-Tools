@@ -305,6 +305,27 @@ class TestTheBootstrap:
             )
             assert math.isnan(row["max_drawdown_median"])  # no draws asked for
 
+    @pytest.mark.parametrize("ruin", [False, True])
+    def test_the_path_drawdowns_are_the_plain_numpy_ones(self, ruin):
+        """`_max_drawdowns` works in place; each row is the drawdown of its
+        compounded log wealth, peaked at zero, to the bit, and a row with a
+        total loss is -1."""
+        from standard_quant_tools.allocation.kelly import _max_drawdowns
+
+        rng = np.random.default_rng(15)
+        paths = rng.normal(0.0004, 0.03, (40, 300))
+        if ruin:
+            paths[3, 120] = -1.0
+            paths[17, 5] = -1.7
+        lost = paths <= -1.0
+        log_wealth = np.cumsum(np.log1p(np.where(lost, 0.0, paths)), axis=1)
+        peak = np.maximum(np.maximum.accumulate(log_wealth, axis=1), 0.0)
+        depth = np.minimum(np.expm1(np.min(log_wealth - peak, axis=1)), 0.0)
+        expected = np.where(lost.any(axis=1), -1.0, depth)
+        before = paths.copy()
+        assert np.array_equal(_max_drawdowns(paths), expected)
+        assert np.array_equal(paths, before)  # the input is not written to
+
 
 class TestTheTool:
     def test_a_published_panel_reads_as_the_inline_streams(self):

@@ -524,9 +524,9 @@ MUTATIONS: List[Mutation] = [
     Mutation(
         "risk parity: report convergence unconditionally",
         SRC / "portfolio/construction.py",
-        "        if np.max(np.abs(weights - previous)) < tolerance:\n"
-        "            converged = True\n            break",
-        "        converged = True\n        break",
+        "        if change < tolerance:\n"
+        "            return weights, True, iterations",
+        "        return weights, True, iterations",
         "tests/portfolio/test_construction.py",
     ),
     Mutation(

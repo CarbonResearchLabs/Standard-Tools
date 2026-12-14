@@ -347,3 +347,56 @@ class TestRefusals:
     def test_an_unknown_method_is_refused(self):
         with pytest.raises(ValidationError, match="not one of"):
             forecast_var_series(_garch_returns(300), method="monte_carlo")
+
+
+class TestEmpiricalTailsAreTakenPerWindowToTheBit:
+    """The empirical methods take every window's quantile and tail mean in
+    blocks of windows at once; each is `var_historical` and `cvar` on its
+    own window, to the bit, across the block boundaries too."""
+
+    @pytest.mark.parametrize("block_elements", [None, 1_000])
+    def test_historical(self, monkeypatch, block_elements):
+        from standard_quant_tools.metrics import var_forecast
+
+        if block_elements is not None:
+            monkeypatch.setattr(var_forecast, "_BLOCK_ELEMENTS", block_elements)
+        returns = _garch_returns(500)
+        # Ties, so the tail holds values equal to the threshold.
+        returns.iloc[100:180] = returns.iloc[100:180].round(3)
+        out = forecast_var_series(
+            returns, method="historical", window=120, confidence=0.95
+        )
+        values = returns.to_numpy()
+        expected_var, expected_es, counts = [], [], []
+        for t in range(120, len(values) + 1):
+            window = pd.Series(values[t - 120 : t])
+            expected_var.append(var_historical(window, 0.95))
+            expected_es.append(cvar(window, 0.95))
+            counts.append(cvar_tail_observations(window, 0.95))
+        frame = out["forecasts"]
+        assert frame["var"].tolist() + [out["next_var"]] == expected_var
+        assert frame["es"].tolist() + [out["next_es"]] == expected_es
+        assert out["diagnostics"]["min_tail_observations"] == min(counts)
+
+    @pytest.mark.parametrize("block_elements", [None, 1_000])
+    def test_filtered_historical(self, monkeypatch, block_elements):
+        from standard_quant_tools.analysis.garch import GarchFilter
+        from standard_quant_tools.metrics import var_forecast
+
+        if block_elements is not None:
+            monkeypatch.setattr(var_forecast, "_BLOCK_ELEMENTS", block_elements)
+        returns = _garch_returns(330)
+        out = forecast_var_series(
+            returns, method="filtered_historical", window=300, refit_every=9
+        )
+        values = returns.to_numpy()
+        garch = GarchFilter()
+        expected_var, expected_es = [], []
+        for i, t in enumerate(range(300, len(values) + 1)):
+            standardized, sigma = garch.step(values[t - 300 : t], refit=i % 9 == 0)
+            z = pd.Series(standardized)
+            expected_var.append(-garch.mu + sigma * var_historical(z, 0.99))
+            expected_es.append(-garch.mu + sigma * cvar(z, 0.99))
+        frame = out["forecasts"]
+        assert frame["var"].tolist() + [out["next_var"]] == expected_var
+        assert frame["es"].tolist() + [out["next_es"]] == expected_es

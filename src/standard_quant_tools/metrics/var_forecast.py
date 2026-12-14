@@ -61,7 +61,6 @@ from standard_quant_tools.error import ValidationError
 from .risk_metrics import (
     CVAR_MIN_TAIL_OBSERVATIONS,
     _check_confidence,
-    _cvar_tail,
     evt_tail_risk,
 )
 
@@ -276,12 +275,36 @@ def _refuse_inputs(
 # ── the methods, one window at a time ───────────────────────────────────
 
 
-def _empirical(sample: np.ndarray, confidence: float) -> Tuple[float, float, int]:
-    """(minus the quantile, minus the tail mean, tail size): `cvar`'s tail,
-    so VaR is `var_historical`'s bits and ES is `cvar`'s."""
-    threshold, tail = _cvar_tail(pd.Series(sample), confidence)
-    es = float(-tail.mean()) if len(tail) > 0 else float(-threshold)
-    return float(-threshold), es, int(len(tail))
+#: Elements (windows x window length) the empirical quantiles are taken
+#: over at once, so a long series never builds one huge temporary.
+_BLOCK_ELEMENTS = 1 << 21
+
+
+def _empirical_rows(
+    windows: np.ndarray, confidence: float
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per row of `windows`: (minus the quantile, minus the tail mean, tail
+    size), `cvar`'s tail, so VaR is `var_historical`'s bits and ES is
+    `cvar`'s.
+
+    The same bits as `_cvar_tail` row by row: `np.percentile` along the
+    rows interpolates each row as it does a single sample, and the tail
+    means are taken over rows of a C-ordered gather, one group per tail
+    size, so each is summed in the order `tail.mean()` sums a 1-D tail.
+    """
+    threshold = np.percentile(windows, (1 - confidence) * 100, axis=1)
+    in_tail = windows <= threshold[:, None]
+    counts = in_tail.sum(axis=1)
+    # Row-major, so each row's tail is contiguous and in its own order.
+    tail = windows[in_tail]
+    starts = np.cumsum(counts) - counts
+    es = -threshold
+    for size in np.unique(counts):
+        if size == 0:
+            continue
+        rows = np.flatnonzero(counts == size)
+        es[rows] = -tail[starts[rows][:, None] + np.arange(size)].mean(axis=1)
+    return -threshold, es, counts
 
 
 def forecast_var_series(
@@ -352,9 +375,13 @@ def forecast_var_series(
     tail_counts: List[int] = []
 
     if method == "historical":
-        for i, t in enumerate(positions):
-            var[i], es[i], count = _empirical(values[t - window : t], confidence)
-            tail_counts.append(count)
+        # Row i is the window the forecast at position window + i reads.
+        windows = np.lib.stride_tricks.sliding_window_view(values, window)
+        block = max(1, _BLOCK_ELEMENTS // window)
+        for start in range(0, len(positions), block):
+            rows = slice(start, start + block)
+            var[rows], es[rows], counts = _empirical_rows(windows[rows], confidence)
+            tail_counts.extend(counts.tolist())
     elif method == "normal":
         z_low = float(norm.ppf(p))
         density = float(norm.pdf(z_low))
@@ -424,6 +451,14 @@ def forecast_var_series(
         exceedances: List[int] = []
         shapes: List[float] = []
         n_unbounded = 0
+        filtered = method == "filtered_historical"
+        if filtered:
+            # The standardized windows are collected a block at a time and
+            # their empirical tails taken together.
+            block = max(1, _BLOCK_ELEMENTS // window)
+            pending = np.empty((min(block, len(positions)), window))
+            mus = np.empty(len(positions))
+            sigmas = np.empty(len(positions))
         for i, t in enumerate(positions):
             standardized, sigma = garch.step(
                 values[t - window : t], refit=i % refit_every == 0
@@ -431,38 +466,46 @@ def forecast_var_series(
             mu = garch.mu
             # var_z and es_z are the standardized LOSS quantile and tail mean:
             # r = mu + sigma z, so VaR = -mu + sigma var_z and likewise ES.
-            if method == "filtered_historical":
-                var_z, es_z, count = _empirical(standardized, confidence)
-                tail_counts.append(count)
-            else:
-                losses = -standardized
-                threshold = float(np.percentile(losses, (1.0 - tail_fraction) * 100))
-                count = int(np.sum(losses > threshold))
-                if count < EVT_MIN_EXCEEDANCES:
-                    when = (
-                        f"the forecast for {series.index[t].date()}"
-                        if t < n
-                        else "the forecast after the last return"
+            if filtered:
+                pending[i % block] = standardized
+                mus[i], sigmas[i] = mu, sigma
+                if i % block == block - 1 or i == len(positions) - 1:
+                    rows = slice(i - i % block, i + 1)
+                    var_z, es_z, counts = _empirical_rows(
+                        pending[: i % block + 1], confidence
                     )
-                    raise ValidationError(
-                        f"{who}: method='evt_garch' has {count} standardized losses "
-                        f"above the {1.0 - tail_fraction:.2f} quantile in the window "
-                        f"of {when}, and a generalized Pareto tail is fitted to at "
-                        f"least {EVT_MIN_EXCEEDANCES}. Use a longer window (about "
-                        f"{math.ceil(EVT_MIN_EXCEEDANCES / tail_fraction) + 1} at "
-                        f"tail_fraction={tail_fraction}) or a larger tail_fraction."
-                    )
-                fitted = evt_tail_risk(
-                    pd.Series(standardized),
-                    confidence=confidence,
-                    tail_fraction=tail_fraction,
+                    tail_counts.extend(counts.tolist())
+                    var[rows] = -mus[rows] + sigmas[rows] * var_z
+                    es[rows] = -mus[rows] + sigmas[rows] * es_z
+                continue
+            losses = -standardized
+            threshold = float(np.percentile(losses, (1.0 - tail_fraction) * 100))
+            count = int(np.sum(losses > threshold))
+            if count < EVT_MIN_EXCEEDANCES:
+                when = (
+                    f"the forecast for {series.index[t].date()}"
+                    if t < n
+                    else "the forecast after the last return"
                 )
-                exceedances.append(int(fitted["n_exceedances"]))
-                shapes.append(float(fitted["shape_xi"]))
-                var_z = float(fitted["var_evt"])
-                es_z = float(fitted["cvar_evt"])
-                if not math.isfinite(es_z):
-                    n_unbounded += 1
+                raise ValidationError(
+                    f"{who}: method='evt_garch' has {count} standardized losses "
+                    f"above the {1.0 - tail_fraction:.2f} quantile in the window "
+                    f"of {when}, and a generalized Pareto tail is fitted to at "
+                    f"least {EVT_MIN_EXCEEDANCES}. Use a longer window (about "
+                    f"{math.ceil(EVT_MIN_EXCEEDANCES / tail_fraction) + 1} at "
+                    f"tail_fraction={tail_fraction}) or a larger tail_fraction."
+                )
+            fitted = evt_tail_risk(
+                pd.Series(standardized),
+                confidence=confidence,
+                tail_fraction=tail_fraction,
+            )
+            exceedances.append(int(fitted["n_exceedances"]))
+            shapes.append(float(fitted["shape_xi"]))
+            var_z = float(fitted["var_evt"])
+            es_z = float(fitted["cvar_evt"])
+            if not math.isfinite(es_z):
+                n_unbounded += 1
             var[i] = -mu + sigma * var_z
             es[i] = -mu + sigma * es_z if math.isfinite(es_z) else np.nan
         diagnostics.update(

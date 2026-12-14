@@ -145,3 +145,45 @@ class TestPairwiseCorrelationSummary:
         returns_df = pd.DataFrame({"A": np.random.normal(0, 0.01, 50)}, index=dates)
         with pytest.raises(ValidationError, match="at least 2 assets"):
             pairwise_correlation_summary(returns_df)
+
+
+class TestCorrelationMatrixIsPandasBitForBit:
+    """`correlation_matrix` and the summary built on it compute the matrix
+    with the native kernel where it reproduces the installed pandas; either
+    way the bits are `DataFrame.corr()`'s, missing values included."""
+
+    @staticmethod
+    def _panel(n_assets: int, n_bars: int, seed: int) -> pd.DataFrame:
+        rng = np.random.default_rng(seed)
+        values = rng.standard_normal((n_bars, n_assets)) * 0.01
+        values += rng.standard_normal((n_bars, 1)) * 0.005
+        frame = pd.DataFrame(
+            values,
+            columns=[f"T{i}" for i in range(n_assets)],
+            index=pd.bdate_range("2015-01-01", periods=n_bars),
+        )
+        # Late listings, a gap, and a column that never moves.
+        frame.iloc[: n_bars // 5, :3] = np.nan
+        frame.iloc[40:47, 5] = np.nan
+        frame["FLAT"] = 0.01
+        return frame
+
+    @pytest.mark.parametrize("n_assets,n_bars,seed", [(6, 60, 0), (40, 504, 1)])
+    def test_correlation_matrix(self, n_assets, n_bars, seed):
+        from standard_quant_tools.portfolio.portfolio import correlation_matrix
+
+        frame = self._panel(n_assets, n_bars, seed)
+        expected = frame.corr()
+        actual = correlation_matrix(frame)
+        pd.testing.assert_index_equal(actual.index, expected.index)
+        pd.testing.assert_index_equal(actual.columns, expected.columns)
+        assert np.array_equal(actual.to_numpy(), expected.to_numpy(), equal_nan=True)
+
+    def test_summary_reads_the_same_matrix(self):
+        frame = self._panel(25, 300, 2).drop(columns="FLAT")
+        summary = pairwise_correlation_summary(frame)
+        assert np.array_equal(
+            summary["correlation_matrix"].to_numpy(),
+            frame.corr().to_numpy(),
+            equal_nan=True,
+        )

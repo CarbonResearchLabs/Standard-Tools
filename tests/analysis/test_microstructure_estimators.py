@@ -850,3 +850,167 @@ class TestATapeWithoutQuotesIsCircular:
         assert result["sign_source"] == "lee_ready"
         assert result["circular"] is False
         assert result["kyle_lambda"] == pytest.approx(0.0, abs=1e-12)
+
+
+# ── the rolling windows and the bucket fill, against per-window loops ────
+
+
+def _per_window_lstsq_slopes(signed: np.ndarray, dp: np.ndarray, window: int):
+    """The OLS slope of each trailing window by `np.linalg.lstsq`, one
+    window at a time."""
+    slopes = []
+    for end in range(window, len(signed) + 1):
+        x, y = signed[end - window : end], dp[end - window : end]
+        design = np.column_stack([np.ones_like(x), x])
+        slopes.append(np.linalg.lstsq(design, y, rcond=None)[0][1])
+    return np.array(slopes)
+
+
+def _per_window_roll_covariances(changes: np.ndarray, window: int):
+    """The lag-1 covariance of each trailing window by `np.cov`."""
+    return np.array(
+        [
+            np.cov(changes[end - window + 1 : end], changes[end - window : end - 1])[
+                0, 1
+            ]
+            for end in range(window, len(changes) + 1)
+        ]
+    )
+
+
+def _bars(n: int, seed: int) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    close = np.round(100 * np.exp(np.cumsum(rng.standard_normal(n) * 0.01)), 2)
+    volume = rng.integers(1_000, 100_000, n).astype(float)
+    return pd.DataFrame(
+        {"close": close, "volume": volume},
+        index=pd.bdate_range("2010-01-04", periods=n),
+    )
+
+
+class TestRollingWindowsMatchTheirPerWindowFits:
+    """The rolling Kyle and Roll estimates come from closed-form moments of
+    strided windows. They agree with a per-window `lstsq` and `np.cov` to
+    rounding, not bit for bit: the sums are taken in another order."""
+
+    @pytest.mark.parametrize("window", [20, 63])
+    def test_kyle_lambda(self, window):
+        frame = _bars(700, 1)
+        dp = frame["close"].diff()
+        signed = (np.sign(dp) * frame["volume"]).iloc[1:]
+        dp = dp.iloc[1:]
+        keep = signed.to_numpy() != 0
+        slopes = _per_window_lstsq_slopes(
+            signed.to_numpy()[keep], dp.to_numpy()[keep], window
+        )
+        rolling = kyle_lambda(frame, window=window)["rolling"]
+        assert rolling["n_windows"] == len(slopes)
+        assert rolling["n_undefined"] == 0
+        for key, expected in (
+            ("median_lambda", np.median(slopes)),
+            ("p25", np.percentile(slopes, 25)),
+            ("p75", np.percentile(slopes, 75)),
+            ("latest", slopes[-1]),
+        ):
+            assert rolling[key] == pytest.approx(expected, rel=1e-12)
+
+    @pytest.mark.parametrize("window", [10, 63])
+    def test_roll_spread(self, window):
+        prices = _bars(700, 2)["close"]
+        changes = prices.diff().dropna().to_numpy()
+        covariances = _per_window_roll_covariances(changes, window)
+        usable = 2.0 * np.sqrt(-covariances[covariances < 0])
+        result = roll_spread(prices, window=window)
+        rolling = result["rolling"]
+        assert rolling["n_windows"] == len(covariances)
+        assert rolling["n_undefined"] == int(np.sum(covariances >= 0))
+        assert rolling["median_spread"] == pytest.approx(np.median(usable), rel=1e-12)
+        assert rolling["p25_spread"] == pytest.approx(
+            np.percentile(usable, 25), rel=1e-12
+        )
+        assert result["serial_covariance"] == pytest.approx(
+            np.median(covariances), rel=1e-12
+        )
+
+    def test_a_window_longer_than_the_series_has_no_windows(self):
+        prices = _bars(40, 3)["close"]
+        rolling = roll_spread(prices, window=60)["rolling"]
+        assert rolling["n_windows"] == 0 and rolling["median_spread"] is None
+        assert kyle_lambda(_bars(40, 3), window=60)["rolling"] is None
+
+    @pytest.mark.parametrize("window", [1, -5])
+    def test_a_window_too_short_for_a_slope_is_refused(self, window):
+        # A one-bar window had lstsq's minimum-norm answer, and a negative
+        # one sliced the frame from the wrong end; both were summarized.
+        with pytest.raises(ValidationError, match="too short for a slope"):
+            kyle_lambda(_bars(100, 5), window=window)
+
+    def test_a_window_whose_signed_volume_does_not_vary_has_no_slope(self):
+        # Every bar rises on the same volume for the first 30 bars, so the
+        # windows inside that stretch have one value of signed volume and
+        # no slope. lstsq gave them its minimum-norm answer, c * mean(dp) /
+        # (1 + c^2), a number with no meaning, which entered the summary.
+        frame = _bars(200, 4)
+        frame.iloc[:31, frame.columns.get_loc("close")] = 100.0 + np.arange(31)
+        frame.iloc[:31, frame.columns.get_loc("volume")] = 5_000.0
+        rolling = kyle_lambda(frame, window=20)["rolling"]
+        assert rolling["n_undefined"] == 11
+        assert rolling["n_windows"] == 200 - 1 - 20 + 1 - _zero_signed(frame)
+        assert all(
+            math.isfinite(rolling[key]) for key in ("median_lambda", "p25", "p75")
+        )
+
+
+def _zero_signed(frame: pd.DataFrame) -> int:
+    """Bars whose signed volume is zero (an unchanged close), which the
+    regression drops."""
+    return int((frame["close"].diff().iloc[1:] == 0).sum())
+
+
+def _per_bar_buckets(volume: np.ndarray, signs: np.ndarray, bucket_size: float):
+    """The bucket fill one bar at a time, as `estimate_vpin` walked it."""
+    buys, sells = [], []
+    current_buy = current_sell = filled = 0.0
+    for v, s in zip(volume, signs):
+        remaining = float(v)
+        while remaining > 0:
+            room = bucket_size - filled
+            take = min(remaining, room)
+            if s > 0:
+                current_buy += take
+            elif s < 0:
+                current_sell += take
+            else:
+                current_buy += take / 2.0
+                current_sell += take / 2.0
+            filled += take
+            remaining -= take
+            if filled >= bucket_size * (1.0 - 1e-12):
+                buys.append(current_buy)
+                sells.append(current_sell)
+                current_buy = current_sell = filled = 0.0
+    return buys, sells, filled
+
+
+class TestVpinBucketFillIsTheBarLoopBitForBit:
+    @pytest.mark.parametrize(
+        "n_bars,n_buckets,seed",
+        [(500, 7, 0), (3_000, 50, 1), (3_000, 1_500, 2), (20_000, 50, 3)],
+    )
+    def test_same_buckets(self, n_bars, n_buckets, seed):
+        from standard_quant_tools.analysis.microstructure_estimators import (
+            _fill_volume_buckets,
+        )
+
+        rng = np.random.default_rng(seed)
+        signs = np.sign(rng.standard_normal(n_bars))
+        signs[rng.random(n_bars) < 0.25] = 0.0
+        volume = rng.integers(1, 5_000, n_bars).astype(float)
+        # A few bars large enough to span several buckets.
+        volume[rng.integers(0, n_bars, 5)] *= 400.0
+        bucket_size = float(volume.sum()) / n_buckets
+        expected = _per_bar_buckets(volume, signs, bucket_size)
+        actual = _fill_volume_buckets(volume, signs, bucket_size)
+        assert actual[0] == expected[0]
+        assert actual[1] == expected[1]
+        assert actual[2] == expected[2]

@@ -55,7 +55,8 @@ from standard_quant_tools.portfolio.critical_line import critical_line
 
 logger = logging.getLogger(__name__)
 
-# Optional native fast path for the correlation matrix HRP clusters on:
+# Optional native fast path for the correlation matrix HRP clusters on and
+# `portfolio.correlation_matrix` returns:
 # `frame.corr()` was 78-86% of `hierarchical_risk_parity` at 235 assets.
 # The kernel is pandas' own arithmetic, so `frame.corr()` stays the fallback
 # and the reference it is held to, bit for bit.
@@ -290,6 +291,96 @@ def _risk_contributions(weights: np.ndarray, covariance: np.ndarray) -> np.ndarr
 # ── allocations that do not need expected returns ───────────────────────
 
 
+#: Below this Newton decrement (in the scaled objective; see
+#: `_risk_budget_newton`) a full Newton step is taken without a line search:
+#: the iterate is inside the region where Newton's method converges
+#: quadratically and a full step always decreases the objective.
+_FULL_STEP_DECREMENT = 0.25
+
+
+def _risk_budget_newton(
+    matrix: np.ndarray, budget: np.ndarray, max_iterations: int, tolerance: float
+) -> "tuple[np.ndarray, bool, int]":
+    """
+    The weights whose risk shares are `budget` (summing to one), by Newton's
+    method on f(x) = 0.5 x'Sx - b'log x over x > 0, whose minimizer
+    satisfies x_i (Sx)_i = b_i. Returns (weights summing to one, converged,
+    Newton steps taken).
+
+    Converged means a step moved no normalized weight by `tolerance` or
+    more. Far from the minimizer a step is damped by backtracking until the
+    iterate stays positive and f decreases by a quarter of what the Newton
+    model promises (Armijo). Near it -- a Newton decrement below
+    `_FULL_STEP_DECREMENT` once f is scaled by 1 / min(b), which makes it
+    self-concordant -- the full step is taken, so rounding in f cannot stall
+    the last steps.
+    """
+    # LAPACK's Cholesky directly: scipy's checked wrappers cost more than
+    # the factorization itself on a matrix of ten assets.
+    from scipy.linalg.lapack import dpotrf, dpotrs
+
+    smallest_budget = float(budget.min())
+    # Fortran order, so the factorization works in this buffer, uncopied.
+    hessian = np.empty(matrix.shape, order="F")
+    on_diagonal = np.arange(matrix.shape[0])
+
+    def objective(x: np.ndarray) -> float:
+        return float(0.5 * (x @ (matrix @ x)) - budget @ np.log(x))
+
+    # Inverse volatility, which is the answer when the correlation matrix
+    # is the identity, scaled so x'Sx = 1, which every minimizer satisfies
+    # (sum_i x_i (Sx)_i = sum_i b_i = 1).
+    x = 1.0 / np.sqrt(np.diag(matrix))
+    x = x / x.sum()
+    weights = x
+    variance = float(x @ (matrix @ x))
+    if not variance > 0.0:
+        # A long-only combination with no variance: every risk share is zero
+        # and no budget can be met.
+        return weights, False, 0
+    x = x / math.sqrt(variance)
+    for iterations in range(1, max_iterations + 1):
+        product = matrix @ x
+        gradient = product - budget / x
+        # S + diag(b / x^2): positive definite at every x > 0, so its
+        # Cholesky factor solves for the step.
+        np.copyto(hessian, matrix)
+        hessian[on_diagonal, on_diagonal] += budget / (x * x)
+        factor, info = dpotrf(hessian, lower=0, clean=0, overwrite_a=1)
+        if info != 0:
+            # Not positive definite to working precision: the covariance is
+            # too ill-conditioned for another step.
+            return weights, False, iterations
+        step, info = dpotrs(factor, gradient, lower=0)
+        decrement = float(gradient @ step)
+        size = 1.0
+        if decrement / smallest_budget >= _FULL_STEP_DECREMENT**2:
+            current = objective(x)
+            while True:
+                candidate = x - size * step
+                if (candidate > 0.0).all() and objective(
+                    candidate
+                ) <= current - 0.25 * size * decrement:
+                    break
+                size *= 0.5
+                if size < 1e-12:
+                    # No decrease is representable: f is at its rounding
+                    # floor, which is not convergence in the weights.
+                    return weights, False, iterations
+        else:
+            candidate = x - step
+            while not (candidate > 0.0).all():
+                size *= 0.5
+                candidate = x - size * step
+        x = candidate
+        updated = x / x.sum()
+        change = float(np.max(np.abs(updated - weights)))
+        weights = updated
+        if change < tolerance:
+            return weights, True, iterations
+    return weights, False, max_iterations
+
+
 def risk_parity(
     covariance: Any,
     *,
@@ -313,11 +404,19 @@ def risk_parity(
     mean-variance optimization is maximally sensitive to exactly that input.
     Dropping it removes the dominant source of error.
 
-    SOLVED BY CYCLICAL COORDINATE DESCENT, which converges monotonically for
-    this problem and needs no matrix inversion. The convergence is reported:
-    a solution that did not converge is returned with `converged: false`
-    rather than silently, because the iterate at that point is not a risk
-    parity portfolio and using it as one is worse than not having it.
+    SOLVED BY NEWTON'S METHOD on Spinu's (2013) convex form: minimize
+    0.5 x'Sigma x - sum_i b_i log x_i over x > 0. Its first-order condition
+    is x_i (Sigma x)_i = b_i, so the minimizer, rescaled to sum to one, is
+    the portfolio whose risk shares are the budgets b. The objective is
+    strictly convex, so the minimizer is unique and Newton's method reaches
+    it in a handful of steps whatever the correlations. Cyclic coordinate
+    descent, which this replaced, needed thousands of sweeps on matrices
+    with negative or mixed correlations, and stopped at its iteration limit
+    short of the answer. `iterations` counts Newton steps. The convergence
+    is reported: a solution that did not converge is returned with
+    `converged: false` rather than silently, because the iterate at that
+    point is not a risk parity portfolio and using it as one is worse than
+    not having it.
 
     `budget` allows a RISK budget other than equal -- pass [0.5, 0.3, 0.2] to
     give the first asset half the portfolio's risk. This is the useful
@@ -375,47 +474,10 @@ def risk_parity(
             )
         targets = targets / targets.sum()
 
-    # Start from inverse-volatility, which is the exact answer when the
-    # correlation matrix is the identity and a good start otherwise.
-    weights = 1.0 / np.sqrt(np.diag(matrix))
-    weights = weights / weights.sum()
-
-    # Row i of this is column i of the matrix, contiguous. The matrix is
-    # validated symmetric only to a tolerance, so its rows are not used in
-    # place of its columns: (Sigma w) moves by Sigma[:, i] when w_i moves.
-    columns = np.ascontiguousarray(matrix.T)
-    # Scalars as Python floats: the same IEEE arithmetic as numpy's float64
-    # scalars, without their per-operation overhead.
-    diagonal = np.diag(matrix).tolist()
-    budget_shares = targets.tolist()
-
-    converged = False
-    iterations = 0
-    for iterations in range(1, int(max_iterations) + 1):
-        previous = weights.copy()
-        volatility = _portfolio_volatility(weights, matrix)
-        if volatility <= 0:
-            break
-        marginal = matrix @ weights
-        for i in range(n):
-            # The coordinate update that solves w_i * (Sigma w)_i = b_i * sigma^2
-            variance_i = diagonal[i]
-            current = weights.item(i)
-            others = marginal.item(i) - variance_i * current
-            discriminant = (
-                others**2 + 4.0 * variance_i * budget_shares[i] * volatility**2
-            )
-            updated = (-others + math.sqrt(max(discriminant, 0.0))) / (2.0 * variance_i)
-            # Only w_i moved, so Sigma w moves by one column times the step:
-            # O(n) here instead of a fresh O(n^2) product, which made each
-            # sweep O(n^3). The product is rebuilt exactly at the top of
-            # every sweep, so rounding cannot accumulate beyond one sweep.
-            marginal += columns[i] * (updated - current)
-            weights[i] = updated
-        weights = weights / weights.sum()
-        if np.max(np.abs(weights - previous)) < tolerance:
-            converged = True
-            break
+    with single_threaded_blas():
+        weights, converged, iterations = _risk_budget_newton(
+            matrix, targets, int(max_iterations), tolerance
+        )
 
     contributions = _risk_contributions(weights, matrix)
     total = contributions.sum()
@@ -706,7 +768,7 @@ def _native_correlation_mode() -> str:
             mode = "pandas"
         if mode == "pandas":
             logger.info(
-                "hierarchical_risk_parity: the native correlation kernel does "
+                "The native correlation kernel does "
                 "not reproduce this pandas (%s) on its probe; frame.corr() "
                 "computes the correlation matrix instead.",
                 pd.__version__,

@@ -139,9 +139,11 @@ class TestRiskParity:
             risk_parity(pd.DataFrame([[0.04]], index=["A"], columns=["A"]))
 
     def test_failure_to_converge_is_reported_rather_than_hidden(self):
+        # One Newton step from inverse volatility leaves a share error of
+        # about 1e-3 on this matrix: not converged, and said so.
         result = risk_parity(_cov(), max_iterations=1)
-        if not result["converged"]:
-            assert any("DID NOT CONVERGE" in w for w in result["warnings"])
+        assert not result["converged"] and result["iterations"] == 1
+        assert any("DID NOT CONVERGE" in w for w in result["warnings"])
 
 
 class TestHierarchicalRiskParity:

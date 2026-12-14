@@ -317,6 +317,29 @@ class TestAcerbiSzekely:
         blocks = acerbi_szekely_z2(realized, var, es, 0.025, n_simulations=3000)
         assert blocks == whole
 
+    @pytest.mark.parametrize("block", [None, 250 * 7])
+    def test_the_null_is_z2_of_each_simulated_path(self, monkeypatch, block):
+        """The simulation works in place in reused buffers; its p-value is
+        the share of `_z2` over freshly drawn paths below the observed Z2,
+        to the bit, with a short last block included."""
+        from standard_quant_tools.metrics import var_backtest
+
+        if block is not None:
+            monkeypatch.setattr(var_backtest, "_Z2_DRAWS_PER_BLOCK", block)
+        rng = np.random.default_rng(12)
+        realized, var, es = _true_forecasts(rng, 250, 0.975)
+        realized[::17] -= 0.03  # more breaches than the forecasts expect
+        p = 0.025
+        z = float(stats.norm.ppf(1.0 - p))
+        scale = (es - var) / (float(stats.norm.pdf(z)) / p - z)
+        location = scale * z - var
+        observed = float(var_backtest._z2(realized, var, es, p))
+        draws = np.random.default_rng(0).standard_normal((3001, 250))
+        simulated = var_backtest._z2(location + scale * draws, var, es, p)
+        out = acerbi_szekely_z2(realized, var, es, p, n_simulations=3001)
+        assert out["z2"] == observed
+        assert out["p_value"] == int(np.sum(simulated < observed)) / 3001
+
     def test_es_not_beyond_var_is_null_with_the_reason(self):
         realized = np.full(100, 0.001)
         out = acerbi_szekely_z2(realized, np.full(100, 0.02), np.full(100, 0.02), 0.01)

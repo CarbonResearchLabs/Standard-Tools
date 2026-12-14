@@ -241,11 +241,29 @@ def acerbi_szekely_z2(
     rng = np.random.default_rng(int(random_seed))
     below = 0
     done = 0
-    rows = max(1, _Z2_DRAWS_PER_BLOCK // len(realized))
+    n_dates = len(realized)
+    rows = max(1, _Z2_DRAWS_PER_BLOCK // n_dates)
+    # `_z2` on each block of simulated paths, in place in two buffers
+    # reused block to block: the same draws, the same products and sums in
+    # the same order, so the same Z2 values, without a fresh array for
+    # each intermediate.
+    draws_buffer = np.empty((min(rows, int(n_simulations)), n_dates))
+    outside_buffer = np.empty(draws_buffer.shape, dtype=bool)
+    loss_var = -var
+    tail_es = p * es
     while done < n_simulations:
         size = min(rows, n_simulations - done)
-        draws = location + scale * rng.standard_normal((size, len(realized)))
-        below += int(np.sum(_z2(draws, var, es, p) < observed))
+        draws = draws_buffer[:size]
+        outside = outside_buffer[:size]
+        rng.standard_normal(out=draws)
+        np.multiply(scale, draws, out=draws)
+        np.add(location, draws, out=draws)
+        np.less(draws, loss_var, out=outside)
+        np.logical_not(outside, out=outside)
+        np.copyto(draws, 0.0, where=outside)
+        np.divide(draws, tail_es, out=draws)
+        simulated = draws.sum(axis=-1) / n_dates + 1.0
+        below += int(np.sum(simulated < observed))
         done += size
     out.update(
         z2=observed,
