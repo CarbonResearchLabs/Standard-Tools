@@ -47,8 +47,26 @@ from typing import Any, Dict, List, Literal, Optional
 import numpy as np
 import pandas as pd
 
-from standard_quant_tools.equity.normalize import _check_panel, _rank_rows, _zscore_rows
+from standard_quant_tools.equity.normalize import (
+    _check_panel,
+    _rank_rows,
+    _row_corr,
+    _row_ranks,
+    _row_varies,
+    _zscore_rows,
+)
 from standard_quant_tools.error import ValidationError
+
+_cpp_core: Any = None
+HAS_CPP = False
+try:
+    from standard_quant_tools import (
+        _sqt_core as _cpp_core,  # type: ignore[attr-defined]
+    )
+
+    HAS_CPP = hasattr(_cpp_core, "cross_sectional_correlation")
+except ImportError:
+    pass
 
 __all__ = ["combine_scores"]
 
@@ -56,20 +74,34 @@ _CORRELATION_WARNING = 0.7
 
 
 def _spearman_mean(a: np.ndarray, b: np.ndarray) -> Optional[float]:
-    corrs: List[float] = []
-    for i in range(a.shape[0]):
-        both = ~np.isnan(a[i]) & ~np.isnan(b[i])
-        if both.sum() < 3:
-            continue
-        ra = pd.Series(a[i][both]).rank(method="average").to_numpy()
-        rb = pd.Series(b[i][both]).rank(method="average").to_numpy()
-        ra = ra - ra.mean()  # a new array: to_numpy() may be read-only
-        rb = rb - rb.mean()
-        denom = math.sqrt(float(np.sum(ra * ra)) * float(np.sum(rb * rb)))
-        if not denom > 0.0:
-            continue
-        corrs.append(float(np.sum(ra * rb)) / denom)
-    return float(np.mean(corrs)) if corrs else None
+    """Mean over dates of the Spearman correlation of two rows, over the
+    names present in both; a date with fewer than 3 such names, or with
+    either side constant across them, has no correlation and is skipped."""
+    both = ~np.isnan(a) & ~np.isnan(b)
+    if HAS_CPP:
+        n_dates, n_names = a.shape
+        codes = np.repeat(np.arange(n_dates, dtype=np.int64), n_names)
+        corr = _cpp_core.cross_sectional_correlation(
+            np.ascontiguousarray(a).ravel(),
+            np.ascontiguousarray(b).ravel(),
+            codes,
+            n_dates,
+            True,
+        )
+        # The kernel reports a date with a constant side as 0.0, or as a
+        # rounding residue of order 1e-16 when the mean rank is not exact
+        # in binary, so a constant side is found from the values instead.
+        keep = (
+            (both.sum(axis=1) >= 3)
+            & _row_varies(np.where(both, a, np.nan))
+            & _row_varies(np.where(both, b, np.nan))
+        )
+    else:
+        corr = _row_corr(
+            _row_ranks(np.where(both, a, np.nan)), _row_ranks(np.where(both, b, np.nan))
+        )
+        keep = (both.sum(axis=1) >= 3) & np.isfinite(corr)
+    return float(np.mean(corr[keep])) if keep.any() else None
 
 
 def combine_scores(

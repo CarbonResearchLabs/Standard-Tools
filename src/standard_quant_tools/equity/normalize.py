@@ -50,7 +50,6 @@ score or exposure, winsor limits outside 0 <= lower < upper <= 1, and a
 
 from __future__ import annotations
 
-import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -58,6 +57,17 @@ import pandas as pd
 
 from standard_quant_tools._blas import single_threaded_blas
 from standard_quant_tools.error import ValidationError
+
+_cpp_core: Any = None
+HAS_CPP = False
+try:
+    from standard_quant_tools import (
+        _sqt_core as _cpp_core,  # type: ignore[attr-defined]
+    )
+
+    HAS_CPP = hasattr(_cpp_core, "rank_by_date")
+except ImportError:
+    pass
 
 __all__ = ["STEPS", "normalize_scores", "residualize_rows"]
 
@@ -122,43 +132,92 @@ def _check_min_names(min_names: Any) -> int:
 # --------------------------------------------------------------------------
 
 
+def _row_varies(values: np.ndarray) -> np.ndarray:
+    """Per row, whether the non-NaN values are not all equal.
+
+    Dispersion is decided on the values themselves, not on a computed
+    standard deviation: the mean of n copies of 0.1 is not exactly 0.1, so
+    a constant row has a standard deviation of about 1e-17 rather than 0,
+    and dividing by it turns a row with no spread into numbers of order 1.
+    """
+    if values.shape[1] == 0:
+        return np.zeros(values.shape[0], dtype=bool)
+    high = np.fmax.reduce(values, axis=1, initial=-np.inf)
+    low = np.fmin.reduce(values, axis=1, initial=np.inf)
+    return high > low
+
+
+def _row_ranks(values: np.ndarray) -> np.ndarray:
+    """Average ranks (1..n) along each row, ties averaged, NaN left NaN.
+
+    The same numbers as `DataFrame.rank(axis=1)`: the native kernel ranks
+    every date in one call, and pandas is used only without it.
+    """
+    values = np.ascontiguousarray(values, dtype=np.float64)
+    n_rows, n_cols = values.shape
+    if HAS_CPP and values.size:
+        codes = np.repeat(np.arange(n_rows, dtype=np.int64), n_cols)
+        ranked = _cpp_core.rank_by_date(values.reshape(-1, 1), codes, n_rows)
+        return ranked.reshape(n_rows, n_cols)
+    return pd.DataFrame(values).rank(axis=1, method="average").to_numpy()
+
+
+def _row_corr(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Pearson correlation along each row over cells finite in both; NaN on
+    rows with fewer than two such cells or no variance in either.
+
+    On ranks every sum here is exact, so the result is the same to the bit
+    as correlating each row's compacted ranks one date at a time."""
+    mask = np.isfinite(x) & np.isfinite(y)
+    count = mask.sum(axis=1)
+    xs = np.where(mask, x, 0.0)
+    ys = np.where(mask, y, 0.0)
+    safe = np.maximum(count, 1)
+    dx = np.where(mask, xs - (xs.sum(axis=1) / safe)[:, None], 0.0)
+    dy = np.where(mask, ys - (ys.sum(axis=1) / safe)[:, None], 0.0)
+    cov = (dx * dy).sum(axis=1)
+    denom = np.sqrt((dx * dx).sum(axis=1) * (dy * dy).sum(axis=1))
+    out = np.full(x.shape[0], np.nan)
+    ok = (
+        (count >= 2)
+        & (denom > 0.0)
+        & _row_varies(np.where(mask, x, np.nan))
+        & _row_varies(np.where(mask, y, np.nan))
+    )
+    out[ok] = cov[ok] / denom[ok]
+    return out
+
+
 def _winsorize_rows(values: np.ndarray, lower: float, upper: float) -> np.ndarray:
     out = values.copy()
-    for i in range(values.shape[0]):
-        row = values[i]
-        finite = ~np.isnan(row)
-        if finite.sum() < 2:
-            continue
-        lo, hi = np.quantile(row[finite], [lower, upper])
-        out[i, finite] = np.minimum(np.maximum(row[finite], lo), hi)
+    rows = (~np.isnan(values)).sum(axis=1) >= 2
+    if rows.any():
+        block = values[rows]
+        # nanquantile drops each row's NaN and takes np.quantile of the rest,
+        # so the bounds are those of the compacted row; NaN stays NaN below.
+        lo, hi = np.nanquantile(block, [lower, upper], axis=1)
+        out[rows] = np.minimum(np.maximum(block, lo[:, None]), hi[:, None])
     return out
 
 
 def _zscore_rows(values: np.ndarray, min_names: int) -> np.ndarray:
     out = np.full_like(values, np.nan)
-    for i in range(values.shape[0]):
-        row = values[i]
-        finite = ~np.isnan(row)
-        if finite.sum() < min_names:
-            continue
-        x = row[finite]
-        sd = float(np.std(x, ddof=1))
-        if not sd > 0.0:
-            continue
-        out[i, finite] = (x - float(np.mean(x))) / sd
+    rows = ((~np.isnan(values)).sum(axis=1) >= min_names) & _row_varies(values)
+    if rows.any():
+        block = values[rows]
+        mean = np.nanmean(block, axis=1)
+        sd = np.nanstd(block, axis=1, ddof=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            scaled = (block - mean[:, None]) / sd[:, None]
+        out[rows] = np.where((sd > 0.0)[:, None], scaled, np.nan)
     return out
 
 
 def _rank_rows(values: np.ndarray) -> np.ndarray:
-    out = np.full_like(values, np.nan)
-    for i in range(values.shape[0]):
-        row = values[i]
-        finite = ~np.isnan(row)
-        n = int(finite.sum())
-        if n < 2:
-            continue
-        ranks = pd.Series(row[finite]).rank(method="average").to_numpy()
-        out[i, finite] = (ranks - 1.0) / (n - 1.0) - 0.5
+    n = (~np.isnan(values)).sum(axis=1)[:, None].astype(np.float64)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        out = (_row_ranks(values) - 1.0) / (n - 1.0) - 0.5
+    out[n[:, 0] < 2] = np.nan
     return out
 
 
@@ -172,18 +231,38 @@ def _group_codes(columns: Sequence[Any], groups: Dict[str, str]) -> np.ndarray:
     )
 
 
+def _group_cells(
+    values: np.ndarray, codes: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """The mapped, non-NaN cells as (rows, cols, x, key, n_groups): `key`
+    numbers each (date, group) pair so one bincount sums every group of
+    every date at once."""
+    present = ~np.isnan(values) & (codes >= 0)[None, :]
+    rows, cols = np.nonzero(present)
+    n_groups = int(codes.max()) + 1 if codes.size else 0
+    key = rows * n_groups + codes[cols]
+    return rows, cols, values[rows, cols], key, n_groups
+
+
 def _group_demean_rows(values: np.ndarray, codes: np.ndarray) -> np.ndarray:
     out = np.full_like(values, np.nan)
-    for i in range(values.shape[0]):
-        row = values[i]
-        present = ~np.isnan(row) & (codes >= 0)
-        for code in np.unique(codes[present]):
-            members = present & (codes == code)
-            if members.sum() < 2:
-                continue
-            x = row[members]
-            out[i, members] = x - float(np.mean(x))
+    rows, cols, x, key, n_groups = _group_cells(values, codes)
+    if x.size == 0:
+        return out
+    size = values.shape[0] * n_groups
+    sums = np.bincount(key, weights=x, minlength=size)
+    counts = np.bincount(key, minlength=size)
+    keep = counts[key] >= 2  # a group of one has no within-group position
+    k = key[keep]
+    out[rows[keep], cols[keep]] = x[keep] - sums[k] / counts[k]
     return out
+
+
+# A date is solved by lstsq instead when an exposure barely varies on it
+# (centred sum of squares under this share of the raw one) or is this close
+# to a combination of the exposures before it (1 - R^2 below it): there the
+# answer turns on lstsq's cut-off for small singular values.
+_ILL_CONDITIONED = 1e-8
 
 
 def residualize_rows(
@@ -191,22 +270,59 @@ def residualize_rows(
 ) -> np.ndarray:
     """Each row (a date) of `values` less its OLS fit on an intercept and
     the same row of each exposure: the per-date `residualize`, shared with
-    the modeling pipeline's step of that name."""
+    the modeling pipeline's step of that name.
+
+    Every date is solved at once. Centring each row on its usable names
+    removes the intercept; each exposure, less its projection on the ones
+    before it (modified Gram-Schmidt), is then projected out of the score.
+    The residual is the least-squares one, and as accurate as lstsq's. A
+    date with a near-constant or near-collinear exposure is solved by
+    lstsq on its own."""
     out = np.full_like(values, np.nan)
-    k = len(exposures)
-    with single_threaded_blas():
-        for i in range(values.shape[0]):
-            y = values[i]
-            usable = ~np.isnan(y)
-            for e in exposures:
-                usable &= ~np.isnan(e[i])
-            if usable.sum() < k + min_names:
-                continue
-            design = np.column_stack(
-                [np.ones(int(usable.sum()))] + [e[i][usable] for e in exposures]
+    usable = ~np.isnan(values)
+    for e in exposures:
+        usable &= ~np.isnan(e)
+    n = usable.sum(axis=1)
+    fit = n >= len(exposures) + min_names
+    if not fit.any():
+        return out
+    safe = np.maximum(n, 1)[:, None]
+
+    def centred(x: np.ndarray) -> np.ndarray:
+        filled = np.where(usable, x, 0.0)
+        return np.where(usable, filled - filled.sum(axis=1)[:, None] / safe, 0.0)
+
+    def along(direction: np.ndarray, target: np.ndarray, ss: np.ndarray) -> np.ndarray:
+        return ((direction * target).sum(axis=1) / ss)[:, None] * direction
+
+    resid = centred(values)
+    closed = fit.copy()
+    basis: List[Tuple[np.ndarray, np.ndarray]] = []
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for e in exposures:
+            ec = centred(e)
+            q = ec
+            for b, b_ss in basis:
+                q = q - along(b, q, b_ss)
+            ec_ss = (ec * ec).sum(axis=1)
+            q_ss = (q * q).sum(axis=1)
+            raw_ss = (np.where(usable, e, 0.0) ** 2).sum(axis=1)
+            closed &= (ec_ss > _ILL_CONDITIONED * raw_ss) & (
+                q_ss > _ILL_CONDITIONED * ec_ss
             )
-            coef, *_ = np.linalg.lstsq(design, y[usable], rcond=None)
-            out[i, usable] = y[usable] - design @ coef
+            basis.append((q, q_ss))
+            resid = resid - along(q, resid, q_ss)
+    cells = usable & closed[:, None]
+    out[cells] = resid[cells]
+
+    with single_threaded_blas():
+        for i in np.flatnonzero(fit & ~closed):
+            row = usable[i]
+            design = np.column_stack(
+                [np.ones(int(row.sum()))] + [e[i][row] for e in exposures]
+            )
+            coef, *_ = np.linalg.lstsq(design, values[i][row], rcond=None)
+            out[i, row] = values[i][row] - design @ coef
     return out
 
 
@@ -218,20 +334,11 @@ def residualize_rows(
 def _mean_row_correlation(a: np.ndarray, b: np.ndarray) -> Tuple[Optional[float], int]:
     """Mean over dates of the Pearson correlation of two rows; dates with
     fewer than 3 paired names or no dispersion are skipped."""
-    corrs: List[float] = []
-    for i in range(a.shape[0]):
-        both = ~np.isnan(a[i]) & ~np.isnan(b[i])
-        if both.sum() < 3:
-            continue
-        x = a[i][both] - a[i][both].mean()
-        y = b[i][both] - b[i][both].mean()
-        denom = math.sqrt(float(np.sum(x * x)) * float(np.sum(y * y)))
-        if not denom > 0.0:
-            continue
-        corrs.append(float(np.sum(x * y)) / denom)
-    if not corrs:
+    corr = _row_corr(a, b)
+    keep = ((~np.isnan(a) & ~np.isnan(b)).sum(axis=1) >= 3) & np.isfinite(corr)
+    if not keep.any():
         return None, 0
-    return float(np.mean(corrs)), len(corrs)
+    return float(np.mean(corr[keep])), int(keep.sum())
 
 
 def _mean_group_r2(
@@ -239,25 +346,26 @@ def _mean_group_r2(
 ) -> Tuple[Optional[float], int]:
     """Mean over dates of the R^2 of a regression of the row on group dummies
     (between-group sum of squares over total), mapped names only."""
-    r2s: List[float] = []
-    for i in range(values.shape[0]):
-        row = values[i]
-        present = ~np.isnan(row) & (codes >= 0)
-        if present.sum() < 3:
-            continue
-        x = row[present]
-        c = codes[present]
-        total = float(np.sum((x - x.mean()) ** 2))
-        if not total > 0.0:
-            continue
-        within = 0.0
-        for code in np.unique(c):
-            g = x[c == code]
-            within += float(np.sum((g - g.mean()) ** 2))
-        r2s.append(max(0.0, 1.0 - within / total))
-    if not r2s:
+    n_dates = values.shape[0]
+    rows, cols, x, key, n_groups = _group_cells(values, codes)
+    if x.size == 0:
         return None, 0
-    return float(np.mean(r2s)), len(r2s)
+    size = n_dates * n_groups
+    group_mean = (
+        np.bincount(key, weights=x, minlength=size)
+        / np.maximum(np.bincount(key, minlength=size), 1)
+    )[key]
+    count = np.bincount(rows, minlength=n_dates)
+    date_mean = np.bincount(rows, weights=x, minlength=n_dates) / np.maximum(count, 1)
+    total = np.bincount(rows, weights=(x - date_mean[rows]) ** 2, minlength=n_dates)
+    within = np.bincount(rows, weights=(x - group_mean) ** 2, minlength=n_dates)
+    mapped = np.full(values.shape, np.nan)
+    mapped[rows, cols] = x
+    keep = (count >= 3) & (total > 0.0) & _row_varies(mapped)
+    if not keep.any():
+        return None, 0
+    r2 = np.maximum(0.0, 1.0 - within[keep] / total[keep])
+    return float(np.mean(r2)), int(keep.sum())
 
 
 # --------------------------------------------------------------------------

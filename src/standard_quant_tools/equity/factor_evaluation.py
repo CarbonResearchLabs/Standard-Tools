@@ -67,6 +67,7 @@ import numpy as np
 import pandas as pd
 
 from standard_quant_tools._blas import single_threaded_blas
+from standard_quant_tools.equity.normalize import _row_corr, _row_ranks, _row_varies
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.modeling.validation.comparison import newey_west_variance
 
@@ -217,35 +218,12 @@ def _nw_test(values: np.ndarray, lag: int) -> Tuple[Optional[float], Optional[fl
     return t_stat, _two_sided_p(t_stat)
 
 
-def _row_corr(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-    """Pearson correlation along each row over cells finite in both; NaN on
-    rows with fewer than two such cells or no variance in either."""
-    mask = np.isfinite(x) & np.isfinite(y)
-    count = mask.sum(axis=1)
-    xs = np.where(mask, x, 0.0)
-    ys = np.where(mask, y, 0.0)
-    safe = np.maximum(count, 1)
-    dx = np.where(mask, xs - (xs.sum(axis=1) / safe)[:, None], 0.0)
-    dy = np.where(mask, ys - (ys.sum(axis=1) / safe)[:, None], 0.0)
-    cov = (dx * dy).sum(axis=1)
-    denom = np.sqrt((dx * dx).sum(axis=1) * (dy * dy).sum(axis=1))
-    out = np.full(x.shape[0], np.nan)
-    ok = (count >= 2) & (denom > 0.0)
-    out[ok] = cov[ok] / denom[ok]
-    return out
-
-
-def _row_rank(x: np.ndarray) -> np.ndarray:
-    """Average ranks (1..n) along each row, NaN cells left NaN."""
-    return pd.DataFrame(x).rank(axis=1, method="average").to_numpy()
-
-
 def _ic(score: np.ndarray, fwd: np.ndarray, method: str) -> np.ndarray:
     mask = np.isfinite(score) & np.isfinite(fwd)
     s = np.where(mask, score, np.nan)
     f = np.where(mask, fwd, np.nan)
     if method == "spearman":
-        s, f = _row_rank(s), _row_rank(f)
+        s, f = _row_ranks(s), _row_ranks(f)
     return _row_corr(s, f)
 
 
@@ -254,8 +232,8 @@ def _spearman_1d(x: np.ndarray, y: np.ndarray) -> Optional[float]:
     if mask.sum() < 3:
         return None
     value = _row_corr(
-        _row_rank(np.where(mask, x, np.nan)[None, :]),
-        _row_rank(np.where(mask, y, np.nan)[None, :]),
+        _row_ranks(np.where(mask, x, np.nan)[None, :]),
+        _row_ranks(np.where(mask, y, np.nan)[None, :]),
     )[0]
     return float(value) if math.isfinite(value) else None
 
@@ -443,7 +421,7 @@ def evaluate_factor(
     # quantile portfolios
     s_eval = np.where(valid, score, np.nan)[evaluated]
     f_eval = np.where(valid, fwd, np.nan)[evaluated]
-    ranks = _row_rank(s_eval)
+    ranks = _row_ranks(s_eval)
     n_row = np.isfinite(s_eval).sum(axis=1)[:, None]
     with np.errstate(invalid="ignore"):
         quantile = np.ceil(ranks * n_quantiles / n_row)
@@ -657,7 +635,7 @@ def fama_macbeth(
             x = stacked[i][mask]
             y = fwd[i][mask]
             sd = x.std(axis=0, ddof=1)
-            if not np.all(sd > 0):
+            if not (np.all(sd > 0) and np.all(_row_varies(x.T))):
                 n_flat += 1
                 continue
             if standardize:

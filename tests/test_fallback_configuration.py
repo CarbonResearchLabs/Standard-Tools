@@ -47,6 +47,8 @@ NATIVE_AWARE_MODULES = (
     "backtest.monte_carlo",
     "backtest.portfolio_engine",
     "backtest.strategies",
+    "equity.composite",
+    "equity.normalize",
     "equity.price_factors",
     "indicators.momentum",
     "indicators.panel",
@@ -93,7 +95,7 @@ _FLAGS = """
 
 class TestTheSwitchReachesEveryModule:
     def test_all_of_them_fall_back_together(self):
-        """One name made unimportable flips all twenty-three, because they all
+        """One name made unimportable flips all twenty-five, because they all
         import the same one. No module needed changing."""
         import json
 

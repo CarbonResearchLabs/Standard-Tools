@@ -44,13 +44,13 @@ from typing import Any, Dict, Hashable, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
 
+from standard_quant_tools.equity.normalize import _row_ranks
 from standard_quant_tools.equity.price_factors import (
     _SURVIVORSHIP_WARNING,
-    _compound,
     _few_names_warning,
     _needed,
-    _rolling,
     _split_market,
     _validate_coverage,
     _validate_returns,
@@ -115,14 +115,39 @@ def _validate_groups(groups: Any) -> Optional[Dict[Hashable, str]]:
     return {k: str(v) for k, v in groups.items()}
 
 
+def _rolling_compound(values: np.ndarray, window: int, need: int) -> np.ndarray:
+    """prod(1 + r) - 1 over the `window` rows ending at each t, over the
+    present returns; NaN where fewer than `need` are present and before the
+    first full window.
+
+    The product runs over a no-copy sliding view of the rows, multiplying
+    them in time order, and the counts come from an integer running sum, so
+    every value is the one a loop over the windows would compute."""
+    present = np.isfinite(values)
+    growth = np.where(present, 1.0 + values, 1.0)
+    out = np.full(values.shape, np.nan)
+    n_windows = values.shape[0] - window + 1
+    if n_windows <= 0:
+        return out
+    running = np.zeros((values.shape[0] + 1, values.shape[1]), dtype=np.int64)
+    np.cumsum(present, axis=0, out=running[1:])
+    counts = running[window:] - running[:n_windows]
+    compounded = np.prod(sliding_window_view(growth, window, axis=0), axis=-1) - 1.0
+    compounded[counts < need] = np.nan
+    out[window - 1 :] = compounded
+    return out
+
+
 def _percentile(frame: pd.DataFrame) -> pd.DataFrame:
-    ranks = frame.rank(axis=1, method="average")
-    counts = frame.notna().sum(axis=1)
-    pct = (ranks - 1.0).div((counts - 1).where(counts > 1), axis=0)
+    values = frame.to_numpy(dtype=np.float64)
+    present = ~np.isnan(values)
+    counts = present.sum(axis=1)
+    spread = np.where(counts > 1, counts - 1.0, np.nan)
+    pct = (_row_ranks(values) - 1.0) / spread[:, None]
     single = counts == 1
     if single.any():
-        pct.loc[single] = pct.loc[single].where(frame.loc[single].isna(), 0.5)
-    return pct
+        pct[single] = np.where(present[single], 0.5, np.nan)
+    return pd.DataFrame(pct, index=frame.index, columns=frame.columns)
 
 
 def _none_if_nan(value: float) -> Optional[float]:
@@ -180,8 +205,8 @@ def relative_strength(
     excess: Dict[int, pd.DataFrame] = {}
     for w in wins:
         need = _needed(cov, w)
-        stock = _rolling(r, w, lambda s: _compound(r[s], need))
-        bench = _rolling(m, w, lambda s: _compound(m[s], need))
+        stock = _rolling_compound(r, w, need)
+        bench = _rolling_compound(m, w, need)
         raw[w] = pd.DataFrame(stock, index=scored.index, columns=scored.columns)
         excess[w] = pd.DataFrame(
             stock - bench, index=scored.index, columns=scored.columns
@@ -228,7 +253,13 @@ def relative_strength(
             if len(values) >= 2:
                 group_median[w][g] = float(np.median(values.to_numpy()))
 
-    last_score = score.loc[last]
+    # Plain dicts: a label lookup per ticker in a frame costs far more than
+    # the arithmetic it fetches.
+    last_score = dict(zip(scored.columns, score.loc[last].to_numpy()))
+    last_excess = {
+        w: dict(zip(scored.columns, excess[w].loc[last].to_numpy())) for w in wins
+    }
+    last_raw = {w: dict(zip(scored.columns, raw[w].loc[last].to_numpy())) for w in wins}
     order = sorted(
         scored.columns,
         key=lambda t: (
@@ -246,11 +277,11 @@ def relative_strength(
         if value is not None:
             next_rank += 1
         for w in wins:
-            entry[f"excess_{w}"] = _none_if_nan(excess[w].at[last, ticker])
+            entry[f"excess_{w}"] = _none_if_nan(last_excess[w][ticker])
         group = group_map.get(ticker) if group_map is not None else None
         entry["group"] = group
         for w in wins:
-            own = raw[w].at[last, ticker]
+            own = last_raw[w][ticker]
             med = group_median[w].get(group) if group is not None else None
             entry[f"excess_vs_group_{w}"] = (
                 _none_if_nan(own - med) if med is not None else None
