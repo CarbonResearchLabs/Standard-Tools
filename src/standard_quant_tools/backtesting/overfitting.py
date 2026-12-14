@@ -60,7 +60,11 @@ from standard_quant_tools.backtest.robustness import (
 from standard_quant_tools.constants import EULER_MASCHERONI as _EULER_MASCHERONI
 from standard_quant_tools.constants import TRADING_DAYS_PER_YEAR
 from standard_quant_tools.error import ValidationError
-from standard_quant_tools.metrics.risk_metrics import annualized_sharpe
+from standard_quant_tools.metrics.risk_metrics import (
+    DISPERSION_RTOL,
+    annualized_sharpe,
+    has_no_dispersion,
+)
 
 # Optional native fast path for the reality check's draw loop. The numpy
 # loop in `_rc_bootstrap_means` stays as the fallback.
@@ -119,12 +123,38 @@ def _sharpe(values: np.ndarray, periods: int = TRADING_DAYS) -> float:
     their own copies of the same three statements without it. All three
     call one function now.
 
-    This wrapper stays because the DEFAULT is load-bearing: the CSCV split
-    below calls `_sharpe(column)` with no period argument, and the shared
-    primitive deliberately defaults to un-annualized so the per-trade caller
-    can use it too.
+    The shared primitive deliberately defaults to un-annualized so the
+    per-trade caller can use it too; this one defaults to this module's
+    period count.
     """
     return annualized_sharpe(values, periods)
+
+
+def _column_sharpes(
+    columns: np.ndarray, flat_bound: float, periods: int = TRADING_DAYS
+) -> np.ndarray:
+    """
+    `_sharpe` of every row of a C-contiguous 2-D array (one configuration
+    per row), equal bit for bit to calling it on each row.
+
+    Each row is contiguous, so numpy's mean and sample std reduce it with
+    the same summation as the 1-D call, and the ratio is formed in the same
+    order. A row `annualized_sharpe` would call unmeasurable -- under two
+    points, a NaN, or no dispersion (`has_no_dispersion`) -- is NaN here
+    too. A row has no dispersion only if its std is at most its largest
+    magnitude times the tolerance, so only rows whose std is at most
+    `flat_bound` (twice that for the largest magnitude in the whole frame)
+    are tested exactly.
+    """
+    if columns.shape[1] < 2:
+        return np.full(columns.shape[0], np.nan)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        stds = columns.std(axis=1, ddof=1)
+        sharpes = columns.mean(axis=1) / stds * math.sqrt(periods)
+    for row in np.flatnonzero(~(stds > flat_bound)):
+        if has_no_dispersion(columns[row], float(stds[row])):
+            sharpes[row] = np.nan
+    return sharpes
 
 
 # ── the multiple-testing correction ─────────────────────────────────────
@@ -336,7 +366,11 @@ def probability_of_backtest_overfitting(
 
     chunks = np.array_split(np.arange(len(frame)), n_splits)
     half = n_splits // 2
-    values = frame.to_numpy()
+    # One row per configuration, so each split's columns are gathered as
+    # contiguous rows -- see `_column_sharpes`.
+    by_configuration = np.ascontiguousarray(frame.to_numpy().T)
+    with np.errstate(invalid="ignore"):
+        flat_bound = 2.0 * float(np.nanmax(np.abs(by_configuration))) * DISPERSION_RTOL
 
     logits: List[float] = []
     ranks_out: List[float] = []
@@ -353,12 +387,8 @@ def probability_of_backtest_overfitting(
         test_rows = np.concatenate(
             [chunks[c] for c in range(n_splits) if c not in combination]
         )
-        in_sample = np.array(
-            [_sharpe(values[train_rows, j]) for j in range(values.shape[1])]
-        )
-        out_sample = np.array(
-            [_sharpe(values[test_rows, j]) for j in range(values.shape[1])]
-        )
+        in_sample = _column_sharpes(by_configuration[:, train_rows], flat_bound)
+        out_sample = _column_sharpes(by_configuration[:, test_rows], flat_bound)
         if not np.isfinite(in_sample).any() or not np.isfinite(out_sample).any():
             continue
         best = int(np.nanargmax(in_sample))

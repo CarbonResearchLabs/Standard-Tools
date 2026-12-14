@@ -185,11 +185,18 @@ def _assert_continuous_calendar(
         )
     if len(dates) < 2:
         return
-    gaps = pd.Series(dates).diff().dropna()
+    # Business days from each date to the next: `len(pd.bdate_range(prev,
+    # curr)) - 1`, counted by numpy. busday_count counts [prev, curr), so
+    # the day after curr is the end, and the one subtracted is prev's own
+    # session -- exactly the range's count, weekend endpoints included.
+    stamps = pd.DatetimeIndex(dates)
+    if stamps.tz is not None:
+        stamps = stamps.tz_localize(None)
+    days = stamps.normalize().to_numpy().astype("datetime64[D]")
+    steps = np.busday_count(days[:-1], days[1:] + np.timedelta64(1, "D")) - 1
     business_gaps = [
-        (prev, curr)
-        for prev, curr, delta in zip(dates[:-1], dates[1:], gaps)
-        if len(pd.bdate_range(prev, curr)) - 1 > _MAX_GAP_BUSINESS_DAYS
+        (dates[i], dates[i + 1])
+        for i in np.flatnonzero(steps > _MAX_GAP_BUSINESS_DAYS).tolist()
     ]
     if business_gaps:
         first_prev, first_curr = business_gaps[0]

@@ -84,9 +84,14 @@ def normalize_identifiers(obj: Any) -> Any:
     """
     if isinstance(obj, str):
         return _VOLATILE_ID_RE.sub("<run_id>", obj)
+    # Nothing in a dict or list of plain floats to rewrite: copied whole.
     if isinstance(obj, dict):
+        if all(type(v) is float for v in obj.values()):
+            return dict(obj)
         return {k: normalize_identifiers(v) for k, v in obj.items()}
     if isinstance(obj, list):
+        if all(type(v) is float for v in obj):
+            return list(obj)
         return [normalize_identifiers(v) for v in obj]
     if isinstance(obj, tuple):
         return tuple(normalize_identifiers(v) for v in obj)

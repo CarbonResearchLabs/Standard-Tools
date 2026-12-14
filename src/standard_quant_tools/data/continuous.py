@@ -220,6 +220,20 @@ def _parse(
         raise ValidationError("contracts is empty.")
     needs = {"volume": "volume", "open_interest": "open_interest"}.get(roll_rule)
 
+    # A chain repeats its dates: across one contract's prices, volume and
+    # open interest, and across overlapping contracts. A date given as text
+    # is parsed once; any other key (a Timestamp, a datetime, which may carry
+    # a time zone that equality ignores) is converted where it stands.
+    parsed: Dict[str, pd.Timestamp] = {}
+
+    def stamp(key: Any) -> pd.Timestamp:
+        if type(key) is not str:
+            return pd.Timestamp(key)
+        found = parsed.get(key)
+        if found is None:
+            found = parsed[key] = pd.Timestamp(key)
+        return found
+
     rows: Dict[str, Dict[str, Any]] = {}
     for index, item in enumerate(contracts):
         if not isinstance(item, Mapping):
@@ -239,7 +253,7 @@ def _parse(
                 "that was not supplied, and falling back to the front "
                 "contract would produce a series that never rolls."
             )
-        prices = {pd.Timestamp(k): float(v) for k, v in item["prices"].items()}
+        prices = {stamp(k): float(v) for k, v in item["prices"].items()}
         if not prices:
             raise ValidationError(f"contract {symbol!r} has no prices.")
         rows[symbol] = {
@@ -247,11 +261,10 @@ def _parse(
             "expiry": pd.Timestamp(item["expiry"]),
             "prices": prices,
             "volume": {
-                pd.Timestamp(k): float(v) for k, v in (item.get("volume") or {}).items()
+                stamp(k): float(v) for k, v in (item.get("volume") or {}).items()
             },
             "open_interest": {
-                pd.Timestamp(k): float(v)
-                for k, v in (item.get("open_interest") or {}).items()
+                stamp(k): float(v) for k, v in (item.get("open_interest") or {}).items()
             },
         }
     return rows

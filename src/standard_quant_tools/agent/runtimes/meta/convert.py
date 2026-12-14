@@ -153,13 +153,9 @@ def _predictions_to_score_panel(input_data, source):
     )
     # NaN is dropped rather than emitted: the pivot materializes every
     # (entity, date) pair, and a pair the model said nothing about is
-    # absent from a score panel, not scored as missing.
-    panel: Dict[str, Dict[str, float]] = {
-        str(entity): {
-            str(date): float(value) for date, value in wide[entity].dropna().items()
-        }
-        for entity in wide.columns
-    }
+    # absent from a score panel, not scored as missing. The same
+    # conversion `publish` and `resolve` use.
+    panel: Dict[str, Dict[str, float]] = handoff._frame_to_mapping(wide)
     return panel, notes
 
 

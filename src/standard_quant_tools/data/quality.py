@@ -125,10 +125,18 @@ def detect_missing_bars(
     expected = _calendar_sessions(calendar, first, last)
     basis = "calendar"
     if expected is None:
-        expected = pd.bdate_range(first, last)
+        # Monday to Friday from the first bar's day to the last's, as
+        # `pd.bdate_range(first, last)` gives them, built in numpy.
+        days = np.arange(
+            first.normalize().to_datetime64().astype("datetime64[D]"),
+            last.normalize().to_datetime64().astype("datetime64[D]")
+            + np.timedelta64(1, "D"),
+        )
+        expected = pd.DatetimeIndex(
+            days[np.is_busday(days, weekmask="1111100")].astype("datetime64[ns]")
+        )
         basis = "weekday"
-    actual = set(index.normalize())
-    gaps = [d for d in expected if d not in actual]
+    gaps = expected[~expected.isin(index.normalize())]
     return [
         {"date": str(d.date()), "weekday": d.strftime("%A"), "basis": basis}
         for d in gaps
@@ -154,22 +162,23 @@ def detect_volume_anomalies(
         return []
     volume = pd.to_numeric(df["Volume"], errors="coerce")
     trailing = volume.shift(1).rolling(window, min_periods=max(3, window // 2)).median()
+    values = volume.to_numpy(dtype=float, na_value=np.nan)
+    medians = trailing.to_numpy(dtype=float, na_value=np.nan)
+    # A missing volume is neither zero nor below anything, and a missing or
+    # non-positive median makes no bar thin.
+    with np.errstate(invalid="ignore"):
+        zero = values == 0
+        thin = ~zero & (medians > 0) & (values < thin_fraction * medians)
+    flagged = np.flatnonzero(zero | thin)
     out: List[Dict[str, Any]] = []
-    for stamp, value, median in zip(df.index, volume, trailing):
-        if pd.isna(value):
-            continue
-        if value == 0:
-            kind = "zero"
-        elif pd.notna(median) and median > 0 and value < thin_fraction * median:
-            kind = "thin"
-        else:
-            continue
+    for row, stamp in zip(flagged.tolist(), df.index[flagged]):
+        median = float(medians[row])
         out.append(
             {
                 "date": str(pd.Timestamp(stamp).date()),
-                "volume": float(value),
-                "trailing_median": float(median) if pd.notna(median) else None,
-                "kind": kind,
+                "volume": float(values[row]),
+                "trailing_median": None if np.isnan(median) else median,
+                "kind": "zero" if zero[row] else "thin",
             }
         )
     return out

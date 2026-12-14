@@ -26,6 +26,20 @@ from typing import Any
 
 def sanitize_for_json(obj: Any) -> Any:
     """Recursively replace non-finite floats with None."""
+    # Exact built-in types first: a tool's output is mostly plain floats and
+    # strings, and dicts and lists of floats, and each of these answers here
+    # what the general checks below give it (`x - x` is 0.0 for a finite
+    # float and NaN otherwise). A dict or list whose values are all plain
+    # floats is copied in one comprehension instead of a call per value.
+    kind = type(obj)
+    if kind is float:
+        return obj if obj - obj == 0.0 else None
+    if kind is str or obj is None:
+        return obj
+    if kind is dict and all(type(v) is float for v in obj.values()):
+        return {k: (v if v - v == 0.0 else None) for k, v in obj.items()}
+    if kind is list and all(type(v) is float for v in obj):
+        return [v if v - v == 0.0 else None for v in obj]
     if isinstance(obj, dict):
         return {k: sanitize_for_json(v) for k, v in obj.items()}
     # Tuples/sets encode as JSON arrays but were not walked by the original

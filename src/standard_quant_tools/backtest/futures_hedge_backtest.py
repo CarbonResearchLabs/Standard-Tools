@@ -175,20 +175,26 @@ def run_futures_hedge_backtest(
     # Sized through `futures_hedge`, which is where the dollar-beta ->
     # contracts arithmetic and the rounding live. Repeating it here would
     # be a second implementation of the one thing this whole runtime is for.
+    # Plain floats, read once: the per-bar loops below index them by
+    # position, which a Series' `.iloc` does at pandas' cost on every bar.
+    book_values: List[float] = book.to_numpy(dtype=float).tolist()
+    future_values: List[float] = futures.to_numpy(dtype=float).tolist()
+    beta_values: List[float] = betas.tolist()
+
     residual_fraction: List[float] = []
     exact: List[float] = []
     for i in range(len(index)):
         sized = futures_hedge(
-            portfolio_value=float(book.iloc[i]),
-            portfolio_beta=float(betas[i]),
-            future_price=float(futures.iloc[i]),
+            portfolio_value=book_values[i],
+            portfolio_beta=beta_values[i],
+            future_price=future_values[i],
             multiplier=multiplier,
             future_beta=future_beta,
         )
         exact.append(float(sized["contracts_exact"]))
         residual_fraction.append(
-            float(sized["residual_dollar_beta"]) / float(book.iloc[i])
-            if book.iloc[i]
+            float(sized["residual_dollar_beta"]) / book_values[i]
+            if book_values[i]
             else 0.0
         )
 
@@ -202,19 +208,17 @@ def run_futures_hedge_backtest(
         held_residual: List[float] = []
         current = 0.0
         for i in range(len(index)):
-            book_value = float(book.iloc[i])
-            dollar_beta = book_value * float(betas[i])
+            book_value = book_values[i]
+            dollar_beta = book_value * beta_values[i]
             residual = (
-                dollar_beta
-                + current * float(futures.iloc[i]) * multiplier * future_beta
+                dollar_beta + current * future_values[i] * multiplier * future_beta
             )
             fraction = residual / book_value if book_value else 0.0
             if i == 0 or abs(fraction) > drift_band:
                 flags[i] = True
                 current = exact[i] if allow_fractional else float(round(exact[i]))
                 residual = (
-                    dollar_beta
-                    + current * float(futures.iloc[i]) * multiplier * future_beta
+                    dollar_beta + current * future_values[i] * multiplier * future_beta
                 )
                 fraction = residual / book_value if book_value else 0.0
             held_residual.append(fraction)
@@ -236,11 +240,11 @@ def run_futures_hedge_backtest(
     held_residual_fraction = [
         (
             (
-                float(book.iloc[i]) * float(betas[i])
-                + held[i] * float(futures.iloc[i]) * multiplier * future_beta
+                book_values[i] * beta_values[i]
+                + held[i] * future_values[i] * multiplier * future_beta
             )
-            / float(book.iloc[i])
-            if book.iloc[i]
+            / book_values[i]
+            if book_values[i]
             else 0.0
         )
         for i in range(len(index))

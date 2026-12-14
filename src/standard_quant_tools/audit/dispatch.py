@@ -124,6 +124,28 @@ def _split_duration(
     return fetch_ms, round(max(0.0, duration_ms - fetch_ms), 3)
 
 
+def _output_hashes(
+    output: Optional[Dict[str, Any]],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    The output's three hashes: exact, with run-specific identifiers
+    normalized, and normalized with every float rounded (see the record
+    fields below for why each exists).
+
+    The identifiers are normalized once, for both hashes that need it. An
+    output with no identifier to rewrite normalizes to an equal copy -- the
+    comparison is by value, and every non-string leaf is the same object --
+    and so serializes to the same bytes, so its normalized hash IS its
+    exact hash and is not computed a second time.
+    """
+    if output is None:
+        return None, None, None
+    exact = hash_payload(output)
+    normalized = normalize_identifiers(output)
+    normalized_hash = exact if normalized == output else hash_payload(normalized)
+    return exact, normalized_hash, hash_payload(round_floats(normalized))
+
+
 def _run_and_record(
     tool_name: str, fn: Callable[[Any], Any], model_instance: Any
 ) -> Dict[str, Any]:
@@ -215,6 +237,7 @@ def _run_and_record(
                         else None
                     )
                     data_sources = list(_data_sources_var.get() or [])
+                    output_hash, normalized_hash, rounded_hash = _output_hashes(output)
                     fetch_ms, compute_ms = _split_duration(
                         duration_ms, data_sources, status
                     )
@@ -238,9 +261,7 @@ def _run_and_record(
                         duration_ms=duration_ms,
                         fetch_ms=fetch_ms,
                         compute_ms=compute_ms,
-                        output_hash=(
-                            hash_payload(output) if output is not None else None
-                        ),
+                        output_hash=output_hash,
                         # A second hash with run-specific dataset/model ids
                         # normalized away. Modeling mints a fresh id per run
                         # and embeds it in artifact paths, so a
@@ -250,11 +271,7 @@ def _run_and_record(
                         # replay support because it looks like evidence of
                         # drift. Both hashes are stored: the literal one
                         # still detects any change for deterministic tools.
-                        output_hash_normalized=(
-                            hash_payload(normalize_identifiers(output))
-                            if output is not None
-                            else None
-                        ),
+                        output_hash_normalized=normalized_hash,
                         # A third, with every float also rounded to twelve
                         # significant digits: the exact hash reproduces
                         # only on the same native build and
@@ -262,11 +279,7 @@ def _run_and_record(
                         # replay elsewhere say how far it reproduced
                         # rather than calling a last-bit difference a
                         # code change.
-                        output_hash_rounded=(
-                            hash_payload(round_floats(normalize_identifiers(output)))
-                            if output is not None
-                            else None
-                        ),
+                        output_hash_rounded=rounded_hash,
                         status=status,
                         error_type=error_type,
                         error_message=safe_error_message,

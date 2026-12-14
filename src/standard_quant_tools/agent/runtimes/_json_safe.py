@@ -109,9 +109,21 @@ def _scan(value: Any, path: Tuple[Any, ...], out: Dict[Tuple[Any, ...], str]) ->
     elif isinstance(value, BaseModel):
         return
     elif isinstance(value, dict):
+        if all(type(item) is float for item in value.values()):
+            # Plain floats, the bulk of a curve or a matrix row: only the
+            # non-finite ones (`x - x` is NaN for those) are looked at.
+            for key, item in value.items():
+                if item - item != 0.0:
+                    out[path + (_Key(key),)] = NAN if item != item else INF
+            return
         for key, item in value.items():
             _scan(item, path + (_Key(key),), out)
     elif isinstance(value, (list, tuple)):
+        if all(type(item) is float for item in value):
+            for index, item in enumerate(value):
+                if item - item != 0.0:
+                    out[path + (index,)] = NAN if item != item else INF
+            return
         for index, item in enumerate(value):
             _scan(item, path + (index,), out)
     elif hasattr(value, "tolist") and not isinstance(value, (str, bytes)):

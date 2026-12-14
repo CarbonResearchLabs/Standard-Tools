@@ -43,6 +43,7 @@ from standard_quant_tools.error import ValidationError
 
 __all__ = [
     "MAX_PLAUSIBLE_TYPICAL_RETURN",
+    "align_return_panel",
     "align_return_streams",
     "alignment_notes",
     "combine_return_streams",
@@ -275,6 +276,156 @@ def align_return_streams(
         "by_stream": by_stream,
     }
     return frame, report
+
+
+def align_return_panel(
+    frame: pd.DataFrame,
+    *,
+    min_overlap: int,
+    what: str,
+    columns: Optional[Sequence[str]] = None,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    `align_return_streams(streams_from_panel(frame, ...), ...)` for a wide
+    returns frame: the same aligned frame, bit for bit, and the same report.
+
+    A panel whose chosen columns are plain numeric arrays on a unique dated
+    index, every value finite or blank, every column a return series, and
+    whose shared dates reach `min_overlap`, is aligned in one pass over its
+    array -- one blank mask, one median per column, one sort -- instead of
+    one Series per column. Anything else, including every input either step
+    refuses, goes through those two steps, so each refusal reads as it does
+    there.
+    """
+    fast = _aligned_panel_or_none(frame, min_overlap, what, columns)
+    if fast is not None:
+        return fast
+    return align_return_streams(
+        streams_from_panel(frame, what=what, columns=columns),
+        min_overlap=min_overlap,
+        what=what,
+    )
+
+
+def _aligned_panel_or_none(
+    frame: Any,
+    min_overlap: Any,
+    what: str,
+    columns: Optional[Sequence[str]],
+) -> Optional[Tuple[pd.DataFrame, Dict[str, Any]]]:
+    """`align_return_panel`'s one-pass alignment, or None where it does not
+    apply and the per-stream steps must decide."""
+    if (
+        not isinstance(frame, pd.DataFrame)
+        or isinstance(min_overlap, bool)
+        or not isinstance(min_overlap, (int, np.integer))
+        or int(min_overlap) < 1
+    ):
+        return None
+    labels = [str(c) for c in frame.columns]
+    if len(set(labels)) != len(labels):
+        return None
+    chosen = labels if columns is None else [str(c) for c in columns]
+    if not chosen or len(set(chosen)) != len(chosen):
+        return None
+    position = {label: j for j, label in enumerate(labels)}
+    if any(name not in position for name in chosen):
+        return None
+    picked = [position[name] for name in chosen]
+    if any(
+        not isinstance(frame.dtypes.iloc[j], np.dtype)
+        or frame.dtypes.iloc[j].kind not in "biuf"
+        for j in picked
+    ):
+        return None
+    index = _dated_index(frame.index, what)
+    if index.hasnans or index.has_duplicates:
+        return None
+
+    values = frame.iloc[:, picked].to_numpy(dtype=np.float64)
+    observed = ~np.isnan(values)
+    counts = observed.sum(axis=0)
+    if not observed.any(axis=0).all() or not np.isfinite(values[observed]).all():
+        return None
+    # The level-series test, per column on its observed values; a column
+    # anywhere near the line is left to `refuse_if_not_returns` itself.
+    with np.errstate(invalid="ignore"):
+        typical = np.nanmedian(np.abs(values), axis=0)
+    if (typical > MAX_PLAUSIBLE_TYPICAL_RETURN * (1.0 - 1e-9)).any():
+        return None
+
+    # The shared dates as `align_return_streams` builds them -- each
+    # stream's dates, sorted, intersected in column order, sorted -- because
+    # the frequency pandas attaches to the result depends on those steps,
+    # and a frequency is read downstream (the label before the first date).
+    # Columns observed on the same rows share one index.
+    holder = pd.Series(np.zeros(len(index)), index=index)
+    by_mask: Dict[bytes, pd.DatetimeIndex] = {}
+
+    def stream_dates(k: int) -> pd.DatetimeIndex:
+        key = observed[:, k].tobytes()
+        if key not in by_mask:
+            by_mask[key] = holder[observed[:, k]].sort_index().index
+        return by_mask[key]
+
+    common = stream_dates(0)
+    for k in range(1, len(chosen)):
+        common = common.intersection(stream_dates(k))
+    common = common.sort_values()
+    n_kept = int(len(common))
+    if n_kept < int(min_overlap):
+        return None
+
+    # The values on those dates, in date order.
+    order = np.argsort(index.asi8, kind="stable")
+    stamps = index[order]
+    values = values[order]
+    observed = observed[order]
+    shared = observed.all(axis=1)
+
+    first_row = observed.argmax(axis=0)
+    last_row = len(stamps) - 1 - observed[::-1].argmax(axis=0)
+    firsts = {name: stamps[first_row[k]] for k, name in enumerate(chosen)}
+    lasts = {name: stamps[last_row[k]] for k, name in enumerate(chosen)}
+    window_start = max(firsts.values())
+    window_end = min(lasts.values())
+
+    aligned = pd.DataFrame(
+        {name: values[shared, k] for k, name in enumerate(chosen)}, index=common
+    )
+    aligned.index.name = "date"
+
+    before_rows = np.asarray(stamps < window_start)
+    after_rows = np.asarray(stamps > window_end)
+    by_stream: Dict[str, Dict[str, Any]] = {}
+    for k, name in enumerate(chosen):
+        column = observed[:, k]
+        n_supplied = int(counts[k])
+        before = int((column & before_rows).sum())
+        after = int((column & after_rows).sum())
+        by_stream[name] = {
+            "n_supplied": n_supplied,
+            "first_date": _iso(firsts[name]),
+            "last_date": _iso(lasts[name]),
+            "n_kept": n_kept,
+            "n_dropped_before": before,
+            "n_dropped_after": after,
+            "n_dropped_inside": n_supplied - n_kept - before - after,
+        }
+    report = {
+        "n_streams": len(chosen),
+        "min_overlap": int(min_overlap),
+        "n_dates": n_kept,
+        "n_dates_any": int(observed.any(axis=1).sum()),
+        "first_date": _iso(common[0]),
+        "last_date": _iso(common[-1]),
+        "window_start": _iso(window_start),
+        "window_end": _iso(window_end),
+        "start_set_by": [n for n, d in firsts.items() if d == window_start],
+        "end_set_by": [n for n, d in lasts.items() if d == window_end],
+        "by_stream": by_stream,
+    }
+    return aligned, report
 
 
 def _short_overlap(

@@ -470,9 +470,17 @@ def aligned_returns_ref(
     """
     A `returns_panel` reference on the dates its columns share: the aligned
     frame, the report, and a warning when aligning dropped anything.
+
+    The same as aligning `returns_ref_streams(ref, ...)` with
+    `aligned_streams`, read straight off the panel: see
+    `portfolio.streams.align_return_panel`.
     """
-    return aligned_streams(
-        returns_ref_streams(ref, what=what, columns=columns, field=field),
-        what=what,
-        min_overlap=min_overlap,
+    from standard_quant_tools.portfolio.streams import (
+        align_return_panel,
+        alignment_notes,
     )
+
+    frame, report = align_return_panel(
+        _panel(ref, what, field), min_overlap=min_overlap, what=what, columns=columns
+    )
+    return frame, StreamAlignment(**report), alignment_notes(report, what)

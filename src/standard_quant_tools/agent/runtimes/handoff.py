@@ -43,9 +43,11 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from itertools import compress
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
 from standard_quant_tools.artifact_store import (
@@ -304,12 +306,41 @@ def _mapping_to_frame(mapping: Dict[str, Dict[str, float]]) -> pd.DataFrame:
 
 
 def _frame_to_mapping(frame: pd.DataFrame) -> Dict[str, Dict[str, float]]:
-    return {
-        str(column): {
-            str(index): float(value) for index, value in frame[column].dropna().items()
-        }
-        for column in frame.columns
-    }
+    """
+    A date-by-entity frame as {str(column): {str(label): float}}, with each
+    column's missing values dropped, in the frame's own column and row order.
+
+    The labels are stringified once for every column, and each column's
+    values are read from one float array, so a large panel is not walked
+    cell by cell through pandas.
+
+    Two columns that stringify to one name are refused. A repeated column
+    used to come back from `frame[column]` as a frame, which raised a bare
+    TypeError, or on a one-row frame keyed the mapping by COLUMN names
+    instead of dates; two different labels with one `str` silently kept
+    only the second.
+    """
+    names = [str(column) for column in frame.columns]
+    if len(set(names)) != len(names):
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        raise ValidationError(
+            f"a panel's columns must name each entity once; {repeated} "
+            "appear more than once, and a mapping keeps one value per "
+            "entity and date."
+        )
+    labels = [str(label) for label in frame.index]
+    values = frame.to_numpy(dtype=float, na_value=np.nan)
+    mapping: Dict[str, Dict[str, float]] = {}
+    for j, name in enumerate(names):
+        column = values[:, j]
+        present = ~np.isnan(column)
+        if present.all():
+            mapping[name] = dict(zip(labels, column.tolist()))
+        else:
+            mapping[name] = dict(
+                zip(compress(labels, present.tolist()), column[present].tolist())
+            )
+    return mapping
 
 
 #: How far a published covariance may be from symmetric: the largest

@@ -41,6 +41,12 @@ from standard_quant_tools._special import (
 from standard_quant_tools.backtest.ranking import rank_order
 from standard_quant_tools.constants import EULER_MASCHERONI
 from standard_quant_tools.error import ValidationError
+from standard_quant_tools.metrics.risk_metrics import (
+    DISPERSION_RTOL,
+    has_no_dispersion,
+    sharpe_ratio,
+)
+from standard_quant_tools.numeric_contract import require_positive_int
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +61,68 @@ _norm_cdf = norm_cdf
 # See `_special`: this had 2 copies across the library, and the ones
 # that were not identical disagreed at the edge of the domain.
 _norm_ppf = norm_ppf
+
+
+# Resampled values held at once by `_bootstrap_sharpes` (about 16 MB).
+_BOOTSTRAP_CHUNK_VALUES = 2_000_000
+
+
+def _bootstrap_sharpes(
+    values: np.ndarray,
+    n_iterations: int,
+    block_size: int,
+    circular: bool,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """
+    `sharpe_ratio` of each of `n_iterations` block resamples of finite
+    `values`, equal bit for bit to calling it on each resample as a Series.
+
+    THE SAME DRAWS. Each resample's block starts come from one
+    `rng.integers` call with the arguments `circular_block_indices` (or
+    `block_indices`) passes it, in the same order, so the stream and the
+    indices are the per-draw loop's; only the index arithmetic is done for
+    a chunk of draws at once.
+
+    THE SAME BITS. A chunk of resamples is reduced as the columns of one
+    DataFrame: pandas' column mean and sample std run the same reduction
+    over each contiguous row as `Series.mean` and `Series.std` run over a
+    Series (whichever backend pandas uses), and the ratio is formed in the
+    order `sharpe_ratio` forms it. A resample `sharpe_ratio` would call
+    flat (`has_no_dispersion`) is handed to it, for its NaN and its warning.
+    """
+    n = len(values)
+    where = "circular_block_indices" if circular else "block_indices"
+    span = min(require_positive_int(block_size, "block_size", where), n)
+    n_blocks = int(math.ceil(n / span))
+    high = n if circular else n - span + 1
+    offsets = np.arange(span)
+    # A resample is flat only if its std is at most its range times the
+    # tolerance, and its range is at most the largest magnitude in `values`;
+    # only resamples under twice that bound are tested exactly.
+    flat_bound = 2.0 * float(np.abs(values).max()) * DISPERSION_RTOL
+
+    out = np.empty(n_iterations, dtype=float)
+    chunk = max(1, _BOOTSTRAP_CHUNK_VALUES // n)
+    annualize = np.sqrt(252)
+    for lo in range(0, n_iterations, chunk):
+        rows = min(chunk, n_iterations - lo)
+        starts = np.stack([rng.integers(0, high, n_blocks) for _ in range(rows)])
+        index = (starts[:, :, None] + offsets).reshape(rows, -1)[:, :n]
+        if circular:
+            index %= n
+        resampled = values[index]
+        columns = pd.DataFrame(resampled.T, copy=False)
+        means = columns.mean().to_numpy()
+        stds = columns.std().to_numpy()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sharpes = (means / stds) * annualize
+        maybe_flat = ~(stds > flat_bound)
+        for row in np.flatnonzero(maybe_flat):
+            if has_no_dispersion(resampled[row], stds[row]):
+                sharpes[row] = sharpe_ratio(pd.Series(resampled[row]))
+        out[lo : lo + rows] = sharpes
+    return out
 
 
 def block_bootstrap_ci(
@@ -127,12 +195,17 @@ def block_bootstrap_ci(
     rng = np.random.default_rng(seed)
     values = returns.to_numpy(dtype=float)
     point_estimate = float(metric_fn(returns))
-    boot_metrics = np.empty(n_iterations, dtype=float)
     draw = circular_block_indices if circular else block_indices
-    for i in range(n_iterations):
-        # Same starts, same stream, same indices -- see `_resampling`.
-        resampled = values[draw(n, block_size, rng)]
-        boot_metrics[i] = metric_fn(pd.Series(resampled))
+    if metric_fn is sharpe_ratio and np.isfinite(values).all():
+        boot_metrics = _bootstrap_sharpes(
+            values, n_iterations, block_size, circular, rng
+        )
+    else:
+        boot_metrics = np.empty(n_iterations, dtype=float)
+        for i in range(n_iterations):
+            # Same starts, same stream, same indices -- see `_resampling`.
+            resampled = values[draw(n, block_size, rng)]
+            boot_metrics[i] = metric_fn(pd.Series(resampled))
     scale = circular_block_scale(n, block_size) if circular else 1.0
     if scale != 1.0:
         centre = float(np.mean(boot_metrics))

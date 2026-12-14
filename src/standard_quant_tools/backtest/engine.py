@@ -1925,12 +1925,19 @@ def backtest_grid(
                 )
 
             if metrics_arr is None:
-                sig_rows = []
-                for combo in combos:
-                    params = dict(zip(keys, combo))
-                    sig_rows.append(
+                param_dicts = [dict(zip(keys, combo)) for combo in combos]
+                # A registry strategy builds its rows with each indicator
+                # computed once per distinct value (the same rows the
+                # per-combination call gives); anything else is called per
+                # combination.
+                grid_rows = getattr(signal_fn, "grid_signal_rows", None)
+                if grid_rows is not None:
+                    sig_rows = grid_rows(price_data, param_dicts)
+                else:
+                    sig_rows = [
                         signal_fn(price_data, **params).to_numpy(dtype=np.float64)
-                    )
+                        for params in param_dicts
+                    ]
                 signals_mat = np.ascontiguousarray(
                     np.vstack(sig_rows), dtype=np.float64
                 )  # shape: (num_combos, n_bars)

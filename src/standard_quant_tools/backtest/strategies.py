@@ -129,6 +129,41 @@ def _vwap_reversion_state_machine(
     return values
 
 
+def _jit_compiled(fn) -> bool:
+    """True when `fn` is a numba dispatcher that already holds a compiled
+    signature in this process (a plain function, without numba, has none)."""
+    return bool(getattr(fn, "signatures", None))
+
+
+# The Donchian and VWAP-reversion hysteresis loops exist twice, as numba
+# functions above and as `_sqt_core` kernels, with identical output. Measured
+# warm, the numba loop is the faster of the two at grid sizes (2,500 bars:
+# 3.1 against 8.9 us for Donchian, 2.5 against 6.6 us for VWAP), but its
+# first call compiles for 100-500 ms. So the compiled numba function is used
+# once something in this process has compiled it, and the native kernel
+# otherwise: neither a cold first call nor a warm grid pays for the other.
+def _donchian_positions(
+    close_arr: np.ndarray, entry_arr: np.ndarray, exit_arr: np.ndarray
+) -> np.ndarray:
+    if HAS_CPP and _cpp_core is not None and not _jit_compiled(_donchian_state_machine):
+        return _cpp_core.donchian_state_machine(close_arr, entry_arr, exit_arr)
+    return _donchian_state_machine(close_arr, entry_arr, exit_arr)
+
+
+def _vwap_reversion_positions(
+    close_arr: np.ndarray, vwap_arr: np.ndarray, entry_threshold: float
+) -> np.ndarray:
+    if (
+        HAS_CPP
+        and _cpp_core is not None
+        and not _jit_compiled(_vwap_reversion_state_machine)
+    ):
+        return _cpp_core.vwap_reversion_state_machine(
+            close_arr, vwap_arr, entry_threshold
+        )
+    return _vwap_reversion_state_machine(close_arr, vwap_arr, entry_threshold)
+
+
 def _log_signals(name: str, signals: pd.Series) -> None:
     arr = signals.to_numpy()
     n = len(arr)
@@ -271,11 +306,9 @@ def _donchian_signals(
     close_arr = df["Close"].to_numpy(dtype=float)
     entry_arr = entry_max.to_numpy(dtype=float)
     exit_arr = exit_min.to_numpy(dtype=float)
-    if HAS_CPP and _cpp_core is not None:
-        signal_arr = _cpp_core.donchian_state_machine(close_arr, entry_arr, exit_arr)
-    else:
-        signal_arr = _donchian_state_machine(close_arr, entry_arr, exit_arr)
-    result = pd.Series(signal_arr, index=df.index)
+    result = pd.Series(
+        _donchian_positions(close_arr, entry_arr, exit_arr), index=df.index
+    )
     _log_signals("donchian_breakout", result)
     return result
 
@@ -339,13 +372,10 @@ def _vwap_reversion_signals(
     vwap_series = vwap(df["High"], df["Low"], df["Close"], df["Volume"], period=period)
     close_arr = df["Close"].to_numpy(dtype=float)
     vwap_arr = vwap_series.to_numpy(dtype=float)
-    if HAS_CPP and _cpp_core is not None:
-        signal_arr = _cpp_core.vwap_reversion_state_machine(
-            close_arr, vwap_arr, entry_threshold
-        )
-    else:
-        signal_arr = _vwap_reversion_state_machine(close_arr, vwap_arr, entry_threshold)
-    result = pd.Series(signal_arr, index=df.index)
+    result = pd.Series(
+        _vwap_reversion_positions(close_arr, vwap_arr, entry_threshold),
+        index=df.index,
+    )
     _log_signals("vwap_reversion", result)
     return result
 
@@ -433,6 +463,153 @@ _RAW_STRATEGIES = {
 }
 
 
+class _GridIndicators:
+    """
+    Indicator arrays for one frame, each computed once per distinct argument.
+
+    A parameter grid repeats the same indicator across many combinations (an
+    RSI period against every oversold/overbought pair, a Donchian entry
+    channel against every exit channel). The grid row builders below read
+    their indicators from here, so each is computed once per value instead of
+    once per combination, by the same indicator call the single-run signal
+    function makes -- the rows are bit-identical to calling it per combination.
+    """
+
+    def __init__(self, df: pd.DataFrame):
+        self.df = df
+        self.close_series = df["Close"]
+        self.close = self.close_series.to_numpy(dtype=float)
+        self._cache: dict = {}
+
+    def get(self, key, compute):
+        if key not in self._cache:
+            self._cache[key] = compute()
+        return self._cache[key]
+
+
+def _flag(mask) -> np.ndarray:
+    """A boolean condition as the 1.0/0.0 row `np.where(cond, 1, 0)` gives."""
+    return np.where(mask, 1, 0).astype(np.float64)
+
+
+def _sma_rows(ind: _GridIndicators, p: dict) -> np.ndarray:
+    def mean(period):
+        return ind.get(
+            ("sma", period),
+            lambda: sma(ind.close_series, period).to_numpy(dtype=float),
+        )
+
+    return _flag(mean(p["fast_period"]) > mean(p["slow_period"]))
+
+
+def _rsi_rows(ind: _GridIndicators, p: dict) -> np.ndarray:
+    rsi_arr = ind.get(
+        ("rsi", p["period"]),
+        lambda: rsi(ind.close_series, p["period"]).to_numpy(dtype=float),
+    )
+    return _rsi_state_machine(rsi_arr, p["oversold"], p["overbought"])
+
+
+def _macd_rows(ind: _GridIndicators, p: dict) -> np.ndarray:
+    m = macd(ind.close_series, p["fast"], p["slow"], p["signal"])
+    return _flag(m["MACD"].to_numpy() > m["Signal"].to_numpy())
+
+
+def _bollinger_rows(ind: _GridIndicators, p: dict) -> np.ndarray:
+    bb = bollinger_bands(ind.close_series, p["period"], p["num_std"])
+    return _bollinger_state_machine(
+        ind.close,
+        bb["BB_Lower"].to_numpy(dtype=float),
+        bb["BB_Middle"].to_numpy(dtype=float),
+    )
+
+
+def _donchian_rows(ind: _GridIndicators, p: dict) -> np.ndarray:
+    entry_period, exit_period = p["entry_period"], p["exit_period"]
+    entry_arr = ind.get(
+        ("donchian_high", entry_period),
+        lambda: ind.df["High"]
+        .rolling(entry_period)
+        .max()
+        .shift(1)
+        .to_numpy(dtype=float),
+    )
+    exit_arr = ind.get(
+        ("donchian_low", exit_period),
+        lambda: ind.df["Low"].rolling(exit_period).min().shift(1).to_numpy(dtype=float),
+    )
+    return _donchian_positions(ind.close, entry_arr, exit_arr)
+
+
+def _momentum_rows(ind: _GridIndicators, p: dict) -> np.ndarray:
+    lookback = p["lookback"]
+    trailing = ind.get(
+        ("momentum", lookback),
+        lambda: ind.close_series.pct_change(
+            periods=lookback, fill_method=None
+        ).to_numpy(),
+    )
+    return _flag(trailing > p["threshold"])
+
+
+def _vwap_reversion_rows(ind: _GridIndicators, p: dict) -> np.ndarray:
+    period = p["period"]
+    df = ind.df
+    vwap_arr = ind.get(
+        ("vwap", period),
+        lambda: vwap(
+            df["High"], df["Low"], df["Close"], df["Volume"], period=period
+        ).to_numpy(dtype=float),
+    )
+    return _vwap_reversion_positions(ind.close, vwap_arr, p["entry_threshold"])
+
+
+def _adx_trend_rows(ind: _GridIndicators, p: dict) -> np.ndarray:
+    period = p["adx_period"]
+    df = ind.df
+    adx_df = ind.get(
+        ("adx", period), lambda: adx(df["High"], df["Low"], df["Close"], period)
+    )
+    trending_up = (adx_df["ADX"].to_numpy() > p["adx_threshold"]) & (
+        adx_df["DI_Plus"].to_numpy() > adx_df["DI_Minus"].to_numpy()
+    )
+    return _flag(trending_up)
+
+
+_GRID_ROW_BUILDERS = {
+    "sma_crossover": _sma_rows,
+    "rsi_mean_reversion": _rsi_rows,
+    "macd_crossover": _macd_rows,
+    "bollinger_reversion": _bollinger_rows,
+    "donchian_breakout": _donchian_rows,
+    "momentum_timeseries": _momentum_rows,
+    "vwap_reversion": _vwap_reversion_rows,
+    "adx_trend": _adx_trend_rows,
+}
+
+
+def _grid_signal_rows(name: str):
+    """
+    The grid form of one registry strategy: `(df, param_dicts)` to the list
+    of float64 signal rows, one per parameter dict, equal to
+    `STRATEGY_REGISTRY[name](df, **params).to_numpy(dtype=np.float64)` for
+    each. Every combination's parameters are resolved exactly as the registry
+    wrapper resolves them, in grid order, so a bad value raises the same
+    error at the same combination.
+    """
+    build = _GRID_ROW_BUILDERS[name]
+
+    def rows(df: pd.DataFrame, param_dicts) -> list:
+        ind = _GridIndicators(df)
+        out = []
+        for params in param_dicts:
+            resolved = resolve_strategy_params(name, params, check_relations=False)
+            out.append(build(ind, resolved))
+        return out
+
+    return rows
+
+
 def _validating(name: str, fn):
     """
     Wrap one signal function so its parameters are resolved before it runs.
@@ -460,6 +637,9 @@ def _validating(name: str, fn):
         return fn(df, **resolved)
 
     wrapper.strategy_name = name  # type: ignore[attr-defined]
+    # The many-combination form backtest_grid uses; a replacement callable
+    # put in the registry has no such attribute and is called per combination.
+    wrapper.grid_signal_rows = _grid_signal_rows(name)  # type: ignore[attr-defined]
     return wrapper
 
 

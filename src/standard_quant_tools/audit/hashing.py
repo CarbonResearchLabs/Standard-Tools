@@ -333,9 +333,26 @@ def round_floats(obj: Any, digits: int = ROUNDED_SIGNIFICANT_DIGITS) -> Any:
         if obj == 0.0:
             return 0.0
         return float(format(obj, f".{digits - 1}e"))
+    # A dict or list of plain floats -- the bulk of a large output, a matrix
+    # or a curve -- is rounded in one comprehension: the same three cases as
+    # the float branch above, without a call per value. (`x - x` is 0.0
+    # exactly when x is finite.)
+    spec = f".{digits - 1}e"
     if isinstance(obj, dict):
+        if all(type(value) is float for value in obj.values()):
+            return {
+                key: (
+                    (0.0 if x == 0.0 else float(format(x, spec))) if x - x == 0.0 else x
+                )
+                for key, x in obj.items()
+            }
         return {key: round_floats(value, digits) for key, value in obj.items()}
     if isinstance(obj, (list, tuple)):
+        if all(type(value) is float for value in obj):
+            return [
+                (0.0 if x == 0.0 else float(format(x, spec))) if x - x == 0.0 else x
+                for x in obj
+            ]
         return [round_floats(value, digits) for value in obj]
     tolist = getattr(obj, "tolist", None)
     if callable(tolist):  # numpy ndarray / scalar, pandas Series/Index
