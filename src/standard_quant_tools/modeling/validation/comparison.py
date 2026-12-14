@@ -71,10 +71,7 @@ import numpy as np
 import pandas as pd
 
 from standard_quant_tools._blas import single_threaded_blas
-from standard_quant_tools._resampling import (
-    circular_block_indices,
-    circular_block_scale,
-)
+from standard_quant_tools._resampling import circular_block_scale
 from standard_quant_tools.error import ValidationError
 
 from .metrics import cross_sectional_ic
@@ -85,15 +82,37 @@ COMPARISON_METRICS = ("cs_rank_ic", "cs_ic")
 #: The columns a prediction frame must carry to be compared.
 REQUIRED_COLUMNS = ("date", "entity", "prediction", "target")
 
+#: Values gathered at once when the bootstrap means are taken: about
+#: 32 MB of float64.
+_CHUNK_CELLS = 4_000_000
+
 
 def _circular_block_means(
     values: np.ndarray, n_bootstrap: int, block_size: int, rng: np.random.Generator
 ) -> np.ndarray:
-    """Bootstrap means of `values` under a circular-block resample."""
+    """
+    Bootstrap means of `values` under a circular-block resample.
+
+    Every draw's block starts come from one `rng.integers` call, which
+    yields the same starts, in the same order, as drawing them one
+    resample at a time through `circular_block_indices`. A block is a
+    window of the series laid twice end to end, which is the wrap. Each
+    mean is taken over its resample's values in resample order, a chunk of
+    draws at a time to bound the gathered matrix.
+    """
     n = values.size
+    span = min(block_size, n)
+    n_blocks = int(math.ceil(n / span))
+    starts = rng.integers(0, n, (n_bootstrap, n_blocks))
+    windows = np.lib.stride_tricks.sliding_window_view(
+        np.concatenate([values, values]), span
+    )
     draws = np.empty(n_bootstrap, dtype=np.float64)
-    for i in range(n_bootstrap):
-        draws[i] = float(values[circular_block_indices(n, block_size, rng)].mean())
+    chunk = max(1, _CHUNK_CELLS // (n_blocks * span))
+    for first in range(0, n_bootstrap, chunk):
+        block = starts[first : first + chunk]
+        resample = windows[block].reshape(block.shape[0], -1)[:, :n]
+        draws[first : first + chunk] = resample.mean(axis=1)
     return draws
 
 

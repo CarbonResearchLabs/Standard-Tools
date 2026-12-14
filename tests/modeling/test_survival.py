@@ -56,6 +56,23 @@ requires_xgboost = pytest.mark.skipif(
 )
 
 
+def _concordance_by_every_pair(durations, events, risk):
+    """Harrell's C by comparing every pair of rows: the O(n^2) reference."""
+    t = np.asarray(durations, dtype=float)
+    e = np.asarray(events, dtype=float)
+    r = np.asarray(risk, dtype=float)
+    if t.size < 2:
+        return float("nan"), 0
+    earlier = (t[:, None] < t[None, :]) & (e[:, None] == 1.0)
+    comparable = int(earlier.sum())
+    if comparable == 0:
+        return float("nan"), 0
+    with np.errstate(invalid="ignore"):
+        concordant = float((earlier & (r[:, None] > r[None, :])).sum())
+        concordant += 0.5 * float((earlier & (r[:, None] == r[None, :])).sum())
+    return float(concordant / comparable), comparable
+
+
 def _planted(n: int, seed: int = 0, censor_scale: float = 1.5):
     rng = np.random.default_rng(seed)
     X = rng.normal(size=(n, 3))
@@ -162,6 +179,40 @@ class TestTheMetric:
         metrics = survival_metrics(np.column_stack([duration, event]), X @ BETA)
         assert metrics["concordance"] == pytest.approx(c)
         assert 0.3 < metrics["event_rate"] < 0.9
+
+    def test_the_count_equals_every_pair_compared_directly(self):
+        # Integer durations and coarse risks, so equal durations and equal
+        # risks are common; censoring at several rates; NaN in each input.
+        rng = np.random.default_rng(11)
+        for trial in range(300):
+            n = (
+                int(rng.integers(0, 40))
+                if trial < 250
+                else int(rng.integers(400, 1500))
+            )
+            durations = rng.integers(1, 12, n).astype(float)
+            events = (rng.random(n) < rng.uniform(0.1, 0.9)).astype(float)
+            if trial % 2:
+                risk = rng.integers(0, 5, n).astype(float)
+            else:
+                risk = rng.normal(size=n)
+            if trial % 5 == 0 and n:
+                durations[rng.random(n) < 0.1] = np.nan
+                risk[rng.random(n) < 0.1] = np.nan
+                events[rng.random(n) < 0.1] = np.nan
+            expected = _concordance_by_every_pair(durations, events, risk)
+            got = concordance_index(durations, events, risk)
+            assert got[1] == expected[1]
+            assert got[0] == expected[0] or (np.isnan(got[0]) and np.isnan(expected[0]))
+
+    def test_equal_infinite_risks_are_tied(self):
+        # A Cox risk exp(x'b) can overflow to inf; two such rows have equal
+        # risks and count half, as every other equal pair does.
+        durations = np.array([1.0, 2.0, 3.0])
+        events = np.ones(3)
+        c, pairs = concordance_index(durations, events, np.array([np.inf, np.inf, 0.0]))
+        # (1,2) tied, (1,3) and (2,3) concordant.
+        assert (c, pairs) == (2.5 / 3, 3)
 
     def test_labels_need_the_event_column(self):
         frame = pd.DataFrame({"target": [1.0, 2.0]})

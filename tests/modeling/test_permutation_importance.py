@@ -255,6 +255,50 @@ class TestThroughTheEngine:
             assert record["n_folds"] >= 1
             assert "std_drop_across_folds" in record
 
+    def test_the_drops_are_those_of_the_full_fold_metrics(
+        self, patched_multi_factory, monkeypatch
+    ):
+        """A permuted frame is scored on the headline alone; the importances
+        are the same numbers as when every frame went through the fold's
+        full metric suite."""
+        from standard_quant_tools.modeling import folds
+        from standard_quant_tools.modeling.dataset.builder import build_dataset
+        from standard_quant_tools.modeling.engine import run_experiment
+
+        from .test_scoring import _dataset_spec
+
+        dataset = build_dataset(_dataset_spec())
+        spec = _spec(permutation={"n_repeats": 3, "seed": 4})
+        fast = run_experiment(dataset, spec, "ds_perm_fast", register=False)
+        monkeypatch.setattr(folds, "_SERIES_METHOD", {})
+        full = run_experiment(dataset, spec, "ds_perm_full", register=False)
+        assert (
+            fast["validation_report"]["permutation_importance"]
+            == full["validation_report"]["permutation_importance"]
+        )
+
+    @pytest.mark.parametrize("task", ["regression", "ranking"])
+    def test_the_headline_alone_is_the_number_the_fold_reports(self, task):
+        from standard_quant_tools.modeling import engine, folds
+        from standard_quant_tools.modeling.adapters import get_adapter
+        from standard_quant_tools.modeling.specs import RankingSpec
+
+        class Linear:
+            def predict(self, X):
+                return X @ np.array([0.7, -0.2])
+
+        rng = np.random.default_rng(5)
+        dates = np.repeat(pd.bdate_range("2023-01-02", periods=12).to_numpy(), 9)
+        X = pd.DataFrame(rng.normal(size=(dates.size, 2)), columns=["a", "b"])
+        y = X.to_numpy() @ np.array([1.0, 0.0]) + rng.normal(size=dates.size)
+        spec = _spec().model_copy(update={"task": task, "ranking": RankingSpec()})
+        adapter = get_adapter(task)
+        score = folds._headline_scorer(adapter, spec, Linear(), y, dates, None)
+        for shift in (0.0, 1.0):
+            frame = X.assign(b=X["b"] + shift * rng.normal(size=dates.size))
+            metrics = engine._predict_fold(adapter, spec, Linear(), frame, y, dates)[0]
+            assert score(frame) == metrics[adapter.headline]
+
     def test_it_is_absent_rather_than_empty_when_not_asked(self, patched_multi_factory):
         """An absent measurement and a measured zero are different."""
         from standard_quant_tools.modeling.dataset.builder import build_dataset

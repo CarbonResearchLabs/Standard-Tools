@@ -129,33 +129,74 @@ def ndcg_at_k(
     Dates whose ideal DCG is zero — every name at grade 0, so no ordering is
     better than any other — are skipped rather than scored 0.0, which would
     be indistinguishable from ranking them backwards.
-    """
-    if k < 1:
-        raise ValidationError(f"k must be >= 1, got {k}")
-    frame = pd.DataFrame(
-        {
-            "date": np.asarray(dates),
-            "score": np.asarray(scores, dtype=float),
-            "grade": np.asarray(grades, dtype=float),
-        }
-    ).dropna()
-    if frame.empty:
-        return float("nan")
 
-    values: List[float] = []
-    for _, group in frame.groupby("date", sort=False):
-        if len(group) < 2:
+    Names tied on score are taken in the order their rows arrive within
+    the date, so the same rows always give the same number.
+    """
+    return _ndcg_by_k(scores, grades, dates, (k,))[k]
+
+
+def _ndcg_by_k(
+    scores: np.ndarray, grades: np.ndarray, dates: np.ndarray, ks: "tuple[int, ...]"
+) -> Dict[int, float]:
+    """
+    Mean NDCG@k across dates for every k in `ks`, from one pass over the
+    dates: each date's top max(ks) names by score are found once and every
+    k reads a prefix of them.
+
+    A row missing its date, score or grade takes no part. Ties on score
+    are broken by row order within the date (first row first), which is
+    what a stable sort gives; a date's ideal ordering sorts the grades
+    themselves, where the tie order cannot change the sum.
+    """
+    for k in ks:
+        if k < 1:
+            raise ValidationError(f"k must be >= 1, got {k}")
+    nan = {k: float("nan") for k in ks}
+    if not ks:
+        return nan
+    date_values = np.asarray(dates)
+    score = np.asarray(scores, dtype=float)
+    grade = np.asarray(grades, dtype=float)
+    keep = ~(pd.isna(date_values) | np.isnan(score) | np.isnan(grade))
+    if not keep.any():
+        return nan
+    codes = pd.factorize(date_values[keep], sort=False)[0]
+    score, grade = score[keep], grade[keep]
+    # Rows grouped by date, dates in order of their first usable row, rows
+    # in their own order inside each date.
+    order = np.argsort(codes, kind="stable")
+    codes, score, grade = codes[order], score[order], grade[order]
+    bounds = np.flatnonzero(np.r_[True, codes[1:] != codes[:-1], True])
+
+    deepest = max(ks)
+    discount = 1.0 / np.log2(np.arange(2, deepest + 2))
+    values: Dict[int, List[float]] = {k: [] for k in ks}
+    for start, stop in zip(bounds[:-1], bounds[1:]):
+        size = stop - start
+        if size < 2:
             continue
-        by_score = group.sort_values("score", ascending=False)["grade"].to_numpy()[:k]
-        by_grade = group.sort_values("grade", ascending=False)["grade"].to_numpy()[:k]
-        discount = 1.0 / np.log2(np.arange(2, len(by_score) + 2))
-        gain = np.power(2.0, by_score) - 1.0
-        ideal_gain = np.power(2.0, by_grade) - 1.0
-        ideal = float(np.sum(ideal_gain * discount[: len(by_grade)]))
-        if ideal <= 0:
-            continue
-        values.append(float(np.sum(gain * discount)) / ideal)
-    return float(np.mean(values)) if values else float("nan")
+        s = score[start:stop]
+        g = grade[start:stop]
+        depth = min(deepest, size)
+        if depth < size:
+            # The `depth` best scores, with the names tied at the cut
+            # taken first-row-first.
+            cut = s[np.argpartition(-s, depth - 1)[depth - 1]]
+            above = np.flatnonzero(s > cut)
+            top = np.r_[above, np.flatnonzero(s == cut)[: depth - above.size]]
+        else:
+            top = np.arange(size)
+        top = top[np.lexsort((top, -s[top]))]
+        gain = np.power(2.0, g[top]) - 1.0
+        ideal_gain = np.power(2.0, np.sort(g)[::-1][:depth]) - 1.0
+        for k in ks:
+            width = min(k, depth)
+            ideal = float(np.sum(ideal_gain[:width] * discount[:width]))
+            if ideal <= 0:
+                continue
+            values[k].append(float(np.sum(gain[:width] * discount[:width])) / ideal)
+    return {k: float(np.mean(v)) if v else float("nan") for k, v in values.items()}
 
 
 def ranking_metrics(
@@ -188,8 +229,8 @@ def ranking_metrics(
         metrics.update(summarize_cross_sectional_ic(series, prefix))
 
     grades = relevance_grades(y_true, dates, n_grades)
-    for k in ks:
-        metrics[f"ndcg_at_{k}"] = ndcg_at_k(scores, grades, dates, k)
+    for k, value in _ndcg_by_k(scores, grades, dates, tuple(ks)).items():
+        metrics[f"ndcg_at_{k}"] = value
     return metrics
 
 

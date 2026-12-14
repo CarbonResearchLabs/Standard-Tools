@@ -17,7 +17,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from standard_quant_tools._resampling import circular_block_indices
 from standard_quant_tools.error import ValidationError
+from standard_quant_tools.modeling.validation import comparison
 from standard_quant_tools.modeling.validation.comparison import (
     compare_ic_series,
     diebold_mariano,
@@ -35,6 +37,37 @@ def _ar1(n: int, phi: float, sigma: float, rng: np.random.Generator) -> np.ndarr
     for t in range(1, n):
         out[t] = phi * out[t - 1] + rng.normal(0.0, sigma * np.sqrt(1 - phi**2))
     return out
+
+
+class TestTheBootstrapMeans:
+    def test_one_draw_of_every_start_gives_the_resample_by_resample_means(
+        self, monkeypatch
+    ):
+        # The same seeded starts and the same means, to the bit, as drawing
+        # one circular-block resample at a time -- also when the draws are
+        # gathered in several chunks.
+        def one_at_a_time(values, n_bootstrap, block_size, rng):
+            return np.array(
+                [
+                    values[circular_block_indices(values.size, block_size, rng)].mean()
+                    for _ in range(n_bootstrap)
+                ]
+            )
+
+        rng = np.random.default_rng(3)
+        for n in (10, 37, 129, 400):
+            values = rng.normal(size=n)
+            for block in (1, 3, 7, n // 2):
+                expected = one_at_a_time(values, 250, block, np.random.default_rng(9))
+                got = comparison._circular_block_means(
+                    values, 250, block, np.random.default_rng(9)
+                )
+                np.testing.assert_array_equal(got, expected)
+        monkeypatch.setattr(comparison, "_CHUNK_CELLS", 1000)
+        values = rng.normal(size=333)
+        expected = one_at_a_time(values, 700, 7, np.random.default_rng(1))
+        got = comparison._circular_block_means(values, 700, 7, np.random.default_rng(1))
+        np.testing.assert_array_equal(got, expected)
 
 
 class TestTheDifferenceInterval:

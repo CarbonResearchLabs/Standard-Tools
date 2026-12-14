@@ -34,6 +34,7 @@ import pandas as pd
 from standard_quant_tools.error import ValidationError
 
 from .analysis.feature_stability import ks_statistic, population_stability_index
+from .validation.metrics import cross_sectional_ic
 
 #: Rows kept as the monitoring reference. Enough for a ten-bin PSI on
 #: every feature; small enough to sit beside the model.
@@ -173,6 +174,35 @@ def prediction_drift(reference: np.ndarray, current: np.ndarray) -> Dict[str, An
     }
 
 
+def _rank_ic_by_date(
+    prediction: np.ndarray, realized: np.ndarray, dates: np.ndarray
+) -> np.ndarray:
+    """
+    The Spearman IC of each date with at least three rows, in date order,
+    leaving out a date on which either side is constant -- its correlation
+    is undefined, not zero. Rows with a missing date take no part.
+    """
+    codes = pd.factorize(dates, sort=True)[0]
+    dated = codes >= 0
+    codes, prediction, realized = codes[dated], prediction[dated], realized[dated]
+    if codes.size == 0:
+        return np.empty(0, dtype=float)
+    order = np.argsort(codes, kind="stable")
+    codes, prediction, realized = codes[order], prediction[order], realized[order]
+    starts = np.flatnonzero(np.r_[True, codes[1:] != codes[:-1]])
+    sizes = np.diff(np.r_[starts, codes.size])
+
+    def varies(values: np.ndarray) -> np.ndarray:
+        return np.minimum.reduceat(values, starts) < np.maximum.reduceat(values, starts)
+
+    scored = codes[starts][(sizes >= 3) & varies(prediction) & varies(realized)]
+    if scored.size == 0:
+        return np.empty(0, dtype=float)
+    ic = cross_sectional_ic(realized, prediction, codes, "spearman")
+    values = ic.reindex(scored).to_numpy(dtype=float)
+    return values[np.isfinite(values)]
+
+
 def realized_ic(
     predictions: pd.DataFrame,
     outcomes: pd.DataFrame,
@@ -194,20 +224,24 @@ def realized_ic(
         )
     keys = ["entity"] + (["date"] if "date" in outcomes.columns else [])
     joined = predictions.merge(outcomes, on=keys, how="inner")
-    joined = joined[np.isfinite(joined["realized"].to_numpy(dtype=float))]
+    # A row is matched when it has both a prediction and a finite outcome:
+    # a row with no prediction was not scored, and ranking the outcomes
+    # with it included would move the ranks of the rows that were.
+    joined = joined[
+        np.isfinite(joined["realized"].to_numpy(dtype=float))
+        & ~np.isnan(joined["prediction"].to_numpy(dtype=float))
+    ]
     if len(joined) < 3:
         raise ValidationError(
             f"realized IC needs at least 3 scored entities with an outcome; "
             f"{len(joined)} matched. Check the entity names agree."
         )
-    per_date = []
-    for _date, group in joined.groupby("date", sort=True):
-        if len(group) < 3:
-            continue
-        ic = group["prediction"].rank().corr(group["realized"].rank())
-        if np.isfinite(ic):
-            per_date.append(float(ic))
-    if not per_date:
+    per_date = _rank_ic_by_date(
+        joined["prediction"].to_numpy(dtype=float),
+        joined["realized"].to_numpy(dtype=float),
+        joined["date"].to_numpy(),
+    )
+    if not per_date.size:
         raise ValidationError(
             "no scored date carries three or more matched outcomes, so no "
             "cross-sectional IC can be computed."

@@ -32,6 +32,10 @@ from standard_quant_tools.modeling.validation.distributional import (
     distributional_metrics,
     quantile_column,
 )
+from standard_quant_tools.modeling.validation.metrics import (
+    cross_sectional_ic,
+    summarize_cross_sectional_ic,
+)
 from standard_quant_tools.modeling.validation.permutation import permutation_importance
 from standard_quant_tools.modeling.validation.search import (
     inner_fold_count,
@@ -40,6 +44,61 @@ from standard_quant_tools.modeling.validation.search import (
     search_pool_workers,
 )
 from standard_quant_tools.modeling.validation.walk_forward import contiguous_runs
+
+#: The per-date series a headline can be the mean of, and the correlation
+#: each one is.
+_SERIES_METHOD = {"cs_rank_ic": "spearman", "cs_ic": "pearson"}
+
+
+def _headline_scorer(
+    adapter: Any,
+    model_spec: Any,
+    estimator: Any,
+    test_y: Any,
+    test_dates: Optional[np.ndarray],
+    train_y: Optional[np.ndarray],
+):
+    """
+    `score(frame)`: the fold's headline metric on `frame`, the number the
+    fold's own metrics report under `adapter.headline`.
+
+    A headline that is the mean of a per-date IC series is computed alone,
+    the same calls `regression_metrics` and `ranking_metrics` make for it,
+    so a permuted frame does not pay for the rest of the metric suite. Any
+    other headline is read off the fold's full metrics.
+    """
+    series = adapter.headline_series
+    method = _SERIES_METHOD.get(series or "")
+    if (
+        method is not None
+        and test_dates is not None
+        and adapter.headline == f"{series}_mean"
+    ):
+
+        def score(frame: pd.DataFrame) -> float:
+            values = adapter.score(estimator, frame)
+            ic = cross_sectional_ic(
+                np.asarray(test_y, dtype=float),
+                np.asarray(values, dtype=float),
+                test_dates,
+                method,
+            )
+            return summarize_cross_sectional_ic(ic, series)[adapter.headline]
+
+        return score
+
+    def score(frame: pd.DataFrame) -> float:
+        return _engine._predict_fold(
+            adapter,
+            model_spec,
+            estimator,
+            frame,
+            test_y,
+            test_dates,
+            train_y=train_y,
+        )[0].get(adapter.headline, float("nan"))
+
+    return score
 
 
 class FoldExecutor:
@@ -628,22 +687,21 @@ class FoldExecutor:
                 estimator.stack_report() if hasattr(estimator, "stack_report") else None
             ),
             "importance": fold_feature_importance(estimator, prepared["fold_columns"]),
-            # SCORED BY THE FOLD'S OWN PATH. `_predict_fold` is what
-            # produced `metrics` above, so a drop is in the number this
-            # fold already reports -- not a second metric invented here.
-            # The estimator is fitted and the test rows are sliced, which
-            # is why this is the only place it can be cheap.
+            # SCORED BY THE FOLD'S OWN PATH. The headline the fold already
+            # reports in `metrics` above, so a drop is in that number --
+            # not a second metric invented here. The estimator is fitted
+            # and the test rows are sliced, which is why this is the only
+            # place it can be cheap.
             "permutation": (
                 permutation_importance(
-                    lambda frame: _engine._predict_fold(
+                    _headline_scorer(
                         adapter,
                         model_spec,
                         estimator,
-                        frame,
                         test_y,
                         datetime_values(test_df["date"]),
-                        train_y=train_y,
-                    )[0].get(adapter.headline, float("nan")),
+                        train_y,
+                    ),
                     test_X,
                     datetime_values(test_df["date"]),
                     columns=prepared["fold_columns"],

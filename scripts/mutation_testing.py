@@ -243,13 +243,12 @@ MUTATIONS: List[Mutation] = [
     Mutation(
         # The IC-difference interval back to moving blocks: the first and
         # last block - 1 dates under-drawn, the draws centred off the
-        # sample's mean. The moving indexer is bound to the circular name.
+        # sample's mean. The starts are drawn as the moving indexer draws
+        # them, so no block reaches the wrap.
         "ic comparison: draw moving blocks instead of circular ones",
         SRC / "modeling/validation/comparison.py",
-        "    circular_block_indices,\n    circular_block_scale,\n)\n",
-        "    circular_block_scale,\n)\n"
-        "from standard_quant_tools._resampling import (\n"
-        "    block_indices as circular_block_indices,\n)\n",
+        "    starts = rng.integers(0, n, (n_bootstrap, n_blocks))\n",
+        "    starts = rng.integers(0, n - span + 1, (n_bootstrap, n_blocks))\n",
         "tests/modeling/test_model_comparison.py",
     ),
     Mutation(

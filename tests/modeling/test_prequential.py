@@ -105,6 +105,55 @@ class TestForgettingFollowsABreak:
         assert forgetting["checkpoints"][-1]["coefficients"][1] < -0.5
 
 
+class _RowByRowKalman:
+    """Recursive least squares one row at a time, in covariance form: the
+    inverse precision divided by the decay once a date, then a Kalman gain
+    per row. The reference the information form must agree with."""
+
+    def __init__(self, n_features, ridge, halflife):
+        k = n_features + 1
+        self.beta = np.zeros(k)
+        self.precision_inverse = np.eye(k) / float(ridge)
+        self.decay = 1.0 if halflife is None else 0.5 ** (1.0 / float(halflife))
+
+    def learn(self, X, y):
+        self.precision_inverse /= self.decay
+        P, beta = self.precision_inverse, self.beta
+        for x_row, target in zip(np.column_stack([np.ones(len(X)), X]), y):
+            Px = P @ x_row
+            gain = Px / (1.0 + x_row @ Px)
+            beta += gain * (target - x_row @ beta)
+            P -= np.outer(gain, Px)
+
+    def predict(self, X):
+        return self.beta[0] + X @ self.beta[1:]
+
+    def coefficients(self):
+        return [float(v) for v in self.beta]
+
+
+class TestTheUpdateIsTheKalmanFilter:
+    @pytest.mark.parametrize("params", [{}, {"ridge": 0.3, "halflife": 7}])
+    def test_a_date_at_a_time_matches_a_row_at_a_time(self, params, monkeypatch):
+        from standard_quant_tools.modeling import prequential
+
+        panel = _panel(n_dates=150, flip_at=80, seed=5)
+        fast = run_prequential(panel, ["f0", "f1"], params=params)
+        monkeypatch.setattr(prequential, "_RecursiveLeastSquares", _RowByRowKalman)
+        slow = run_prequential(panel, ["f0", "f1"], params=params)
+        np.testing.assert_allclose(
+            fast["predictions"]["prediction"],
+            slow["predictions"]["prediction"],
+            # The row-by-row form loses a few digits as a short half-life
+            # shrinks the precision; the two agree well inside this.
+            rtol=1e-7,
+            atol=1e-8,
+        )
+        for a, b in zip(fast["checkpoints"], slow["checkpoints"]):
+            np.testing.assert_allclose(a["coefficients"], b["coefficients"], rtol=1e-7)
+            assert a["n_rows_learned"] == b["n_rows_learned"]
+
+
 class TestLineageAndRefusals:
     def test_each_checkpoint_names_the_one_before(self):
         out = run_prequential(_panel(), ["f0", "f1"], checkpoint_every=21)

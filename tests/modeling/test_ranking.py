@@ -47,6 +47,32 @@ requires_ranker = pytest.mark.skipif(
 )
 
 
+def _ndcg_by_stable_sort(scores, grades, dates, k):
+    """NDCG@k by sorting each date's rows with pandas, ties on score in row
+    order: the per-date reference."""
+    frame = pd.DataFrame(
+        {
+            "date": np.asarray(dates),
+            "score": np.asarray(scores, dtype=float),
+            "grade": np.asarray(grades, dtype=float),
+        }
+    ).dropna()
+    values = []
+    for _, group in frame.groupby("date", sort=False):
+        if len(group) < 2:
+            continue
+        by_score = group.sort_values("score", ascending=False, kind="stable")
+        by_score = by_score["grade"].to_numpy()[:k]
+        by_grade = group.sort_values("grade", ascending=False)["grade"].to_numpy()[:k]
+        discount = 1.0 / np.log2(np.arange(2, len(by_score) + 2))
+        ideal = float(np.sum((np.power(2.0, by_grade) - 1.0) * discount))
+        if ideal <= 0:
+            continue
+        gain = np.power(2.0, by_score) - 1.0
+        values.append(float(np.sum(gain * discount)) / ideal)
+    return float(np.mean(values)) if values else float("nan")
+
+
 class TestRelevanceGrades:
     def test_grades_are_integers_in_range(self):
         rng = np.random.default_rng(0)
@@ -154,6 +180,48 @@ class TestNDCG:
     def test_rejects_a_nonsense_cutoff(self):
         with pytest.raises(ValidationError, match="k must be"):
             ndcg_at_k(np.arange(4.0), np.arange(4), np.repeat("d", 4), 0)
+
+    def test_names_tied_on_score_are_taken_in_row_order(self):
+        # Two names tied on score, the first at grade 0 and the second at
+        # grade 3: at k=1 the first row is the one taken.
+        dates = np.repeat("d", 2)
+        tied = np.array([1.0, 1.0])
+        assert ndcg_at_k(tied, np.array([0, 3]), dates, 1) == 0.0
+        assert ndcg_at_k(tied, np.array([3, 0]), dates, 1) == 1.0
+
+    def test_matches_a_stable_sort_of_each_date(self):
+        # Shuffled dates, ragged cross-sections, ties on score (half the
+        # trials), and missing scores, grades and dates.
+        rng = np.random.default_rng(21)
+        for trial in range(200):
+            n_dates = int(rng.integers(1, 15))
+            width = int(rng.integers(1, 40))
+            n = n_dates * width
+            dates = pd.date_range("2020-01-01", periods=n_dates).to_numpy()
+            dates = dates[np.repeat(np.arange(n_dates), width)][rng.permutation(n)]
+            if trial % 2:
+                scores = rng.integers(0, 4, n).astype(float)
+            else:
+                scores = rng.normal(size=n)
+            grades = rng.integers(0, 8, n).astype(float)
+            if trial % 3 == 0:
+                scores[rng.random(n) < 0.1] = np.nan
+                grades[rng.random(n) < 0.1] = np.nan
+                dates[rng.random(n) < 0.05] = np.datetime64("NaT")
+            for k in (1, 3, 5, 10, 50):
+                expected = _ndcg_by_stable_sort(scores, grades, dates, k)
+                got = ndcg_at_k(scores, grades, dates, k)
+                assert got == expected or (np.isnan(got) and np.isnan(expected))
+
+    def test_ranking_metrics_reports_each_k_as_ndcg_at_k_does(self):
+        rng = np.random.default_rng(22)
+        dates = np.repeat(np.arange(30), 25)
+        y = rng.normal(size=750)
+        scores = 0.3 * y + rng.normal(size=750)
+        metrics = ranking_metrics(y, scores, dates, ks=(3, 10, 5))
+        grades = relevance_grades(y, dates, 8)
+        for k in (3, 5, 10):
+            assert metrics[f"ndcg_at_{k}"] == ndcg_at_k(scores, grades, dates, k)
 
 
 class TestRankingMetrics:

@@ -45,6 +45,24 @@ def _frame(n_entities=20, n_dates=60, seed=0):
     )
 
 
+def _turnover_from_a_wide_table(predictions, dates, entities):
+    """Rank turnover by pandas: percentile ranks per date, pivoted to a
+    date x entity table, differenced. The reference."""
+    frame = pd.DataFrame(
+        {
+            "date": np.asarray(dates),
+            "entity": np.asarray(entities),
+            "p": np.asarray(predictions, dtype=float),
+        }
+    )
+    frame["rank"] = frame.groupby("date")["p"].rank(pct=True)
+    wide = frame.pivot_table(index="date", columns="entity", values="rank")
+    if len(wide) < 2:
+        return 0.0
+    per_date = wide.sort_index().diff().abs().mean(axis=1).iloc[1:]
+    return float(per_date.mean()) if per_date.notna().any() else 0.0
+
+
 class TestRankTurnover:
     def test_it_is_zero_for_a_fixed_ordering_and_half_for_a_reversal(self):
         dates = np.repeat(pd.to_datetime(["2022-01-03", "2022-01-04"]), 4)
@@ -61,6 +79,40 @@ class TestRankTurnover:
         turnover = rank_turnover(partial, partial_dates, partial_entities)
         assert 0.0 < turnover < 1.0
         assert rank_turnover(same[:4], dates[:4], entities[:4]) == 0.0  # one date
+
+    def test_it_equals_the_wide_table_computed_with_pandas(self):
+        # Balanced and ragged panels, ties, missing predictions, a date with
+        # nothing ranked, missing entities, and a repeated (date, entity).
+        rng = np.random.default_rng(31)
+        for trial in range(200):
+            n_dates = int(rng.integers(1, 25))
+            width = int(rng.integers(1, 80))
+            n = n_dates * width
+            dates = pd.bdate_range("2022-01-03", periods=n_dates).to_numpy()
+            dates = dates[np.repeat(np.arange(n_dates), width)]
+            names = np.array([f"E{i:02d}" for i in range(width)], dtype=object)
+            entities = names[np.tile(np.arange(width), n_dates)]
+            if trial % 2:
+                predictions = rng.integers(0, 5, n).astype(float)
+            else:
+                predictions = rng.normal(size=n)
+            if trial % 3 == 0:
+                predictions[rng.random(n) < 0.1] = np.nan
+            if trial % 5 == 0:
+                predictions[dates == dates[rng.integers(0, n)]] = np.nan
+            if trial % 7 == 0:
+                entities = entities.copy()
+                entities[rng.random(n) < 0.05] = None
+            keep = rng.random(n) > (0.2 if trial % 4 else 0.0)
+            order = rng.permutation(int(keep.sum()))
+            dates, entities = dates[keep][order], entities[keep][order]
+            predictions = predictions[keep][order]
+            if trial % 6 == 0 and dates.size > 2:
+                dates = np.r_[dates, dates[:2]]
+                entities = np.r_[entities, entities[:2]]
+                predictions = np.r_[predictions, rng.normal(size=2)]
+            expected = _turnover_from_a_wide_table(predictions, dates, entities)
+            assert rank_turnover(predictions, dates, entities) == expected
 
     def test_the_net_score_is_ic_minus_the_penalty_times_turnover(self):
         frame = _frame()

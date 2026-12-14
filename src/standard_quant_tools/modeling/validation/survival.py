@@ -30,10 +30,6 @@ from standard_quant_tools.error import ValidationError
 #: The panel column carrying the event indicator beside `target`.
 EVENT_COL = "event"
 
-#: Rows per block when the pairwise comparison is vectorized; keeps the
-#: (block x n) intermediate at a few megabytes.
-_BLOCK = 512
-
 
 def survival_labels(frame: pd.DataFrame) -> np.ndarray:
     """
@@ -74,23 +70,65 @@ def concordance_index(
     t = np.asarray(durations, dtype=float)
     e = np.asarray(events, dtype=float)
     r = np.asarray(risk, dtype=float)
+    if t.size < 2:
+        return float("nan"), 0
+    # A NaN duration is neither shorter nor longer than anything, so its
+    # row is in no pair at all.
+    keep = ~np.isnan(t)
+    t, e, r = t[keep], e[keep], r[keep]
     n = t.size
     if n < 2:
         return float("nan"), 0
-    concordant = 0.0
-    comparable = 0
-    for start in range(0, n, _BLOCK):
-        stop = min(n, start + _BLOCK)
-        earlier = (t[start:stop, None] < t[None, :]) & (e[start:stop, None] == 1.0)
-        comparable += int(earlier.sum())
-        if not earlier.any():
-            continue
-        diff = r[start:stop, None] - r[None, :]
-        concordant += float((earlier & (diff > 0)).sum())
-        concordant += 0.5 * float((earlier & (diff == 0)).sum())
+
+    # Rows by duration, longest first: the rows a row is comparable with
+    # (strictly longer durations) are then a PREFIX of this order, of
+    # length `longer` -- equal durations share a prefix end and so are
+    # never paired with each other.
+    order = np.argsort(-t, kind="stable")
+    by_duration = -t[order]
+    longer = np.searchsorted(by_duration, by_duration, side="left")
+    # Dense risk ranks, equal risks sharing one. A NaN risk compares as
+    # neither greater nor equal: as the later member of a pair it is given
+    # a rank above every finite one, so it is never counted, and as the
+    # earlier member its pairs are counted comparable but never concordant.
+    risk_sorted = r[order]
+    finite_risk = ~np.isnan(risk_sorted)
+    rank = np.full(n, n, dtype=np.int64)
+    rank[finite_risk] = np.unique(risk_sorted[finite_risk], return_inverse=True)[1]
+
+    query = (e[order] == 1.0) & (longer > 0)
+    prefix = longer[query]
+    comparable = int(prefix.sum())
     if comparable == 0:
         return float("nan"), 0
-    return float(concordant / comparable), int(comparable)
+    value = rank[query]
+    scored = finite_risk[query]
+
+    # Count, for each observed event, the rows in its prefix with a LOWER
+    # risk (concordant) and with an EQUAL one (tied). The prefix [0, p) is
+    # the union of the aligned power-of-two blocks given by p's set bits;
+    # at level L the rows are sorted by (block of 2^L positions, rank)
+    # once, and each query whose bit L is set reads its block's counts with
+    # two binary searches. Exact integer counts in O(n log^2 n).
+    lower = np.zeros(prefix.size, dtype=np.int64)
+    equal = np.zeros(prefix.size, dtype=np.int64)
+    position = np.arange(n, dtype=np.int64)
+    span = int(n) + 1
+    level = 0
+    while (1 << level) <= n:
+        in_level = ((prefix >> level) & 1) == 1
+        if in_level.any():
+            keys = np.sort((position >> level) * span + rank)
+            base = ((prefix[in_level] >> (level + 1)) << 1) * span
+            target = base + value[in_level]
+            first = np.searchsorted(keys, base, side="left")
+            below = np.searchsorted(keys, target, side="left")
+            lower[in_level] += below - first
+            equal[in_level] += np.searchsorted(keys, target, side="right") - below
+        level += 1
+    # Twice the concordant count, kept integral so the ratio is exact.
+    twice = 2 * int(lower[scored].sum()) + int(equal[scored].sum())
+    return float((twice / 2.0) / comparable), comparable
 
 
 def censoring_distribution(

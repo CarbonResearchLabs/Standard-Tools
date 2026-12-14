@@ -57,6 +57,25 @@ from .test_scoring import _dataset_spec, _train_a_model_with_spec
 UNIVERSE = ["AAA", "BBB", "CCC"]
 
 
+def _realized_ic_date_by_date(predictions, outcomes):
+    """(mean IC, dates, matched rows) by ranking each date's matched rows
+    with pandas: the reference, for outcomes with every prediction present."""
+    joined = predictions.merge(outcomes, on=["entity", "date"], how="inner")
+    joined = joined[np.isfinite(joined["realized"].to_numpy(dtype=float))]
+    if len(joined) < 3:
+        raise ValidationError("fewer than 3 matched rows")
+    per_date = []
+    for _date, group in joined.groupby("date", sort=True):
+        if len(group) < 3:
+            continue
+        ic = group["prediction"].rank().corr(group["realized"].rank())
+        if np.isfinite(ic):
+            per_date.append(float(ic))
+    if not per_date:
+        raise ValidationError("no date with 3 matched rows")
+    return float(np.mean(per_date)), len(per_date), int(len(joined))
+
+
 class TestLifecycle:
     def test_a_model_starts_as_a_candidate_and_climbs_one_stage_at_a_time(
         self, patched_multi_factory
@@ -265,6 +284,80 @@ class TestMonitoring:
             realized_ic(
                 predictions, agreeing.head(2), validation_ic_mean=0, validation_ic_std=1
             )
+
+    def test_realized_ic_equals_the_per_date_rank_correlation(self):
+        # Many dates, ragged matches, ties on both sides, missing outcomes,
+        # and a date whose predictions are all equal (no correlation, so
+        # left out rather than counted as zero).
+        rng = np.random.default_rng(41)
+        for trial in range(60):
+            n_dates = int(rng.integers(1, 20))
+            width = int(rng.integers(3, 40))
+            n = n_dates * width
+            dates = pd.bdate_range("2024-01-02", periods=n_dates)
+            dates = dates[np.repeat(np.arange(n_dates), width)]
+            names = np.array([f"E{i:02d}" for i in range(width)], dtype=object)
+            entities = names[np.tile(np.arange(width), n_dates)]
+            if trial % 2:
+                prediction = rng.integers(0, 3, n).astype(float)
+                realized = rng.integers(0, 3, n).astype(float)
+            else:
+                prediction = rng.normal(size=n)
+                realized = rng.normal(size=n)
+            realized[rng.random(n) < 0.1] = np.nan
+            if trial % 3 == 0:
+                prediction[dates == dates[0]] = 1.0
+            predictions = pd.DataFrame(
+                {"date": dates, "entity": entities, "prediction": prediction}
+            )
+            outcomes = pd.DataFrame(
+                {"date": dates, "entity": entities, "realized": realized}
+            )[rng.random(n) > 0.2]
+            try:
+                expected = _realized_ic_date_by_date(predictions, outcomes)
+            except ValidationError:
+                with pytest.raises(ValidationError):
+                    realized_ic(
+                        predictions,
+                        outcomes,
+                        validation_ic_mean=None,
+                        validation_ic_std=None,
+                    )
+                continue
+            got = realized_ic(
+                predictions, outcomes, validation_ic_mean=None, validation_ic_std=None
+            )
+            assert (got["n_dates"], got["n_matched"]) == expected[1:]
+            assert got["realized_ic"] == pytest.approx(expected[0], abs=1e-12)
+
+    def test_a_row_without_a_prediction_does_not_move_the_ranks(self):
+        # The Spearman correlation is of the rows that have both sides. An
+        # unscored row's outcome used to be ranked with the others, which
+        # moved the ranks of the scored rows and the correlation with them.
+        rng = np.random.default_rng(42)
+        prediction = rng.normal(size=12)
+        realized = prediction + rng.normal(scale=0.5, size=12)
+        prediction[[2, 7]] = np.nan
+        realized[2] = 50.0
+        frame = pd.DataFrame(
+            {
+                "entity": [f"E{i:02d}" for i in range(12)],
+                "date": pd.Timestamp("2024-01-05"),
+                "prediction": prediction,
+            }
+        )
+        outcomes = frame[["entity"]].assign(realized=realized)
+        got = realized_ic(
+            frame, outcomes, validation_ic_mean=None, validation_ic_std=None
+        )
+        scored = ~np.isnan(prediction)
+        expected = (
+            pd.Series(prediction[scored])
+            .rank()
+            .corr(pd.Series(realized[scored]).rank())
+        )
+        assert got["realized_ic"] == pytest.approx(expected, abs=1e-12)
+        assert got["n_matched"] == 10
 
     def test_outcomes_reach_the_tool(self, patched_multi_factory, tmp_path):
         model_id = _train_a_model_with_spec(_dataset_spec(), dataset_id="ds_outcomes")

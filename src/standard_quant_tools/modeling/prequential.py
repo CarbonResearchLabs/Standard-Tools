@@ -49,6 +49,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from standard_quant_tools._blas import single_threaded_blas
 from standard_quant_tools.error import ValidationError
 
 from .preprocessing.base import FoldContext
@@ -63,25 +64,31 @@ ROWS_PER_COEFFICIENT = 10
 
 class _RecursiveLeastSquares:
     """y = b0 + x'b by recursive least squares with a ridge prior and an
-    optional per-date forgetting factor."""
+    optional per-date forgetting factor.
+
+    Kept in information form: the precision A (the ridge prior plus every
+    learned row's z z', z = [1, x]) and b (the sum of z y), with the
+    coefficients the solution of A beta = b. Learning a date's rows is one
+    rank-n update of both, which is the same posterior the row-by-row
+    Kalman update reaches, without its per-row loop.
+    """
 
     def __init__(self, n_features: int, ridge: float, halflife: Optional[float]):
         k = n_features + 1
         self.beta = np.zeros(k)
-        self.precision_inverse = np.eye(k) / float(ridge)
+        self.precision = np.eye(k) * float(ridge)
+        self.weighted_targets = np.zeros(k)
         self.decay = 1.0 if halflife is None else 0.5 ** (1.0 / float(halflife))
 
     def learn(self, X: np.ndarray, y: np.ndarray) -> None:
         # Older information discounted once per date, before the date's
-        # rows: an inverse precision divided by the decay is a precision
-        # multiplied by it.
-        self.precision_inverse /= self.decay
-        P, beta = self.precision_inverse, self.beta
-        for x_row, target in zip(np.column_stack([np.ones(len(X)), X]), y):
-            Px = P @ x_row
-            gain = Px / (1.0 + x_row @ Px)
-            beta += gain * (target - x_row @ beta)
-            P -= np.outer(gain, Px)
+        # rows, the prior with it.
+        design = np.column_stack([np.ones(len(X)), X])
+        self.precision *= self.decay
+        self.weighted_targets *= self.decay
+        self.precision += design.T @ design
+        self.weighted_targets += design.T @ y
+        self.beta = np.linalg.solve(self.precision, self.weighted_targets)
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         return self.beta[0] + X @ self.beta[1:]
@@ -209,7 +216,8 @@ def run_prequential(
     # closes; learned from oldest label first.
     waiting = np.argsort(label_end, kind="stable")
     waiting = waiting[usable[waiting]]
-    next_waiting = 0
+    # How many of them had closed before each date (label_end < date).
+    closed_by = np.searchsorted(label_end[waiting], unique_dates, side="left")
 
     predictions = np.full(len(panel), np.nan)
     n_learned = 0
@@ -239,26 +247,29 @@ def run_prequential(
         )
         previous_hash = digest
 
-    for d, date in enumerate(unique_dates):
-        rows = np.arange(bounds[d], bounds[d + 1])
-        # 1. Learn from every row whose label had closed before this date;
-        # such a row's own date is earlier still, so it was predicted first.
-        first = next_waiting
-        while next_waiting < len(waiting) and label_end[waiting[next_waiting]] < date:
-            next_waiting += 1
-        closed = np.sort(waiting[first:next_waiting], kind="stable")
-        if closed.size:
-            model.learn(X[closed], y[closed])
-            n_learned += int(closed.size)
-            latest_label_end = label_end[closed].max()
-        # 2. Predict the date with the model as it now stands.
-        if n_learned >= minimum:
-            ok = rows[usable[rows]]
-            if ok.size:
-                predictions[ok] = model.predict(X[ok])
-        # 3. The date's rows now wait for their labels.
-        if (d + 1) % int(checkpoint_every) == 0:
-            checkpoint(date)
+    # On one BLAS thread, so the coefficients do not depend on the core
+    # count of the machine.
+    with single_threaded_blas():
+        for d, date in enumerate(unique_dates):
+            rows = np.arange(bounds[d], bounds[d + 1])
+            # 1. Learn from every row whose label had closed before this
+            # date; such a row's own date is earlier still, so it was
+            # predicted first.
+            closed = np.sort(
+                waiting[(closed_by[d - 1] if d else 0) : closed_by[d]], kind="stable"
+            )
+            if closed.size:
+                model.learn(X[closed], y[closed])
+                n_learned += int(closed.size)
+                latest_label_end = label_end[closed].max()
+            # 2. Predict the date with the model as it now stands.
+            if n_learned >= minimum:
+                ok = rows[usable[rows]]
+                if ok.size:
+                    predictions[ok] = model.predict(X[ok])
+            # 3. The date's rows now wait for their labels.
+            if (d + 1) % int(checkpoint_every) == 0:
+                checkpoint(date)
     if unique_dates.size and (unique_dates.size % int(checkpoint_every)):
         checkpoint(unique_dates[-1])
 

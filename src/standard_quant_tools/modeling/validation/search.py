@@ -39,6 +39,7 @@ import pandas as pd
 
 from standard_quant_tools.error import ValidationError
 
+from ..features.transforms import rank_within_date
 from ..preprocessing.base import datetime_values
 from .metrics import cross_sectional_ic
 from .walk_forward import WalkForwardSplit, label_overlap_mask
@@ -316,20 +317,51 @@ def rank_turnover(
     on either date of a pair contributes nothing to that pair. Zero for
     a signal whose ordering never changes; a signal reshuffled at random
     every date sits near one third.
+
+    A row with a missing prediction or date is not ranked; one with a
+    missing entity is ranked with its date but has no one to be compared
+    with. A date on which nothing was ranked is passed over, so its
+    neighbours are compared with each other. An entity that appears twice
+    on a date counts at the mean of its two ranks.
     """
-    frame = pd.DataFrame(
-        {
-            "date": np.asarray(dates),
-            "entity": np.asarray(entities),
-            "p": np.asarray(predictions, dtype=float),
-        }
-    )
-    frame["rank"] = frame.groupby("date")["p"].rank(pct=True)
-    wide = frame.pivot_table(index="date", columns="entity", values="rank")
-    if len(wide) < 2:
+    p = np.asarray(predictions, dtype=float)
+    date_values = np.asarray(dates)
+    entity_values = np.asarray(entities)
+    ranked = ~(np.isnan(p) | pd.isna(date_values))
+    date_codes, _ = pd.factorize(date_values[ranked], sort=True)
+    p = p[ranked]
+    if p.size == 0:
         return 0.0
-    per_date = wide.sort_index().diff().abs().mean(axis=1).iloc[1:]
-    return float(per_date.mean()) if per_date.notna().any() else 0.0
+    # Percentile rank within each date, ties at their mean ordinal.
+    counts = np.bincount(date_codes)
+    ordinal = rank_within_date(pd.DataFrame({"p": p}), date_codes)["p"].to_numpy()
+    pct = ordinal / counts[date_codes]
+
+    # An (entity x date) grid of ranks, entities and dates in sorted order;
+    # NaN where an entity has no rank that date.
+    placed = ~pd.isna(entity_values[ranked])
+    entity_codes, entity_labels = pd.factorize(entity_values[ranked][placed], sort=True)
+    date_codes, pct = date_codes[placed], pct[placed]
+    n_entities, n_dates = len(entity_labels), int(counts.size)
+    cell = entity_codes.astype(np.int64) * n_dates + date_codes
+    filled = np.bincount(cell, minlength=n_entities * n_dates)
+    grid = np.bincount(cell, weights=pct, minlength=n_entities * n_dates)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        grid = (grid / filled).reshape(n_entities, n_dates)
+    grid = grid[:, (filled.reshape(n_entities, n_dates) > 0).any(axis=0)]
+    if grid.shape[1] < 2:
+        return 0.0
+    # Mean absolute move per date over the entities ranked on both dates of
+    # the pair, then the mean over the dates that had any.
+    moves = np.abs(np.diff(grid, axis=1))
+    paired = ~np.isnan(moves)
+    n_paired = paired.sum(axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        per_date = np.where(paired, moves, 0.0).sum(axis=0) / n_paired
+    measured = n_paired > 0
+    if not measured.any():
+        return 0.0
+    return float(np.where(measured, per_date, 0.0).sum() / measured.sum())
 
 
 def _candidate(
