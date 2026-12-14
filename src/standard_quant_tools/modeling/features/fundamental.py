@@ -156,33 +156,60 @@ def _paired_versions(
     frame[FISCAL_YEAR] = frame[FISCAL_YEAR].astype(int)
     frame[FISCAL_PERIOD] = frame[FISCAL_PERIOD].astype(str)
     frame = frame.sort_values(AVAILABLE_TIME, kind="stable")
-    by_fact = {key: group for key, group in frame.groupby(keys, sort=False)}
+    # A version with no availability time was never available, so it can
+    # be neither a change point nor the version known at one.
+    frame = frame[frame[AVAILABLE_TIME].notna()]
+    # Facts numbered in order of first appearance; a row with no entity
+    # belongs to none.
+    fact = frame.groupby(keys, sort=False).ngroup().to_numpy()
+    rows_of = np.flatnonzero(fact >= 0)
+    order = rows_of[np.argsort(fact[rows_of], kind="stable")]
+    bounds = np.flatnonzero(np.diff(fact[order])) + 1
+    members = np.split(order, bounds) if len(order) else []
+
+    entities = frame[ENTITY].tolist()
+    years = frame[FISCAL_YEAR].tolist()
+    periods = frame[FISCAL_PERIOD].tolist()
+    event_times = list(frame[EVENT_TIME])
+    available = list(frame[AVAILABLE_TIME])
+    times = pd.DatetimeIndex(frame[AVAILABLE_TIME]).asi8.tolist()
+    values = [float(v) for v in frame[field].tolist()]
+    by_fact = {}
+    for positions in members:
+        first = int(positions[0])
+        key = (entities[first], years[first], periods[first])
+        by_fact[key] = positions.tolist()
 
     rows = []
     for (entity, year, period), current in by_fact.items():
         prior = by_fact.get((entity, year - periods_back, period))
         if prior is None:
             continue
-        event_time = current[EVENT_TIME].iloc[0]
+        event_time = event_times[current[0]]
+        # Both version lists are in availability order. Walk the union of
+        # their times from the first current version, pairing at each the
+        # last version of each fact available by then.
         change_points = sorted(
-            set(current[AVAILABLE_TIME]).union(prior[AVAILABLE_TIME])
+            {times[r]: r for r in prior + current}.items(), key=lambda kv: kv[0]
         )
-        first = current[AVAILABLE_TIME].min()
-        for t in change_points:
-            if t < first:
+        c = p = -1
+        for t, at in change_points:
+            if t < times[current[0]]:
                 continue
-            c = current[current[AVAILABLE_TIME] <= t]
-            p = prior[prior[AVAILABLE_TIME] <= t]
-            if p.empty:
+            while c + 1 < len(current) and times[current[c + 1]] <= t:
+                c += 1
+            while p + 1 < len(prior) and times[prior[p + 1]] <= t:
+                p += 1
+            if p < 0:
                 continue
             rows.append(
-                {
-                    ENTITY: entity,
-                    EVENT_TIME: event_time,
-                    AVAILABLE_TIME: t,
-                    "current": float(c[field].iloc[-1]),
-                    "prior": float(p[field].iloc[-1]),
-                }
+                (
+                    entity,
+                    event_time,
+                    available[at],
+                    values[current[c]],
+                    values[prior[p]],
+                )
             )
     return pd.DataFrame(
         rows, columns=[ENTITY, EVENT_TIME, AVAILABLE_TIME, "current", "prior"]

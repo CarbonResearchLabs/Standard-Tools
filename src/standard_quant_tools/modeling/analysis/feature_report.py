@@ -56,6 +56,7 @@ from ..features.transforms import (
     rank_within_date,
 )
 from ..specs import _parse_date
+from ..validation import metrics as _metrics
 from ..validation.metrics import cross_sectional_ic, summarize_cross_sectional_ic
 
 logger = logging.getLogger(__name__)
@@ -1066,18 +1067,36 @@ def lead_lag_ic_curve(
         raise ValidationError(f"max_shift must be >= 1, got {max_shift}")
 
     frame = panel[["date", "entity", feature, "target"]].sort_values(["entity", "date"])
-    grouped = frame.groupby("entity", sort=False)[feature]
-    target = frame["target"].to_numpy(dtype=float)
-    dates = frame["date"].to_numpy()
+    values = frame[feature].to_numpy(dtype=float)
+    mean_ic = _MeanIC(frame["target"].to_numpy(dtype=float), frame["date"], method)
+    # Each entity's rows are contiguous in `frame`, so shifting within an
+    # entity is the whole column moved `shift` rows, kept only where the
+    # row it came from belongs to the same entity. A row with no entity
+    # belongs to none and is NaN once shifted; unshifted, every row keeps
+    # its value.
+    entity = pd.factorize(frame["entity"])[0]
+    n_rows = len(values)
 
     curve: Dict[int, float] = {}
+    lagged = values
     for shift in range(-max_shift, max_shift + 1):
-        shifted = grouped.shift(shift).to_numpy(dtype=float)
-        series = cross_sectional_ic(target, shifted, dates, method)
-        curve[shift] = _safe(series.mean()) if len(series) else float("nan")
+        if shift == 0:
+            shifted = values
+        else:
+            step = min(abs(shift), n_rows)
+            shifted = np.full(n_rows, np.nan)
+            if shift > 0:
+                dest, src = slice(step, None), slice(None, n_rows - step)
+            else:
+                dest, src = slice(None, n_rows - step), slice(step, None)
+            shifted[dest] = np.where(
+                (entity[dest] == entity[src]) & (entity[dest] >= 0), values[src], np.nan
+            )
+        curve[shift] = _safe(mean_ic(shifted))
+        lagged = shifted
 
     baseline = curve.get(0, float("nan"))
-    persistence = _feature_persistence(frame, feature, max_shift)
+    persistence = _feature_persistence(values, lagged)
 
     # Signed so that "larger" always means "further in the direction the
     # feature actually predicts" — otherwise a negative-IC feature would be
@@ -1133,23 +1152,63 @@ def lead_lag_ic_curve(
     }
 
 
-def _feature_persistence(frame: pd.DataFrame, feature: str, shift: int) -> float:
+def _feature_persistence(values: np.ndarray, lagged: np.ndarray) -> float:
     """
-    How much the feature retains of itself across the shift window.
+    How much the feature retains of itself across the shift window: its
+    correlation with `lagged`, the same rows `max_shift` bars earlier.
 
     Near 1.0 means the lead-lag scan has no power on this feature: it is
     comparing the value against a near-copy of itself, so a flat curve is
     explained by the feature not moving rather than by it knowing too much.
     """
-    lagged = frame.groupby("entity", sort=False)[feature].shift(shift)
-    both = frame[feature].notna() & lagged.notna()
+    both = ~np.isnan(values) & ~np.isnan(lagged)
     if int(both.sum()) < 3:
         return float("nan")
-    left = frame[feature][both].to_numpy(dtype=float)
-    right = lagged[both].to_numpy(dtype=float)
+    left = values[both]
+    right = lagged[both]
     if left.std() == 0 or right.std() == 0:
         return float("nan")
     return _safe(np.corrcoef(left, right)[0, 1])
+
+
+class _MeanIC:
+    """
+    `cross_sectional_ic(target, values, dates, method).mean()` for one
+    target and set of dates against many feature columns on the same rows,
+    NaN when no date is emitted.
+
+    The dates are factorized once here. `cross_sectional_ic` factorizes
+    whatever it is handed on every call -- as costly as the correlation
+    itself on an object column of Timestamps -- so a caller computing many
+    ICs over one panel (a shift curve, a permutation null) paid it on every
+    one. With the native kernel present it is called directly on the
+    codes; without it the codes, being dense and sorted, factorize to
+    themselves inside `cross_sectional_ic`. Either way each mean is the
+    number `cross_sectional_ic` gives, bit for bit.
+    """
+
+    def __init__(self, target: np.ndarray, dates: Any, method: str) -> None:
+        self._method = method
+        self._target = np.ascontiguousarray(target, dtype=np.float64)
+        codes, uniques = pd.factorize(np.asarray(dates), sort=True)
+        self._n_dates = len(uniques)
+        self._codes = np.ascontiguousarray(codes, dtype=np.int64)
+        self._emit = np.bincount(codes, minlength=self._n_dates) >= 2
+
+    def __call__(self, values: np.ndarray) -> float:
+        if not self._emit.any():
+            return float("nan")
+        if _metrics.HAS_CPP:
+            ic = _metrics._cpp_core.cross_sectional_correlation(
+                self._target,
+                np.ascontiguousarray(values, dtype=np.float64),
+                self._codes,
+                self._n_dates,
+                self._method == "spearman",
+            )
+            return float(pd.Series(np.asarray(ic)[self._emit], dtype=float).mean())
+        series = cross_sectional_ic(self._target, values, self._codes, self._method)
+        return float(series.mean()) if len(series) else float("nan")
 
 
 # ── The report ────────────────────────────────────────────────────────────

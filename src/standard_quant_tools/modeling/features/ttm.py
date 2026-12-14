@@ -45,7 +45,7 @@ before t. The tests perturb exactly those records and check.
 
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -137,15 +137,31 @@ def _quarter(
     return annual - sum(part[0] for part in parts), end
 
 
-def _latest(known: _Known) -> Optional[int]:
-    """The latest fiscal quarter anything reports, an annual record
-    reporting its Q4."""
-    if not known:
-        return None
-    return max(_index(year, slot) for year, slot in known)
+Evaluate = Callable[[_Known, int], Tuple[pd.Timestamp, float]]
 
 
-Evaluate = Callable[[_Known], Optional[Tuple[pd.Timestamp, float]]]
+def _batches(
+    frame: pd.DataFrame,
+) -> Tuple[np.ndarray, List[Any], List[bool], List[bool]]:
+    """
+    The rows of an availability-ordered `frame` regrouped per entity, in
+    entity order, keeping availability order within each entity: the row
+    positions, each row's entity, whether a row starts a new entity and
+    whether it ends a batch (the last row of one entity at one availability
+    time). Rows without an entity or an availability time belong to no
+    batch and are left out, as a groupby on either would leave them out.
+    """
+    codes, uniques = pd.factorize(frame[ENTITY], sort=True)
+    times = pd.DatetimeIndex(frame[AVAILABLE_TIME]).asi8
+    rows = np.flatnonzero((codes >= 0) & (times != pd.NaT.value))
+    order = rows[np.argsort(codes[rows], kind="stable")]
+    codes, times = codes[order], times[order]
+    starts = np.ones(len(order), dtype=bool)
+    starts[1:] = codes[1:] != codes[:-1]
+    ends = np.ones(len(order), dtype=bool)
+    ends[:-1] = starts[1:] | (times[1:] != times[:-1])
+    entities = list(uniques.take(codes)) if len(order) else []
+    return order, entities, starts.tolist(), ends.tolist()
 
 
 def _walk(facts: pd.DataFrame, evaluate: Evaluate) -> pd.DataFrame:
@@ -153,22 +169,31 @@ def _walk(facts: pd.DataFrame, evaluate: Evaluate) -> pd.DataFrame:
     Per entity, fold the rows in availability order and evaluate at every
     availability time: the state at t holds the latest version of each
     fact with `available_time <= t` and nothing later.
+
+    `evaluate` receives that state and the latest fiscal quarter anything
+    in it reports (an annual record reporting its Q4), which the walk keeps
+    as a running maximum rather than rescanning the state at every time.
     """
-    rows: List[dict] = []
-    for entity, group in facts.groupby(ENTITY, sort=True):
-        known: _Known = {}
-        for when, batch in group.groupby(AVAILABLE_TIME, sort=True):
-            for year, slot, end, value in zip(
-                batch["year"], batch["slot"], batch[EVENT_TIME], batch[VALUE]
-            ):
-                known[(int(year), str(slot))] = (float(value), pd.Timestamp(end))
-            result = evaluate(known)
-            if result is None:
-                continue
-            end, value = result
-            rows.append(
-                {ENTITY: entity, EVENT_TIME: end, AVAILABLE_TIME: when, VALUE: value}
-            )
+    order, entities, starts, ends = _batches(facts)
+    years = facts["year"].to_numpy()[order].tolist()
+    slots = facts["slot"].to_numpy()[order].tolist()
+    values = facts[VALUE].to_numpy()[order].tolist()
+    period_ends = list(facts[EVENT_TIME].iloc[order])
+    available = list(facts[AVAILABLE_TIME].iloc[order])
+    rows: List[tuple] = []
+    known: _Known = {}
+    anchor = 0
+    for k, (year, slot) in enumerate(zip(years, slots)):
+        index = _index(year, slot)
+        if starts[k]:
+            known = {}
+            anchor = index
+        elif index > anchor:
+            anchor = index
+        known[(year, slot)] = (float(values[k]), period_ends[k])
+        if ends[k]:
+            end, value = evaluate(known, anchor)
+            rows.append((entities[k], end, available[k], value))
     return pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
 
 
@@ -181,10 +206,7 @@ def ttm_flow(records: pd.DataFrame, field: str) -> pd.DataFrame:
     quarter whose annual record or first three quarters are missing.
     """
 
-    def evaluate(known: _Known):
-        anchor = _latest(known)
-        if anchor is None:
-            return None
+    def evaluate(known: _Known, anchor: int):
         end = _quarter(known, anchor, flow=True)[1]
         total = 0.0
         for index in range(anchor - 3, anchor + 1):
@@ -202,10 +224,7 @@ def latest_stock(records: pd.DataFrame, field: str) -> pd.DataFrame:
     fiscal period known at each availability time; an annual record's
     figure is its fiscal year end's."""
 
-    def evaluate(known: _Known):
-        anchor = _latest(known)
-        if anchor is None:
-            return None
+    def evaluate(known: _Known, anchor: int):
         value, end = _quarter(known, anchor, flow=False)
         return end, float(value)
 
@@ -220,10 +239,7 @@ def stock_growth_yoy(records: pd.DataFrame, field: str) -> pd.DataFrame:
     NaN where the prior period is unreported or not positive.
     """
 
-    def evaluate(known: _Known):
-        anchor = _latest(known)
-        if anchor is None:
-            return None
+    def evaluate(known: _Known, anchor: int):
         value, end = _quarter(known, anchor, flow=False)
         prior = _quarter(known, anchor - 4, flow=False)
         if prior is None or not prior[0] > 0:
@@ -251,22 +267,28 @@ def combine(parts: Sequence[pd.DataFrame], fn: Callable[..., float]) -> pd.DataF
     stacked = pd.concat(tagged, ignore_index=True).sort_values(
         AVAILABLE_TIME, kind="stable"
     )
-    rows: List[dict] = []
+    order, entities, starts, ends = _batches(stacked)
+    part_ids = stacked["_part"].to_numpy()[order].tolist()
+    values = stacked[VALUE].to_numpy()[order].tolist()
+    period_ends = list(stacked[EVENT_TIME].iloc[order])
+    available = list(stacked[AVAILABLE_TIME].iloc[order])
+    rows: List[tuple] = []
     n = len(parts)
-    for entity, group in stacked.groupby(ENTITY, sort=True):
-        current: Dict[int, Tuple[float, pd.Timestamp]] = {}
-        for when, batch in group.groupby(AVAILABLE_TIME, sort=True):
-            for k, end, value in zip(batch["_part"], batch[EVENT_TIME], batch[VALUE]):
-                current[int(k)] = (float(value), pd.Timestamp(end))
-            if len(current) < n:
+    current: List[Optional[Tuple[float, pd.Timestamp]]] = []
+    missing = n
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for k, part in enumerate(part_ids):
+            if starts[k]:
+                current = [None] * n
+                missing = n
+            if current[part] is None:
+                missing -= 1
+            current[part] = (float(values[k]), period_ends[k])
+            if not ends[k] or missing:
                 continue
-            values = [current[k][0] for k in range(n)]
-            end = max(current[k][1] for k in range(n))
-            with np.errstate(divide="ignore", invalid="ignore"):
-                value = float(fn(*values))
-            rows.append(
-                {ENTITY: entity, EVENT_TIME: end, AVAILABLE_TIME: when, VALUE: value}
-            )
+            value = float(fn(*[known[0] for known in current]))
+            end = max(known[1] for known in current)
+            rows.append((entities[k], end, available[k], value))
     return pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
 
 

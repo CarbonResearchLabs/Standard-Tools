@@ -46,26 +46,33 @@ _START_STAY = 0.95
 
 
 @njit(cache=True)
-def _emissions(x, means, variances):
+def _emissions_into(x, means, variances, out):
+    """Each observation's Gaussian density under each state, into `out`."""
     n, k = x.shape[0], means.shape[0]
-    out = np.empty((n, k))
     for t in range(n):
         for s in range(k):
             z = x[t] - means[s]
             out[t, s] = np.exp(-0.5 * z * z / variances[s]) / np.sqrt(
                 2.0 * np.pi * variances[s]
             )
+
+
+@njit(cache=True)
+def _emissions(x, means, variances):
+    out = np.empty((x.shape[0], means.shape[0]))
+    _emissions_into(x, means, variances, out)
     return out
 
 
 @njit(cache=True)
-def _forward(emit, start, trans):
-    """Scaled forward pass: alpha[t] = P(S_t | x_1..x_t), and the log
-    likelihood as the sum of the log scales."""
+def _forward_into(emit, start, trans, alpha, prior):
+    """Scaled forward pass into `alpha`: alpha[t] = P(S_t | x_1..x_t).
+    Returns the log likelihood, the sum of the log scales. `prior` is
+    scratch of length k."""
     n, k = emit.shape
-    alpha = np.empty((n, k))
     loglik = 0.0
-    prior = start.copy()
+    for s in range(k):
+        prior[s] = start[s]
     for t in range(n):
         total = 0.0
         for s in range(k):
@@ -81,14 +88,25 @@ def _forward(emit, start, trans):
             for r in range(k):
                 acc += alpha[t, r] * trans[r, s]
             prior[s] = acc
+    return loglik
+
+
+@njit(cache=True)
+def _forward(emit, start, trans):
+    """Scaled forward pass: alpha[t] = P(S_t | x_1..x_t), and the log
+    likelihood as the sum of the log scales."""
+    alpha = np.empty(emit.shape)
+    loglik = _forward_into(emit, start, trans, alpha, np.empty(emit.shape[1]))
     return alpha, loglik
 
 
 @njit(cache=True)
-def _backward(emit, trans, alpha):
-    """Scaled backward pass, normalized per step like the forward one."""
+def _backward_into(emit, trans, beta):
+    """Scaled backward pass into `beta`, normalized per step like the
+    forward one."""
     n, k = emit.shape
-    beta = np.ones((n, k))
+    for s in range(k):
+        beta[n - 1, s] = 1.0
     for t in range(n - 2, -1, -1):
         total = 0.0
         for r in range(k):
@@ -101,29 +119,47 @@ def _backward(emit, trans, alpha):
             total = 1e-300
         for r in range(k):
             beta[t, r] /= total
-    return beta
 
 
 @njit(cache=True)
 def _baum_welch(x, means, variances, trans, start, max_iter, tol, floor):
+    """
+    EM from the given start until the log likelihood stops moving. `means`,
+    `variances`, `trans` and `start` are updated in place and returned.
 
+    Every array is allocated once, before the first iteration; the
+    iterations only write into them, and every sum runs in index order.
+    """
     n, k = x.shape[0], means.shape[0]
+    emit = np.empty((n, k))
+    alpha = np.empty((n, k))
+    beta = np.empty((n, k))
+    gamma = np.empty((n, k))
+    prior = np.empty(k)
+    xi = np.empty((k, k))
+    block = np.empty((k, k))
     last = -np.inf
     loglik = -np.inf
     iterations = 0
     for it in range(max_iter):
         iterations = it + 1
-        emit = _emissions(x, means, variances)
-        alpha, loglik = _forward(emit, start, trans)
-        beta = _backward(emit, trans, alpha)
-        gamma = alpha * beta
+        _emissions_into(x, means, variances, emit)
+        loglik = _forward_into(emit, start, trans, alpha, prior)
+        _backward_into(emit, trans, beta)
+        # Smoothed state probabilities.
         for t in range(n):
-            total = gamma[t].sum()
+            total = 0.0
+            for s in range(k):
+                gamma[t, s] = alpha[t, s] * beta[t, s]
+                total += gamma[t, s]
             if total > 0.0:
-                gamma[t] /= total
-        xi = np.zeros((k, k))
+                for s in range(k):
+                    gamma[t, s] /= total
+        # Expected transitions, each step's block normalized on its own.
+        for r in range(k):
+            for s in range(k):
+                xi[r, s] = 0.0
         for t in range(n - 1):
-            block = np.empty((k, k))
             total = 0.0
             for r in range(k):
                 for s in range(k):
@@ -132,20 +168,33 @@ def _baum_welch(x, means, variances, trans, start, max_iter, tol, floor):
                     )
                     total += block[r, s]
             if total > 0.0:
-                xi += block / total
-        start = gamma[0].copy()
-        for r in range(k):
-            row = xi[r].sum()
-            if row > 0.0:
-                trans[r] = xi[r] / row
+                for r in range(k):
+                    for s in range(k):
+                        xi[r, s] += block[r, s] / total
         for s in range(k):
-            weight = gamma[:, s].sum()
+            start[s] = gamma[0, s]
+        for r in range(k):
+            row = 0.0
+            for s in range(k):
+                row += xi[r, s]
+            if row > 0.0:
+                for s in range(k):
+                    trans[r, s] = xi[r, s] / row
+        for s in range(k):
+            weight = 0.0
+            for t in range(n):
+                weight += gamma[t, s]
             if weight <= 0.0:
                 continue
-            mean = (gamma[:, s] * x).sum() / weight
-            var = (gamma[:, s] * (x - mean) ** 2).sum() / weight
+            moment = 0.0
+            for t in range(n):
+                moment += gamma[t, s] * x[t]
+            mean = moment / weight
+            spread = 0.0
+            for t in range(n):
+                spread += gamma[t, s] * (x[t] - mean) ** 2
             means[s] = mean
-            variances[s] = max(var, floor)
+            variances[s] = max(spread / weight, floor)
         if np.abs(loglik - last) < tol * max(1.0, np.abs(loglik)):
             break
         last = loglik

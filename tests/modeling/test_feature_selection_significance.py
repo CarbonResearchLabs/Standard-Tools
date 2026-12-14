@@ -829,8 +829,8 @@ class TestTheToolsCarryIt:
         entity = estimate_draw_seconds("entity_shuffle", rows)
         within = estimate_draw_seconds("within_date", rows)
         assert within < entity < circular
-        # Measured 1.3-1.4 ms a draw on a panel this size.
-        assert 0.0010 < circular < 0.0025
+        # Measured 0.98 ms a draw on a panel of 31,575 rows.
+        assert 0.0007 < circular < 0.0015
 
 
 class TestTheDescriptions:

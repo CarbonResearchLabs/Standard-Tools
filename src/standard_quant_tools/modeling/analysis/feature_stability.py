@@ -41,7 +41,7 @@ from standard_quant_tools.modeling.validation.metrics import (
 )
 
 from ..validation.metrics import _rank_rows, cross_sectional_ic
-from .feature_report import _boundary_date, _panel_dates
+from .feature_report import _boundary_date, _MeanIC, _panel_dates
 
 logger = logging.getLogger(__name__)
 
@@ -506,17 +506,41 @@ def _circular_shift_null(
     order = np.lexsort((dates, pd.factorize(entities)[0]))
     ordered_entities = entities[order]
     breaks = np.flatnonzero(ordered_entities[1:] != ordered_entities[:-1]) + 1
-    groups = np.split(order, breaks)
+    bounds = np.concatenate(([0], breaks, [len(order)])).tolist()
+    # Only an entity with two or more rows draws an offset; the others keep
+    # their value, as a roll by zero would.
+    segments = [(a, b) for a, b in zip(bounds[:-1], bounds[1:]) if b - a > 1]
+    ordered = values[order]
+    rolled = ordered.copy()
+    # Every date's rows reach the correlation in the order they have in the
+    # panel. When the entity-major order lists each date's rows in that same
+    # order -- a panel sorted by date and then entity -- the rolled values
+    # are correlated as they are; otherwise they are put back in panel
+    # order first. The correlation sees the same rows in the same order
+    # both ways, so the draws are the same numbers.
+    by_date = np.argsort(dates, kind="stable")
+    entity_major = np.array_equal(
+        order[np.argsort(dates[order], kind="stable")], by_date
+    )
+    if entity_major:
+        mean_ic = _MeanIC(target[order], dates[order], method)
+    else:
+        mean_ic = _MeanIC(target, dates, method)
+        shifted = values.copy()
     rng = np.random.default_rng(random_seed)
     null = np.empty(n_permutations, dtype=float)
-    shifted = values.copy()
     for i in range(n_permutations):
-        for positions in groups:
-            m = len(positions)
-            if m > 1:
-                shifted[positions] = np.roll(values[positions], int(rng.integers(1, m)))
-        series = cross_sectional_ic(target, shifted, dates, method=method)
-        null[i] = float(series.mean()) if len(series) else np.nan
+        # Each entity's series rolled by its own offset k: two slice copies,
+        # the last k values to the front and the rest after them.
+        for a, b in segments:
+            k = int(rng.integers(1, b - a))
+            rolled[a : a + k] = ordered[b - k : b]
+            rolled[a + k : b] = ordered[a : b - k]
+        if entity_major:
+            null[i] = mean_ic(rolled)
+        else:
+            shifted[order] = rolled
+            null[i] = mean_ic(shifted)
     return null
 
 
@@ -671,9 +695,14 @@ PERMUTATION_NULLS = ("circular_shift", "within_date", "entity_shuffle")
 #: under 1 ns when every date is complete. A single quote of "about 1.6 ms
 #: a draw" stood for every null and every panel size; on the live panel's
 #: zoned dates the circular shift then cost 16.9 ms a draw, because each
-#: draw re-factorized the dates (fixed in `permutation_test_ic`).
+#: draw re-factorized the dates (fixed in `permutation_test_ic`). Since
+#: 2026-12-14 the circular shift rolls by slice copies and calls the
+#: correlation kernel without re-factorizing: 31-36 ns a row on panels of
+#: 31,575-500,000 rows sorted by date (0.98 ms a draw at 31,575 rows,
+#: against 2.30 ms before on the same machine), up to 52 ns where rows
+#: must be put back in panel order.
 _DRAW_SECONDS_PER_ROW = {
-    "circular_shift": 5e-8,
+    "circular_shift": 3.5e-8,
     "within_date": 2e-9,
     "entity_shuffle": 1e-8,
 }

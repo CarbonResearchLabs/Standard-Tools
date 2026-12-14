@@ -27,7 +27,6 @@ from standard_quant_tools.modeling.features.network import (
     MIN_WINDOW,
     _avg_correlation,
     _avg_correlation_at,
-    _correlation,
     _mst_degree,
     _mst_degree_at,
     _pairwise_correlation,
@@ -315,12 +314,19 @@ class TestAZeroDistanceEdgeIsStillAnEdge:
         assert _prim_degrees(distance).sum() == 4.0
 
 
-class TestTheCorrelationFastPathAgreesOrDeclines:
+def _same_bits(a: np.ndarray, b: np.ndarray) -> bool:
+    """Equal bit for bit, any NaN matching any NaN."""
+    same = (a.view(np.int64) == b.view(np.int64)) | (np.isnan(a) & np.isnan(b))
+    return a.shape == b.shape and bool(same.all())
+
+
+class TestTheCorrelationIsPandas:
     """
     `DataFrame.corr(min_periods=...)` walks column pairs in a Python-level
-    loop. The replacement is four matrix products -- but the identity it
-    uses, `E[x^2] - E[x]^2`, cancels badly on data whose mean dwarfs its
-    spread, so it declines those rather than returning a different number.
+    loop. The native kernel runs the same per-pair Welford arithmetic, so
+    the window's correlation is pandas' own, bit for bit and NaN pattern
+    included -- on returns, on gapped and warming-up panels, and on panels
+    of price levels whose mean dwarfs their spread.
     """
 
     @staticmethod
@@ -343,35 +349,99 @@ class TestTheCorrelationFastPathAgreesOrDeclines:
             base = base * 1e-9 + 5.0
         return pd.DataFrame(base, columns=columns).dropna(axis=1, how="all")
 
-    @pytest.mark.parametrize("kind", ["returns", "nan", "warmup", "constant", "scales"])
-    def test_it_matches_pandas_where_it_applies(self, kind) -> None:
+    KINDS = ["returns", "nan", "warmup", "constant", "scales", "levels", "tiny"]
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_it_is_pandas_bit_for_bit(self, kind) -> None:
         frame = self._panel(kind)
-        fast = _pairwise_correlation(frame, MIN_WINDOW)
-        assert fast is not None, "this panel is well conditioned"
         reference = frame.corr(min_periods=MIN_WINDOW).to_numpy()
-        got = fast.to_numpy()
-        # The NaN pattern is part of the answer: `min_periods` decides which
-        # pairs are reported at all.
-        assert np.array_equal(np.isnan(reference), np.isnan(got))
-        both = ~np.isnan(reference)
-        assert np.allclose(reference[both], got[both], atol=1e-12, rtol=0)
+        assert _same_bits(_pairwise_correlation(frame, MIN_WINDOW), reference)
 
-    @pytest.mark.parametrize("kind", ["levels", "tiny"])
-    def test_it_declines_when_centring_would_lose_digits(self, kind) -> None:
-        """
-        `1e8 + x` stores x to about 1e-8 absolute, so the centred values
-        carry only half the digits they appear to. Measured against pandas
-        the fast path differed at 1e-8 there, so it defers instead.
-        """
-        assert _pairwise_correlation(self._panel(kind), MIN_WINDOW) is None
+    @pytest.mark.parametrize("kind", ["nan", "warmup", "levels"])
+    def test_without_the_native_kernel_pandas_computes_it(
+        self, kind, monkeypatch
+    ) -> None:
+        from standard_quant_tools.portfolio import construction
 
-    def test_the_caller_still_returns_a_matrix_when_it_declines(self) -> None:
-        """Declining is invisible to the caller apart from the time taken."""
-        frame = self._panel("levels")
-        matrix = _correlation(frame)
-        assert matrix is not None
-        assert np.allclose(
-            matrix.to_numpy(),
-            frame.corr(min_periods=MIN_WINDOW).to_numpy(),
-            equal_nan=True,
+        frame = self._panel(kind)
+        native = _pairwise_correlation(frame, MIN_WINDOW)
+        monkeypatch.setattr(construction, "HAS_CPP", False)
+        assert _same_bits(_pairwise_correlation(frame, MIN_WINDOW), native)
+
+    def test_the_features_do_not_depend_on_the_kernel(self, monkeypatch) -> None:
+        from standard_quant_tools.portfolio import construction
+
+        rng = np.random.default_rng(4)
+        panel = pd.DataFrame(
+            rng.normal(0, 0.01, (300, 12)), columns=[f"c{i}" for i in range(12)]
         )
+        panel.iloc[:150, 3] = np.nan
+        panel[panel.abs() > 0.022] = np.nan
+        context = None
+        native = (
+            _avg_correlation(panel, context, window=60, refit_every=10),
+            _mst_degree(panel, context, window=60, refit_every=10),
+        )
+        monkeypatch.setattr(construction, "HAS_CPP", False)
+        fallback = (
+            _avg_correlation(panel, context, window=60, refit_every=10),
+            _mst_degree(panel, context, window=60, refit_every=10),
+        )
+        for a, b in zip(native, fallback):
+            pd.testing.assert_frame_equal(a, b)
+
+
+def _reference_prim_degrees(distance: np.ndarray) -> np.ndarray:
+    """Prim with numpy array operations per step: the tree the compiled
+    loop must reproduce, ties included."""
+    n = distance.shape[0]
+    degrees = np.zeros(n, dtype="float64")
+    if n < 2:
+        return degrees
+    in_tree = np.zeros(n, dtype=bool)
+    best = np.full(n, np.inf)
+    parent = np.full(n, -1, dtype=np.int64)
+    best[0] = 0.0
+    for _ in range(n):
+        candidate = np.where(in_tree, np.inf, best)
+        node = int(np.argmin(candidate))
+        if not np.isfinite(candidate[node]):
+            break
+        in_tree[node] = True
+        if parent[node] >= 0:
+            degrees[node] += 1.0
+            degrees[parent[node]] += 1.0
+        weights = distance[node]
+        closer = (~in_tree) & (weights < best)
+        best[closer] = weights[closer]
+        parent[closer] = node
+    return degrees
+
+
+class TestThePrimLoop:
+    @pytest.mark.parametrize("seed", range(6))
+    @pytest.mark.parametrize("n", [1, 2, 3, 17, 120])
+    def test_it_builds_the_reference_tree(self, seed, n) -> None:
+        rng = np.random.default_rng(seed)
+        rho = np.clip(np.atleast_2d(np.corrcoef(rng.normal(size=(n, n + 8)))), -1, 1)
+        if seed % 2:
+            # Coarse distances, so many edges tie and the tie rule decides.
+            rho = np.round(rho, 1)
+        distance = np.sqrt(np.clip(2.0 * (1.0 - rho), 0.0, None))
+        np.fill_diagonal(distance, 0.0)
+        assert np.array_equal(
+            _prim_degrees(distance), _reference_prim_degrees(distance)
+        )
+
+    def test_a_disconnected_component_stops_it_as_before(self) -> None:
+        distance = np.array(
+            [
+                [0.0, 1.0, np.inf, np.inf],
+                [1.0, 0.0, np.inf, np.inf],
+                [np.inf, np.inf, 0.0, 2.0],
+                [np.inf, np.inf, 2.0, 0.0],
+            ]
+        )
+        expected = _reference_prim_degrees(distance)
+        assert expected.tolist() == [1.0, 1.0, 0.0, 0.0]
+        assert np.array_equal(_prim_degrees(distance), expected)

@@ -46,9 +46,10 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from numba import njit
 
-from standard_quant_tools._blas import single_threaded_blas
 from standard_quant_tools.error import ValidationError
+from standard_quant_tools.portfolio import construction
 
 from .base import FeatureContext, FeatureDefinition, FeatureScope, TemporalSupport
 from .registry import register_feature
@@ -77,102 +78,56 @@ def _validate(window: int, refit_every: int, feature_id: str) -> None:
         )
 
 
-#: Above this ratio of |column mean| to column standard deviation, centring
-#: a column throws away digits the input never carried -- `1e8 + x` stores
-#: `x` to about 1e-8 absolute, so no algorithm recovers it. The fast path
-#: below is exact well inside this and disagreed with pandas at 1e-8 beyond
-#: it, so it defers rather than differ. A returns panel, which is what this
-#: module is given, sits at a ratio near zero.
-_MAX_MEAN_TO_STD = 1e3
-
-
-def _pairwise_correlation(frame: pd.DataFrame, min_periods: int):
+def _pairwise_correlation(frame: pd.DataFrame, min_periods: int) -> np.ndarray:
     """
-    `DataFrame.corr(min_periods=...)` as four matrix products.
+    `frame.corr(min_periods=min_periods).to_numpy()`, bit for bit, NaN
+    pattern included.
 
-    `min_periods` forces pandas down its pairwise `nancorr` path, which
-    walks column pairs in a Python-level loop: 188 ms for 1,000 entities
-    over a 126-bar window, against 62 ms here for the same numbers and the
-    same NaN pattern.
-
-    Each column is centred on its own mean before the products. Correlation
-    is invariant to a per-column shift, and without it the identity
-    `E[x^2] - E[x]^2` cancels: on a panel of price levels around 1e8 the
-    variance came out NEGATIVE and the result was `inf`.
-
-    Returns None when the panel is too ill-conditioned for that centring to
-    be exact, so the caller falls back to pandas rather than quietly
-    returning a different number.
-
-    The products run on one BLAS thread (see `_blas`): their last bits
-    followed the thread count under OpenBLAS 0.3.27 and 0.3.31 at sixteen
-    threads, so a dataset's network features depended on the core count
-    of the machine that built it.
+    `min_periods` sends pandas down its pairwise `nancorr` path, a
+    Python-level walk over column pairs. The native kernel that
+    `hierarchical_risk_parity` uses runs the same Welford arithmetic per
+    pair in row order, with the same `min_periods` rule, so it is used
+    wherever it reproduces the installed pandas (the check, and the clip
+    pandas 3 applies, live with that kernel); pandas computes it otherwise.
+    Welford's updates are centred as they go, so a panel of price levels
+    around 1e8 is as exact here as in pandas, and no BLAS product is
+    involved whose last bits could follow the machine's thread count.
     """
-    values = frame.to_numpy(dtype=np.float64)
-    present = np.isfinite(values)
-    counts = present.sum(axis=0)
-    if not counts.any():
-        return None
-
-    filled = np.where(present, values, 0.0)
-    column_mean = filled.sum(axis=0) / np.where(counts > 0, counts, 1)
-    spread = np.sqrt(
-        np.maximum(
-            (np.where(present, values * values, 0.0)).sum(axis=0)
-            / np.where(counts > 0, counts, 1)
-            - column_mean**2,
-            0.0,
+    if construction.HAS_CPP and construction._native_correlation_mode() != "pandas":
+        values = frame.to_numpy(dtype=float, na_value=np.nan, copy=False)
+        matrix = np.asarray(
+            construction._cpp_core.pearson_correlation(values, min_periods)
         )
-    )
-    with np.errstate(invalid="ignore", divide="ignore"):
-        conditioning = np.abs(column_mean) / np.where(spread > 0, spread, np.inf)
-    if np.nanmax(conditioning, initial=0.0) > _MAX_MEAN_TO_STD:
-        return None
-
-    centred = np.where(present, values - column_mean, 0.0)
-    mask = present.astype(np.float64)
-    with single_threaded_blas():
-        n_pairs = mask.T @ mask
-        sum_x = centred.T @ mask
-        sum_xy = centred.T @ centred
-        sum_xx = (centred * centred).T @ mask
-    sum_y = sum_x.T
-    sum_yy = sum_xx.T
-    with np.errstate(invalid="ignore", divide="ignore"):
-        covariance = sum_xy / n_pairs - (sum_x / n_pairs) * (sum_y / n_pairs)
-        var_x = np.maximum(sum_xx / n_pairs - (sum_x / n_pairs) ** 2, 0.0)
-        var_y = np.maximum(sum_yy / n_pairs - (sum_y / n_pairs) ** 2, 0.0)
-        out = covariance / np.sqrt(var_x * var_y)
-    out[n_pairs < min_periods] = np.nan
-    return pd.DataFrame(out, index=frame.columns, columns=frame.columns)
+        if construction._correlation_mode == "clip":
+            np.clip(matrix, -1.0, 1.0, out=matrix)
+        return matrix
+    return frame.corr(min_periods=min_periods).to_numpy()
 
 
 def _correlation(window_slice: pd.DataFrame):
-    """Correlation over one window, or None if it is not estimable."""
+    """Correlation over one window and the entities it covers, or None if
+    it is not estimable."""
     usable = window_slice.dropna(axis=1, how="all")
     if usable.shape[1] < MIN_ENTITIES:
         return None
     matrix = _pairwise_correlation(usable, MIN_WINDOW)
-    if matrix is None:
-        matrix = usable.corr(min_periods=MIN_WINDOW)
-    if matrix.isna().all(axis=None):
+    if np.isnan(matrix).all():
         return None
-    return matrix
+    return matrix, usable.columns
 
 
 def _avg_correlation_at(window_slice: pd.DataFrame):
     """Each entity's mean correlation to the others in this window."""
-    matrix = _correlation(window_slice)
-    if matrix is None:
+    estimate = _correlation(window_slice)
+    if estimate is None:
         return None
-    values = matrix.to_numpy(dtype="float64").copy()
+    values, columns = estimate
     # The diagonal is 1 by construction and would drag every entity's mean
     # toward its own self-correlation, which says nothing about anything.
     np.fill_diagonal(values, np.nan)
     with np.errstate(invalid="ignore"):
         means = np.nanmean(values, axis=1)
-    return pd.Series(means, index=matrix.columns)
+    return pd.Series(means, index=columns)
 
 
 def _prim_degrees(distance: np.ndarray) -> np.ndarray:
@@ -194,43 +149,55 @@ def _prim_degrees(distance: np.ndarray) -> np.ndarray:
     is also faster here: the matrix is dense by construction, and building
     a CSR graph to run Kruskal over it is work with nothing to show for it.
     """
+    return _prim_degrees_kernel(np.ascontiguousarray(distance, dtype=np.float64))
+
+
+@njit(cache=True)
+def _prim_degrees_kernel(distance):
+    """Prim's loop, one pass over the nodes not yet in the tree per step.
+    The next node is the first at the smallest distance to the tree, so
+    ties go to the lowest index."""
     n = distance.shape[0]
-    degrees = np.zeros(n, dtype="float64")
+    degrees = np.zeros(n)
     if n < 2:
         return degrees
-    in_tree = np.zeros(n, dtype=bool)
+    in_tree = np.zeros(n, dtype=np.bool_)
     best = np.full(n, np.inf)
     parent = np.full(n, -1, dtype=np.int64)
     best[0] = 0.0
     for _ in range(n):
-        candidate = np.where(in_tree, np.inf, best)
-        node = int(np.argmin(candidate))
-        if not np.isfinite(candidate[node]):
+        node = -1
+        nearest = np.inf
+        for j in range(n):
+            if not in_tree[j] and best[j] < nearest:
+                nearest = best[j]
+                node = j
+        if node < 0:
             break  # a disconnected component; the rest have no edge to add
         in_tree[node] = True
         if parent[node] >= 0:
             degrees[node] += 1.0
             degrees[parent[node]] += 1.0
-        weights = distance[node]
-        closer = (~in_tree) & (weights < best)
-        best[closer] = weights[closer]
-        parent[closer] = node
+        for j in range(n):
+            if not in_tree[j] and distance[node, j] < best[j]:
+                best[j] = distance[node, j]
+                parent[j] = node
     return degrees
 
 
 def _mst_degree_at(window_slice: pd.DataFrame):
     """Each entity's degree in the correlation-distance spanning tree."""
-    matrix = _correlation(window_slice)
-    if matrix is None:
+    estimate = _correlation(window_slice)
+    if estimate is None:
         return None
-    rho = matrix.to_numpy(dtype="float64")
+    rho, columns = estimate
     # An unestimable pair gets the maximum distance rather than zero: zero
     # is the CLOSEST possible pair, so using it for "never measured" would
     # pull the tree straight through a pair nobody observed.
     rho = np.where(np.isfinite(rho), rho, -1.0)
     distance = np.sqrt(np.clip(2.0 * (1.0 - rho), 0.0, None))
     np.fill_diagonal(distance, 0.0)
-    return pd.Series(_prim_degrees(distance), index=matrix.columns)
+    return pd.Series(_prim_degrees(distance), index=columns)
 
 
 def _rolling_network(
