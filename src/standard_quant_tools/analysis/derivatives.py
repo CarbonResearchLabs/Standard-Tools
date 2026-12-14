@@ -55,6 +55,17 @@ from standard_quant_tools.analysis.pricing import price_option
 from standard_quant_tools.constants import TRADING_DAYS_PER_YEAR
 from standard_quant_tools.error import ValidationError
 
+_cpp_core: Any = None
+HAS_CPP = False
+try:
+    from standard_quant_tools import (
+        _sqt_core as _cpp_core,  # type: ignore[attr-defined]
+    )
+
+    HAS_CPP = True
+except ImportError:
+    pass
+
 logger = logging.getLogger(__name__)
 
 #: Trading days in a year. Used to annualize realized volatility and to
@@ -1445,7 +1456,13 @@ def _math_exp(x: np.ndarray) -> np.ndarray:
     `math.exp` elementwise. The per-path loop grew each spot with
     `math.exp`; numpy's exp can differ from it in the last bit on some
     CPUs, and a path is a product of every step's factor.
+
+    The native kernel calls the same C library `exp` that `math.exp` does,
+    one value at a time, so it gives the same bits without a Python call
+    per value.
     """
+    if HAS_CPP and _cpp_core is not None:
+        return _cpp_core.libm_exp(x)
     return np.asarray(_exp_each(np.asarray(x, dtype=float)), dtype=float)
 
 

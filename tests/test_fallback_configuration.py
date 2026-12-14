@@ -33,6 +33,7 @@ import pytest
 NATIVE_AWARE_MODULES = (
     "agent.runtimes._shared",
     "analysis.cointegration",
+    "analysis.derivatives",
     "analysis.garch",
     "analysis.hurst",
     "analysis.liquidity_events",

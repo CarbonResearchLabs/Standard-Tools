@@ -1,6 +1,6 @@
 # Changelog
 
-## The reality check, the price factors and the GARCH fit run natively, and a profiled pass makes the slowest research paths 3–250× faster
+## The reality check, the price factors, the GARCH fit and the delta-hedge simulation's exp run natively, and a profiled pass makes the slowest research paths 3–250× faster
 
 - **Three new native kernels.**
   - `reality_check_draws`: the Hansen SPA and White bootstraps. 15× on 500
@@ -13,6 +13,10 @@
     1,884 series it never ended less likely than SciPy's fit. Where they
     differ, SciPy had stopped early, and the native fit is 0.9 to 35 nats
     more likely.
+- **`libm_exp`: the C library's exp, elementwise.** This is the function
+  `math.exp` calls, so the delta-hedge simulation compounds its paths with
+  the same bits on every machine, where `np.exp` would differ on AVX-512
+  CPUs. 2.5× at 5,000 paths × 252 hedges, and identical output.
 - **The GARCH volatility feature skips what it never reads.**
   `garch_volatility_forecast(residual_diagnostics=False)` leaves out the
   residual tests, and the rolling GARCH filter asks for that. The feature

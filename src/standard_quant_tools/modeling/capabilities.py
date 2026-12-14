@@ -374,8 +374,9 @@ def modeling_capabilities() -> Dict[str, Any]:
 #: reality_check_draws (the reality check's bootstrap draws) and the four
 #: rolling price-factor windows (rolling_low_volatility, rolling_low_beta,
 #: rolling_residual_momentum, rolling_high_52w_proximity). 52 with
-#: garch11_fit (the GARCH(1,1) fit) and garch11_neg_loglik_grad_hess.
-_EXPECTED_NATIVE_EXPORTS = 52
+#: garch11_fit (the GARCH(1,1) fit) and garch11_neg_loglik_grad_hess. 53
+#: with libm_exp (the C library's exp, elementwise).
+_EXPECTED_NATIVE_EXPORTS = 53
 
 
 def _importable(module: str) -> bool:

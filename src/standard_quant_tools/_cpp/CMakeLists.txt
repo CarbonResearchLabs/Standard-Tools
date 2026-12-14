@@ -16,6 +16,7 @@ set(SQT_SOURCES
     src/monte_carlo.cpp
     src/garch.cpp
     src/garch_fit.cpp
+    src/libm_exp.cpp
     src/signal_state_machines.cpp
     src/isa_dispatch.cpp
     src/rolling_beta_avx2.cpp

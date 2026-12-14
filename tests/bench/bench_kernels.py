@@ -276,6 +276,12 @@ case(
         )
     )(),
 )
+case(
+    "derivatives",
+    "libm_exp",
+    [10_000, 1_000_000],
+    lambda n: (lambda x=RNG.normal(0, 0.01, n): lambda: c.libm_exp(x))(),
+)
 
 
 def main():

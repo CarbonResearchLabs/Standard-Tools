@@ -194,6 +194,7 @@ def regression_and_series(c, rng):
         1e-8,
         2000,
     )
+    c.libm_exp(sq)
     # the CUSUM scan of an AR(1) null, at the shapes liquidity_events and
     # the basis detector run it: 200 paths, reference window 30%
     for n in (120, 2_105):

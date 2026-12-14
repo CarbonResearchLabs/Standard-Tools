@@ -227,10 +227,17 @@ which numba's in-process call does not pay. So the dispatch is unchanged:
 the native kernel serves a cold process, and numba serves a process that
 has already compiled it.
 
-**Not done.** The delta-hedge backtest's `np.exp` was left alone. numpy's
-SIMD `exp` on AVX-512 machines differs in the last bit from the C library's,
-so a swap would change seeded outputs on CI that do not change here. It
-would need its own small native kernel.
+**The delta-hedge simulation's `exp`.** Each path compounds one
+`math.exp` factor per hedge, and that used to be a Python call per value.
+`np.exp` would have been 1.9–2.1× faster, but it was not an option: on
+x86 machines with AVX-512, numpy runs its own SIMD `exp`, which differs
+from the C library's in the last bit, so seeded results would differ by
+machine. The `libm_exp` kernel calls the C library's `exp`, the function
+`math.exp` calls, one value at a time, and is kept scalar so MSVC cannot
+substitute its vector math library. `simulate_delta_hedge` is 2.5× faster
+at 5,000 paths × 252 hedges (319 → 129 ms), 2.2× at the tool's maximum of
+5,000 × 2,000 (2.6 → 1.2 s) and 1.5× at its default of 500 × 21
+(2.9 → 1.9 ms). Every output is the previous code's to the bit.
 
 Raw C++-only (no Python involved) numbers from `tests/cpp/bench_hurst.cpp` and `tests/cpp/bench_backtest.cpp`, run via `ctest`:
 

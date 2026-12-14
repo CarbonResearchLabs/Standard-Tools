@@ -21,6 +21,7 @@
 #include "sqt/monte_carlo.hpp"
 #include "sqt/garch.hpp"
 #include "sqt/garch_fit.hpp"
+#include "sqt/libm_exp.hpp"
 #include "sqt/signal_state_machines.hpp"
 #include "sqt/numerics.hpp"
 #include "sqt/options.hpp"
@@ -2004,6 +2005,25 @@ PYBIND11_MODULE(_sqt_core, m) {
         "Hessian in (omega, alpha, beta), in one pass. The value and gradient\n"
         "are garch11_neg_loglik_grad(..., penalize=True)'s to the bit.\n\n"
         "Returns a tuple (nll: float, grad: float64[3], hess: float64[3, 3]).");
+
+    m.def(
+        "libm_exp",
+        [](Array1D x) -> py::array_t<double> {
+            require_1d(x, "x");
+            const double* x_ptr = x.data();
+            const auto    n     = static_cast<std::size_t>(x.size());
+            py::array_t<double> out(static_cast<py::ssize_t>(n));
+            double* out_ptr = out.mutable_data();
+            {
+                py::gil_scoped_release release;
+                sqt::libm_exp_into(x_ptr, n, out_ptr);
+            }
+            return out;
+        },
+        py::arg("x"),
+        "exp of each value by the C library's exp, the function math.exp\n"
+        "calls, so each value is math.exp's to the bit. np.exp can differ\n"
+        "from it in the last bit on CPUs where numpy uses its own SIMD exp.");
 
     m.def(
         "garch11_fit",
