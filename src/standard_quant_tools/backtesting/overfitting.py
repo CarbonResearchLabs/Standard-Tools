@@ -40,6 +40,7 @@ arrived at after a month of informal iteration is not a PBO of 0.2.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import logging
 import math
@@ -709,6 +710,24 @@ def _rc_aligned(columns: Dict[str, Any]) -> pd.DataFrame:
     return aligned
 
 
+@functools.lru_cache(maxsize=None)
+def _numpy_sum_buffer() -> int:
+    """
+    How the running numpy sums a long single column, as the reality
+    check's gather-and-sum does: in buffers of 8,192 values whose sums are
+    added in order (numpy 2.0), or in one pairwise pass (0; numpy 2.5). The
+    two round differently past 8,192 values, and the native draws must
+    match the numpy loop to the bit, so the order is read off numpy itself
+    instead of assumed from its version. Every chunk below is 8,192 values
+    or fewer, which all numpy versions sum the same way.
+    """
+    x = np.random.default_rng(0).normal(size=(1, 20_000, 1))
+    buffered = -0.0
+    for low in range(0, x.shape[1], 8192):
+        buffered += x[:, low : low + 8192].sum(axis=1)[0, 0]
+    return 8192 if x.sum(axis=1)[0, 0] == buffered else 0
+
+
 def _rc_bootstrap_means(
     differences: np.ndarray,
     n_bootstrap: int,
@@ -814,7 +833,15 @@ def _rc_bootstrap_means(
                 [rng.integers(0, n_starts, n_blocks) for _ in range(high - low)]
             )
             native_draws, native_errors = _cpp_core.reality_check_draws(
-                block_sums, tail_sums, starts, whole, block_size, n, scale, studentise
+                block_sums,
+                tail_sums,
+                starts,
+                whole,
+                block_size,
+                n,
+                scale,
+                studentise,
+                _numpy_sum_buffer(),
             )
             draws[low:high] = native_draws
             if errors is not None:

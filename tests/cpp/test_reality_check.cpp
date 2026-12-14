@@ -38,6 +38,13 @@ static void test_the_two_orders() {
     expect(sqt::numpy_sum::pairwise(at, 0, a.size()) == 1.0,
            "pairwise: (1e16 + 1) + (-1e16 + 1) is 0, then + 1");
     expect(sqt::numpy_sum::contiguous(at, a.size()) == 1.0, "contiguous is pairwise");
+    expect(sqt::numpy_sum::contiguous(at, a.size(), 0) == 1.0,
+           "unbuffered contiguous is pairwise");
+    // Past the buffer the orders differ. Nine values and a buffer of 4:
+    // three buffers summed left to right (each under eight values), then
+    // their sums added in order.
+    expect(sqt::numpy_sum::contiguous(at, a.size(), 4) == 2.0,
+           "buffers of 4: the first buffer loses the 1 beside 1e16 and sums to 1, then + 0 + 1");
     // Under eight values pairwise is the plain sum.
     expect(sqt::numpy_sum::pairwise(at, 0, 4) == sqt::numpy_sum::sequential(at, 4),
            "pairwise under 8 values is sequential");
@@ -54,7 +61,7 @@ static void test_a_draw_written_out() {
     std::vector<double> draws(4), errors(4);
     const double scale = 1.25;
     sqt::reality_check_draws(block.data(), tail.data(), 3, 2, starts.data(), 2, 3, 2, 5,
-                             13, scale, draws.data(), errors.data());
+                             13, scale, 0, draws.data(), errors.data());
     for (int c = 0; c < 2; ++c) {
         const double total = (block[2 * 2 + c] + block[0 * 2 + c]) + tail[1 * 2 + c];
         expect(draws[c] == (scale * total) / 13.0, "draw 0 is (scale * total) / n");
@@ -78,7 +85,7 @@ static void test_one_column_is_summed_pairwise() {
     const std::vector<long long> starts = {0, 1, 2, 1, 3, 3, 3, 3, 1, 3};
     double draw = 0.0;
     sqt::reality_check_draws(block.data(), tail.data(), 4, 1, starts.data(), 1, 10, 9, 1,
-                             1, 1.0, &draw, nullptr);
+                             1, 1.0, 0, &draw, nullptr);
     expect(draw == 1.0, "one column: the 1s beside 1e16 survive, as in numpy");
 }
 
@@ -97,12 +104,12 @@ static void test_threads_do_not_change_a_bit() {
         starts[i] = static_cast<long long>((i * 7919) % n_starts);
     std::vector<double> draws(n_draws * k), errors(n_draws * k);
     sqt::reality_check_draws(block.data(), tail.data(), n_starts, k, starts.data(), n_draws,
-                             n_blocks, 5, 4, 23, 1.1, draws.data(), errors.data());
+                             n_blocks, 5, 4, 23, 1.1, 0, draws.data(), errors.data());
     bool same = true;
     for (std::size_t d = 0; d < n_draws; d += 97) {
         std::vector<double> one(k), one_err(k);
         sqt::reality_check_draws(block.data(), tail.data(), n_starts, k,
-                                 starts.data() + d * n_blocks, 1, n_blocks, 5, 4, 23, 1.1,
+                                 starts.data() + d * n_blocks, 1, n_blocks, 5, 4, 23, 1.1, 0,
                                  one.data(), one_err.data());
         for (std::size_t c = 0; c < k; ++c)
             same = same && one[c] == draws[d * k + c] && one_err[c] == errors[d * k + c];

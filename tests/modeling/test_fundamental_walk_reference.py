@@ -358,4 +358,10 @@ def test_a_version_never_available_does_not_break_the_pairing():
     restated[AVAILABLE_TIME] = pd.NaT
     restated[F.REVENUES] = 1e9  # an undated restatement of a dated fact
     with_undated = pd.concat([records, undated, restated], ignore_index=True)
+    # Assigning NaT can change the column's unit (pandas 3 stores
+    # microseconds); keep the planted records' unit so only the undated
+    # rows differ.
+    with_undated[AVAILABLE_TIME] = with_undated[AVAILABLE_TIME].astype(
+        records[AVAILABLE_TIME].dtype
+    )
     pd.testing.assert_frame_equal(F.revenue_growth_yoy(with_undated, CONTEXT), dated)

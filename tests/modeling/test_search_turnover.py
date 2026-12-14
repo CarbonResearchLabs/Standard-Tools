@@ -112,7 +112,16 @@ class TestRankTurnover:
                 entities = np.r_[entities, entities[:2]]
                 predictions = np.r_[predictions, rng.normal(size=2)]
             expected = _turnover_from_a_wide_table(predictions, dates, entities)
-            assert rank_turnover(predictions, dates, entities) == expected
+            # To a few units in the last place, not bit for bit: pandas 2
+            # and pandas 3 add a wide table's row up in different orders
+            # (2 ulps apart on 40 of these 200 panels under pandas 3.1), so
+            # no fixed order matches both.
+            got = rank_turnover(predictions, dates, entities)
+            assert abs(got - expected) <= 4 * np.spacing(abs(expected)), (
+                trial,
+                got,
+                expected,
+            )
 
     def test_the_net_score_is_ic_minus_the_penalty_times_turnover(self):
         frame = _frame()

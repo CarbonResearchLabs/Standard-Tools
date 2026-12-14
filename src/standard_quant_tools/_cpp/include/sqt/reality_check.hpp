@@ -61,6 +61,7 @@ void reality_check_draws(const double* block_sums,
                          std::size_t block_size,
                          std::size_t n,
                          double scale,
+                         std::size_t sum_buffer,
                          double* draws,
                          double* errors);
 

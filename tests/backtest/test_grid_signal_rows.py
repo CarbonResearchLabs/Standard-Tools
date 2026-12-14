@@ -147,7 +147,7 @@ class TestStateMachineDispatch:
         close = 100 + np.cumsum(rng.normal(0, 1, 3000))
         high = pd.Series(close).rolling(20).max().shift(1).to_numpy()
         low = pd.Series(close).rolling(10).min().shift(1).to_numpy()
-        mean = pd.Series(close).rolling(20).mean().to_numpy()
+        mean = pd.Series(close).rolling(20).mean().to_numpy().copy()
         mean[1500:1510] = np.nan
         return close, high, low, mean
 

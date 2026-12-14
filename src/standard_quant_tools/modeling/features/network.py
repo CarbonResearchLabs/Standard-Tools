@@ -101,7 +101,9 @@ def _pairwise_correlation(frame: pd.DataFrame, min_periods: int) -> np.ndarray:
         if construction._correlation_mode == "clip":
             np.clip(matrix, -1.0, 1.0, out=matrix)
         return matrix
-    return frame.corr(min_periods=min_periods).to_numpy()
+    # A copy: under pandas 3 the frame's array is a read-only view, and the
+    # callers write the diagonal.
+    return frame.corr(min_periods=min_periods).to_numpy(copy=True)
 
 
 def _correlation(window_slice: pd.DataFrame):

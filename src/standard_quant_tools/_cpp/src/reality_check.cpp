@@ -78,20 +78,22 @@ void draw_rows(const double* block_sums, const double* tail_sums,
 void draw_single(const double* block_sums, const double* tail_sums,
                  const double* block_means, const long long* s,
                  std::size_t n_blocks, std::size_t whole, double block_size,
-                 double n, double scale, double* draw, double* error) {
+                 double n, double scale, std::size_t sum_buffer, double* draw,
+                 double* error) {
     const double total = numpy_sum::contiguous(
-        [&](std::size_t j) { return block_sums[s[j]]; }, n_blocks - 1);
+        [&](std::size_t j) { return block_sums[s[j]]; }, n_blocks - 1, sum_buffer);
     *draw = (scale * (total + tail_sums[s[n_blocks - 1]])) / n;
     if (error == nullptr) return;
     const double mu =
-        numpy_sum::contiguous([&](std::size_t j) { return block_means[s[j]]; }, whole) /
+        numpy_sum::contiguous([&](std::size_t j) { return block_means[s[j]]; }, whole,
+                              sum_buffer) /
         static_cast<double>(whole);
     const double ss = numpy_sum::contiguous(
         [&](std::size_t j) {
             const double d = block_means[s[j]] - mu;
             return d * d;
         },
-        whole);
+        whole, sum_buffer);
     *error = scale * std::sqrt(((ss / static_cast<double>(whole - 1)) * block_size) / n);
 }
 
@@ -108,6 +110,7 @@ void reality_check_draws(const double* block_sums,
                          std::size_t block_size,
                          std::size_t n,
                          double scale,
+                         std::size_t sum_buffer,
                          double* draws,
                          double* errors) {
     if (n_draws == 0 || k == 0) return;
@@ -149,7 +152,7 @@ void reality_check_draws(const double* block_sums,
         double* error = errors != nullptr ? errors + row * k : nullptr;
         if (k == 1) {
             draw_single(block_sums, tail_sums, block_means, s, n_blocks, whole, bsize,
-                        count, scale, draws + row, error);
+                        count, scale, sum_buffer, draws + row, error);
         } else {
             draw_rows(block_sums, tail_sums, block_means, k, s, n_blocks, whole, bsize,
                       count, scale, draws + row * k, error,

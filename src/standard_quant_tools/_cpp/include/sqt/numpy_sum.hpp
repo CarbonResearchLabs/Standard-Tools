@@ -58,17 +58,19 @@ double pairwise(const F& value_at, std::size_t begin, std::size_t n) {
 }
 
 /**
- * A whole contiguous reduction as numpy runs it: the values in buffers of
- * 8,192, each buffer summed `pairwise`, the buffers' sums added in order.
- * Measured against numpy 2.0 on 8,192 to 30,001 values; below 8,193 it is
- * one `pairwise` call.
+ * A whole contiguous reduction as numpy runs it, which depends on the numpy.
+ * numpy 2.0 reads the values in buffers of `buffer` (8,192), sums each
+ * buffer `pairwise` and adds the buffers' sums in order; numpy 2.5 sums the
+ * whole run `pairwise` in one call, which is `buffer` = 0. The caller says
+ * which: the Python side probes the numpy it runs on (see
+ * `overfitting._numpy_sum_buffer`). At 8,192 values or fewer the two agree.
  */
 template <typename F>
-double contiguous(const F& value_at, std::size_t n) {
-    constexpr std::size_t kBuffer = 8192;
+double contiguous(const F& value_at, std::size_t n, std::size_t buffer = 8192) {
+    if (buffer == 0 || n <= buffer) return -0.0 + pairwise(value_at, 0, n);
     double res = -0.0;
-    for (std::size_t begin = 0; begin < n; begin += kBuffer) {
-        const std::size_t len = (n - begin < kBuffer) ? n - begin : kBuffer;
+    for (std::size_t begin = 0; begin < n; begin += buffer) {
+        const std::size_t len = (n - begin < buffer) ? n - begin : buffer;
         res += pairwise(value_at, begin, len);
     }
     return res;

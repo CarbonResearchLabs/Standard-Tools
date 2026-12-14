@@ -3209,9 +3209,13 @@ PYBIND11_MODULE(_sqt_core, m) {
            long long block_size,
            long long n,
            double scale,
-           bool studentise) -> py::tuple
+           bool studentise,
+           long long sum_buffer) -> py::tuple
         {
             constexpr const char* fn = "reality_check_draws";
+            if (sum_buffer < 0)
+                throw std::invalid_argument(
+                    std::string(fn) + ": sum_buffer must be 0 or positive");
             if (block_sums.ndim() != 2 || tail_sums.ndim() != 2)
                 throw std::invalid_argument(
                     std::string(fn) + ": block_sums and tail_sums must be 2-D arrays "
@@ -3258,7 +3262,8 @@ PYBIND11_MODULE(_sqt_core, m) {
                     bs, ts, static_cast<std::size_t>(n_starts), static_cast<std::size_t>(k),
                     st, static_cast<std::size_t>(n_draws), static_cast<std::size_t>(n_blocks),
                     static_cast<std::size_t>(whole), static_cast<std::size_t>(block_size),
-                    static_cast<std::size_t>(n), scale, draws_ptr, errors_ptr);
+                    static_cast<std::size_t>(n), scale,
+                    static_cast<std::size_t>(sum_buffer), draws_ptr, errors_ptr);
             }
             if (studentise) return py::make_tuple(draws, errors);
             return py::make_tuple(draws, py::none());
@@ -3271,6 +3276,7 @@ PYBIND11_MODULE(_sqt_core, m) {
         py::arg("n"),
         py::arg("scale"),
         py::arg("studentise"),
+        py::arg("sum_buffer") = 0,
         "The draw loop of the reality check's block bootstrap.\n\n"
         "Row d of starts holds draw d's block starts. Its draw is\n"
         "(scale * (sum of block_sums at all but the last start + tail_sums at the\n"
@@ -3279,7 +3285,9 @@ PYBIND11_MODULE(_sqt_core, m) {
         "block_sums / block_size at the first `whole` starts. The sums are\n"
         "numpy's order for the gather they replace (blocks one after another\n"
         "with several columns, pairwise with one), so every value is the numpy\n"
-        "loop's to the bit, on any number of threads.\n\n"
+        "loop's to the bit, on any number of threads. sum_buffer is the\n"
+        "buffer numpy splits a long one-column sum into: 8192 under numpy\n"
+        "2.0, 0 (one pairwise sum) under numpy 2.5; the caller probes it.\n\n"
         "Returns (draws, errors), each (n_draws, k); errors is None without\n"
         "studentise. block_sums and tail_sums must be (n_starts, k), starts an\n"
         "integer (n_draws, n_blocks) array with values in [0, n_starts) and\n"
