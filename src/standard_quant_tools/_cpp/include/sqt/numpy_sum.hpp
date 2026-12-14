@@ -1,0 +1,86 @@
+#pragma once
+
+#include <cstddef>
+
+namespace sqt {
+namespace numpy_sum {
+
+/**
+ * The two orders in which numpy's `np.add.reduce` adds float64 values, so a
+ * kernel can reproduce a numpy sum to the bit.
+ *
+ * WHICH ORDER numpy uses depends on the memory layout, not on the call:
+ *
+ *   - CONTIGUOUS: when the reduced axis is the one numpy's iterator walks
+ *     innermost (a 1-D array, a column of a Fortran-ordered panel, an (n, 1)
+ *     array), the inner loop is `pairwise` below.
+ *   - ACROSS ROWS: when the reduced axis is an outer one (axis 0 of a
+ *     C-ordered (n, k) panel with k > 1), numpy adds whole rows into the
+ *     output one after another, so each column's sum is `sequential`.
+ *
+ * Both start from -0.0, which is the same as starting from the first value
+ * (`-0.0 + x` is x for every x, +0.0 included), and is what numpy's own
+ * short base case does.
+ */
+
+/**
+ * numpy's pairwise_sum: under 8 values a plain left-to-right sum; up to 128
+ * eight running accumulators seeded with the first eight values, combined
+ * as ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7)), then the remainder
+ * added one at a time; above 128 the two halves, split at n / 2 rounded
+ * down to a multiple of 8, each summed the same way.
+ *
+ * `value_at(i)` supplies the i-th term, so a sum of products or of masked
+ * values needs no buffer.
+ */
+template <typename F>
+double pairwise(const F& value_at, std::size_t begin, std::size_t n) {
+    if (n < 8) {
+        double res = -0.0;
+        for (std::size_t i = 0; i < n; ++i) res += value_at(begin + i);
+        return res;
+    }
+    if (n <= 128) {
+        double r[8];
+        for (std::size_t j = 0; j < 8; ++j) r[j] = value_at(begin + j);
+        std::size_t i = 8;
+        const std::size_t whole = n - (n % 8);
+        for (; i < whole; i += 8) {
+            for (std::size_t j = 0; j < 8; ++j) r[j] += value_at(begin + i + j);
+        }
+        double res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+        for (; i < n; ++i) res += value_at(begin + i);
+        return res;
+    }
+    std::size_t half = n / 2;
+    half -= half % 8;
+    return pairwise(value_at, begin, half) + pairwise(value_at, begin + half, n - half);
+}
+
+/**
+ * A whole contiguous reduction as numpy runs it: the values in buffers of
+ * 8,192, each buffer summed `pairwise`, the buffers' sums added in order.
+ * Measured against numpy 2.0 on 8,192 to 30,001 values; below 8,193 it is
+ * one `pairwise` call.
+ */
+template <typename F>
+double contiguous(const F& value_at, std::size_t n) {
+    constexpr std::size_t kBuffer = 8192;
+    double res = -0.0;
+    for (std::size_t begin = 0; begin < n; begin += kBuffer) {
+        const std::size_t len = (n - begin < kBuffer) ? n - begin : kBuffer;
+        res += pairwise(value_at, begin, len);
+    }
+    return res;
+}
+
+/** A left-to-right sum, numpy's order across the rows of a C-ordered panel. */
+template <typename F>
+double sequential(const F& value_at, std::size_t n) {
+    double res = -0.0;
+    for (std::size_t i = 0; i < n; ++i) res += value_at(i);
+    return res;
+}
+
+}  // namespace numpy_sum
+}  // namespace sqt

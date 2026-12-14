@@ -62,6 +62,19 @@ from standard_quant_tools.constants import TRADING_DAYS_PER_YEAR
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.metrics.risk_metrics import annualized_sharpe
 
+# Optional native fast path for the reality check's draw loop. The numpy
+# loop in `_rc_bootstrap_means` stays as the fallback.
+_cpp_core: Any = None
+HAS_CPP = False
+try:
+    from standard_quant_tools import (
+        _sqt_core as _cpp_core,  # type: ignore[attr-defined]
+    )
+
+    HAS_CPP = hasattr(_cpp_core, "reality_check_draws")
+except ImportError:
+    pass
+
 logger = logging.getLogger(__name__)
 
 #: Trading days per year. Sharpe ratios here are annualized with it.
@@ -759,6 +772,24 @@ def _rc_bootstrap_means(
     rng = np.random.default_rng(int(seed))
     draws = np.empty((n_bootstrap, k))
     errors = np.empty((n_bootstrap, k)) if studentise else None
+    if HAS_CPP:
+        # The same starts from the same generator calls, one per draw; the
+        # kernel runs the loop below with numpy's summation order, so every
+        # draw and error is the same double. Chunked only to bound the
+        # starts held at once.
+        chunk = max(1, 4_000_000 // n_blocks)
+        for low in range(0, n_bootstrap, chunk):
+            high = min(low + chunk, n_bootstrap)
+            starts = np.stack(
+                [rng.integers(0, n_starts, n_blocks) for _ in range(high - low)]
+            )
+            native_draws, native_errors = _cpp_core.reality_check_draws(
+                block_sums, tail_sums, starts, whole, block_size, n, scale, studentise
+            )
+            draws[low:high] = native_draws
+            if errors is not None:
+                errors[low:high] = native_errors
+        return draws, errors
     chunk = max(1, 4_000_000 // (n_blocks * k))
     for low in range(0, n_bootstrap, chunk):
         high = min(low + chunk, n_bootstrap)

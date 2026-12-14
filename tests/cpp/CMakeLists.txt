@@ -91,6 +91,8 @@ sqt_kernel_library(sqt_cusum_impl OFF cusum.cpp)
 sqt_kernel_library(sqt_correlation_impl ON correlation.cpp)
 sqt_kernel_library(sqt_order_events_impl OFF order_events.cpp)
 sqt_kernel_library(sqt_regimes_impl OFF regimes.cpp)
+sqt_kernel_library(sqt_reality_check_impl ON reality_check.cpp)
+sqt_kernel_library(sqt_price_factors_impl ON price_factors.cpp)
 
 # See src/standard_quant_tools/_cpp/CMakeLists.txt's matching block for why
 # these flags are x86/x64-gated: they're x86-only and a hard compile error
@@ -170,6 +172,12 @@ add_test(NAME cpp_order_events COMMAND test_order_events)
 
 sqt_cpp_test(test_regimes sqt_regimes_impl)
 add_test(NAME cpp_regimes COMMAND test_regimes)
+
+sqt_cpp_test(test_reality_check sqt_reality_check_impl)
+add_test(NAME cpp_reality_check COMMAND test_reality_check)
+
+sqt_cpp_test(test_price_factors sqt_price_factors_impl)
+add_test(NAME cpp_price_factors COMMAND test_price_factors)
 
 # ── Fuzz/property harness (correctness/portability pass item 20a) ────────────
 # Randomized-input stress test for cointegration.cpp's gauss_elim (via

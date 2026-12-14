@@ -30,6 +30,8 @@
 #include "sqt/correlation.hpp"
 #include "sqt/order_events.hpp"
 #include "sqt/regimes.hpp"
+#include "sqt/reality_check.hpp"
+#include "sqt/price_factors.hpp"
 
 namespace py = pybind11;
 
@@ -3069,6 +3071,269 @@ PYBIND11_MODULE(_sqt_core, m) {
         "means, variances and weights must be 1-D and exponentials (k, n) with\n"
         "2 <= k <= 7 (one regime's sums, and eight or more, numpy forms\n"
         "pairwise); anything else raises ValueError.");
+
+    // ── The reality check's bootstrap draws ───────────────────────────────────
+    //
+    // backtesting.overfitting._rc_bootstrap_means keeps the centring, the
+    // block sums and numpy's generator (the starts are drawn in Python, one
+    // generator call per draw as before); this is the loop over the draws.
+
+    m.def(
+        "reality_check_draws",
+        [](py::array_t<double, py::array::c_style | py::array::forcecast> block_sums,
+           py::array_t<double, py::array::c_style | py::array::forcecast> tail_sums,
+           const py::object& starts_obj,
+           long long whole,
+           long long block_size,
+           long long n,
+           double scale,
+           bool studentise) -> py::tuple
+        {
+            constexpr const char* fn = "reality_check_draws";
+            if (block_sums.ndim() != 2 || tail_sums.ndim() != 2)
+                throw std::invalid_argument(
+                    std::string(fn) + ": block_sums and tail_sums must be 2-D arrays "
+                    "(n_starts, k)");
+            if (tail_sums.shape(0) != block_sums.shape(0) ||
+                tail_sums.shape(1) != block_sums.shape(1))
+                throw std::invalid_argument(
+                    std::string(fn) + ": block_sums and tail_sums must have one shape");
+            IndexArray starts = exact_int64(starts_obj, "starts", fn);
+            if (starts.ndim() != 2)
+                throw std::invalid_argument(
+                    std::string(fn) + ": starts must be a 2-D array (n_draws, n_blocks), "
+                    "got ndim=" + std::to_string(starts.ndim()));
+            const py::ssize_t n_starts = block_sums.shape(0);
+            const py::ssize_t k = block_sums.shape(1);
+            const py::ssize_t n_draws = starts.shape(0);
+            const py::ssize_t n_blocks = starts.shape(1);
+            if (n_blocks < 2)
+                throw std::invalid_argument(
+                    std::string(fn) + ": each draw needs at least 2 blocks, got " +
+                    std::to_string(n_blocks));
+            if (whole < 2 || whole > n_blocks)
+                throw std::invalid_argument(
+                    std::string(fn) + ": whole must be in [2, n_blocks], got " +
+                    std::to_string(whole));
+            if (block_size < 1 || n < 1)
+                throw std::invalid_argument(
+                    std::string(fn) + ": block_size and n must be positive");
+            require_indices_below(starts, static_cast<long long>(n_starts), "starts", fn);
+            py::array_t<double> draws({n_draws, k});
+            py::array_t<double> errors;
+            double* errors_ptr = nullptr;
+            if (studentise) {
+                errors = py::array_t<double>({n_draws, k});
+                errors_ptr = errors.mutable_data();
+            }
+            const double* bs = block_sums.data();
+            const double* ts = tail_sums.data();
+            const long long* st = starts.data();
+            double* draws_ptr = draws.mutable_data();
+            {
+                py::gil_scoped_release release;
+                sqt::reality_check_draws(
+                    bs, ts, static_cast<std::size_t>(n_starts), static_cast<std::size_t>(k),
+                    st, static_cast<std::size_t>(n_draws), static_cast<std::size_t>(n_blocks),
+                    static_cast<std::size_t>(whole), static_cast<std::size_t>(block_size),
+                    static_cast<std::size_t>(n), scale, draws_ptr, errors_ptr);
+            }
+            if (studentise) return py::make_tuple(draws, errors);
+            return py::make_tuple(draws, py::none());
+        },
+        py::arg("block_sums"),
+        py::arg("tail_sums"),
+        py::arg("starts"),
+        py::arg("whole"),
+        py::arg("block_size"),
+        py::arg("n"),
+        py::arg("scale"),
+        py::arg("studentise"),
+        "The draw loop of the reality check's block bootstrap.\n\n"
+        "Row d of starts holds draw d's block starts. Its draw is\n"
+        "(scale * (sum of block_sums at all but the last start + tail_sums at the\n"
+        "last)) / n, per column; with studentise its error is\n"
+        "scale * sqrt((var * block_size) / n), var the ddof=1 variance of\n"
+        "block_sums / block_size at the first `whole` starts. The sums are\n"
+        "numpy's order for the gather they replace (blocks one after another\n"
+        "with several columns, pairwise with one), so every value is the numpy\n"
+        "loop's to the bit, on any number of threads.\n\n"
+        "Returns (draws, errors), each (n_draws, k); errors is None without\n"
+        "studentise. block_sums and tail_sums must be (n_starts, k), starts an\n"
+        "integer (n_draws, n_blocks) array with values in [0, n_starts) and\n"
+        "n_blocks >= 2, and 2 <= whole <= n_blocks; anything else raises\n"
+        "ValueError.");
+
+    // ── The rolling price factors ─────────────────────────────────────────────
+    //
+    // equity.price_factors validates the panel, builds the market and picks
+    // the windows and coverage; these are its per-window loops over a
+    // (dates, tickers) panel, read column by column (a C-ordered panel is
+    // copied to Fortran order first; pandas' to_numpy already returns one).
+
+    using FactorPanel = py::array_t<double, py::array::f_style | py::array::forcecast>;
+
+    const auto factor_panel = [](const FactorPanel& returns, long long window,
+                                 const char* fn) {
+        if (returns.ndim() != 2)
+            throw std::invalid_argument(
+                std::string(fn) + ": returns must be a 2-D array (dates, tickers), "
+                "got ndim=" + std::to_string(returns.ndim()));
+        if (window < 1)
+            throw std::invalid_argument(
+                std::string(fn) + ": window must be positive, got " +
+                std::to_string(window));
+        return FactorPanel({returns.shape(0), returns.shape(1)});
+    };
+
+    const auto factor_market = [](const Array1D& market, const FactorPanel& returns,
+                                  const char* fn) {
+        require_1d(market, "market");
+        if (market.size() != returns.shape(0))
+            throw std::invalid_argument(
+                std::string(fn) + ": market has " + std::to_string(market.size()) +
+                " values for " + std::to_string(returns.shape(0)) + " dates");
+    };
+
+    m.def(
+        "rolling_low_volatility",
+        [factor_panel](FactorPanel returns, long long window, long long need,
+                       double annualize) -> FactorPanel
+        {
+            FactorPanel out = factor_panel(returns, window, "rolling_low_volatility");
+            const double* r = returns.data();
+            double* o = out.mutable_data();
+            const auto T = static_cast<std::size_t>(returns.shape(0));
+            const auto N = static_cast<std::size_t>(returns.shape(1));
+            const auto need_u = static_cast<std::size_t>(std::max(need, 0LL));
+            {
+                py::gil_scoped_release release;
+                sqt::rolling_low_volatility(r, T, N, static_cast<std::size_t>(window),
+                                            need_u, annualize, o);
+            }
+            return out;
+        },
+        py::arg("returns"),
+        py::arg("window"),
+        py::arg("need"),
+        py::arg("annualize"),
+        "equity.price_factors' low volatility over each window ending at a row:\n"
+        "-std(r, ddof=1) * annualize over the present returns, NaN with fewer\n"
+        "than need present and before the first full window. numpy's arithmetic\n"
+        "on a Fortran-ordered panel, to the bit, on any number of threads.\n\n"
+        "Returns a (dates, tickers) array in Fortran order. returns must be 2-D\n"
+        "and window positive; anything else raises ValueError.");
+
+    m.def(
+        "rolling_low_beta",
+        [factor_panel, factor_market](FactorPanel returns, Array1D market,
+                                      long long window, long long need) -> FactorPanel
+        {
+            constexpr const char* fn = "rolling_low_beta";
+            FactorPanel out = factor_panel(returns, window, fn);
+            factor_market(market, returns, fn);
+            const double* r = returns.data();
+            const double* mk = market.data();
+            double* o = out.mutable_data();
+            const auto T = static_cast<std::size_t>(returns.shape(0));
+            const auto N = static_cast<std::size_t>(returns.shape(1));
+            const auto need_u = static_cast<std::size_t>(std::max(need, 0LL));
+            {
+                py::gil_scoped_release release;
+                sqt::rolling_low_beta(r, mk, T, N, static_cast<std::size_t>(window),
+                                      need_u, o);
+            }
+            return out;
+        },
+        py::arg("returns"),
+        py::arg("market"),
+        py::arg("window"),
+        py::arg("need"),
+        "equity.price_factors' low beta over each window ending at a row: -beta\n"
+        "of each ticker on market over the rows where both are present, NaN\n"
+        "with fewer than need (and 3) pairs, a non-positive market variance, or\n"
+        "before the first full window. numpy's arithmetic on a Fortran-ordered\n"
+        "panel, to the bit, on any number of threads.\n\n"
+        "Returns a (dates, tickers) array in Fortran order. returns must be 2-D,\n"
+        "market 1-D with one value per date and window positive; anything else\n"
+        "raises ValueError.");
+
+    m.def(
+        "rolling_residual_momentum",
+        [factor_panel, factor_market](FactorPanel returns, Array1D market,
+                                      long long window, long long formation,
+                                      long long need_fit,
+                                      long long need_form) -> FactorPanel
+        {
+            constexpr const char* fn = "rolling_residual_momentum";
+            FactorPanel out = factor_panel(returns, window, fn);
+            factor_market(market, returns, fn);
+            if (formation < 1 || formation > window)
+                throw std::invalid_argument(
+                    std::string(fn) + ": formation must be in [1, window], got " +
+                    std::to_string(formation));
+            const double* r = returns.data();
+            const double* mk = market.data();
+            double* o = out.mutable_data();
+            const auto T = static_cast<std::size_t>(returns.shape(0));
+            const auto N = static_cast<std::size_t>(returns.shape(1));
+            // numpy's residuals were a C-ordered (formation, tickers) array:
+            // summed row after row, unless one ticker makes them contiguous.
+            const bool sequential = N > 1;
+            const auto fit = static_cast<std::size_t>(std::max(need_fit, 0LL));
+            const auto form = static_cast<std::size_t>(std::max(need_form, 0LL));
+            {
+                py::gil_scoped_release release;
+                sqt::rolling_residual_momentum(
+                    r, mk, T, N, static_cast<std::size_t>(window),
+                    static_cast<std::size_t>(formation), fit, form, sequential, o);
+            }
+            return out;
+        },
+        py::arg("returns"),
+        py::arg("market"),
+        py::arg("window"),
+        py::arg("formation"),
+        py::arg("need_fit"),
+        py::arg("need_form"),
+        "equity.price_factors' residual momentum over each window ending at a\n"
+        "row: beta fitted on market over the whole window, u = r - beta * m\n"
+        "over its first formation rows, score sum(u) / std(u, ddof=1); NaN with\n"
+        "fewer than need_fit pairs in the window or need_form in the formation,\n"
+        "a non-finite beta, a zero spread, or before the first full window.\n"
+        "numpy's arithmetic on a Fortran-ordered panel, to the bit, on any\n"
+        "number of threads.\n\n"
+        "Returns a (dates, tickers) array in Fortran order. returns must be 2-D,\n"
+        "market 1-D with one value per date, window positive and formation in\n"
+        "[1, window]; anything else raises ValueError.");
+
+    m.def(
+        "rolling_high_52w_proximity",
+        [factor_panel](FactorPanel returns, long long window, long long need) -> FactorPanel
+        {
+            FactorPanel out = factor_panel(returns, window, "rolling_high_52w_proximity");
+            const double* r = returns.data();
+            double* o = out.mutable_data();
+            const auto T = static_cast<std::size_t>(returns.shape(0));
+            const auto N = static_cast<std::size_t>(returns.shape(1));
+            const auto need_u = static_cast<std::size_t>(std::max(need, 0LL));
+            {
+                py::gil_scoped_release release;
+                sqt::rolling_high_52w_proximity(r, T, N, static_cast<std::size_t>(window),
+                                                need_u, o);
+            }
+            return out;
+        },
+        py::arg("returns"),
+        py::arg("window"),
+        py::arg("need"),
+        "equity.price_factors' proximity to the high over each window ending at\n"
+        "a row: P_last / max(P) of P = cumprod(1 + r) within the window (a\n"
+        "missing return compounds as 0), NaN with fewer than need present, a\n"
+        "non-positive peak, or before the first full window. numpy's arithmetic,\n"
+        "to the bit, on any number of threads.\n\n"
+        "Returns a (dates, tickers) array in Fortran order. returns must be 2-D\n"
+        "and window positive; anything else raises ValueError.");
 
     // ── Order-event passes ────────────────────────────────────────────────────
     //

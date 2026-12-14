@@ -68,8 +68,24 @@ from typing import Any, Callable, Dict, Hashable, List, Optional, Sequence, Tupl
 
 import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
 
 from standard_quant_tools.error import ValidationError
+
+# Optional native fast path for the four windows numpy cannot vectorize
+# without changing a bit (low volatility, low beta, residual momentum, the
+# 52-week high). The per-window numpy code below is the fallback, and the
+# kernels reproduce its arithmetic exactly (see `_sqt_core`'s docstrings).
+_cpp_core: Any = None
+HAS_CPP = False
+try:
+    from standard_quant_tools import (
+        _sqt_core as _cpp_core,  # type: ignore[attr-defined]
+    )
+
+    HAS_CPP = hasattr(_cpp_core, "rolling_residual_momentum")
+except ImportError:
+    pass
 
 __all__ = ["FACTORS", "LOOKBACKS", "compute_price_factors"]
 
@@ -236,6 +252,35 @@ def _rolling(
     return out
 
 
+def _rolling_compound(
+    values: np.ndarray, window: int, need: int, take: Optional[int] = None
+) -> np.ndarray:
+    """
+    `_rolling(values, window, lambda s: _compound(values[s][:take], need))`
+    without the loop over dates, to the same bits.
+
+    Each window's product runs over a no-copy sliding view of the growth
+    factors in row order, the order `_compound`'s product runs in, and the
+    present counts come from an integer running sum, which is exact.
+    """
+    take = window if take is None else take
+    out = np.full(values.shape, np.nan)
+    rows = values.shape[0]
+    if rows < window:
+        return out
+    present = np.isfinite(values)
+    growth = np.where(present, 1.0 + values, 1.0)
+    counts = np.concatenate(
+        [np.zeros((1,) + values.shape[1:], dtype=np.int64), np.cumsum(present, axis=0)]
+    )
+    starts = rows - window + 1
+    compounded = np.prod(sliding_window_view(growth, take, axis=0)[:starts], axis=-1)
+    compounded -= 1.0
+    compounded[counts[take : take + starts] - counts[:starts] < need] = np.nan
+    out[window - 1 :] = compounded
+    return out
+
+
 def _few_names_warning(count: int) -> Optional[str]:
     if count < _FEW_NAMES:
         return (
@@ -253,22 +298,20 @@ def _few_names_warning(count: int) -> Optional[str]:
 def _momentum(r: np.ndarray, m: np.ndarray, cov: float) -> np.ndarray:
     formation = LOOKBACKS["momentum_12_1"] - _SKIP
     need = _needed(cov, formation)
-    return _rolling(
-        r,
-        LOOKBACKS["momentum_12_1"],
-        lambda s: _compound(r[s][:formation], need),
-    )
+    return _rolling_compound(r, LOOKBACKS["momentum_12_1"], need, formation)
 
 
 def _reversal(r: np.ndarray, m: np.ndarray, cov: float) -> np.ndarray:
     w = LOOKBACKS["reversal_1m"]
     need = _needed(cov, w)
-    return -_rolling(r, w, lambda s: _compound(r[s], need))
+    return -_rolling_compound(r, w, need)
 
 
 def _low_vol(r: np.ndarray, m: np.ndarray, cov: float) -> np.ndarray:
     w = LOOKBACKS["low_volatility"]
     need = max(2, _needed(cov, w))
+    if HAS_CPP:
+        return _cpp_core.rolling_low_volatility(r, w, need, _ANNUALIZE)
 
     def one(s: slice) -> np.ndarray:
         block = r[s]
@@ -306,6 +349,8 @@ def _beta_parts(
 def _low_beta(r: np.ndarray, m: np.ndarray, cov: float) -> np.ndarray:
     w = LOOKBACKS["low_beta"]
     need = max(3, _needed(cov, w))
+    if HAS_CPP:
+        return _cpp_core.rolling_low_beta(r, m, w, need)
 
     def one(s: slice) -> np.ndarray:
         beta, _, n = _beta_parts(r[s], m[s])
@@ -319,6 +364,10 @@ def _residual_momentum(r: np.ndarray, m: np.ndarray, cov: float) -> np.ndarray:
     formation = w - _SKIP
     need_fit = max(3, _needed(cov, w))
     need_form = max(2, _needed(cov, formation))
+    if HAS_CPP:
+        return _cpp_core.rolling_residual_momentum(
+            r, m, w, formation, need_fit, need_form
+        )
 
     def one(s: slice) -> np.ndarray:
         y, x = r[s], m[s]
@@ -342,6 +391,8 @@ def _residual_momentum(r: np.ndarray, m: np.ndarray, cov: float) -> np.ndarray:
 def _high_52w(r: np.ndarray, m: np.ndarray, cov: float) -> np.ndarray:
     w = LOOKBACKS["high_52w_proximity"]
     need = _needed(cov, w)
+    if HAS_CPP:
+        return _cpp_core.rolling_high_52w_proximity(r, w, need)
 
     def one(s: slice) -> np.ndarray:
         block = r[s]
@@ -414,7 +465,9 @@ def compute_price_factors(
         )
 
     scored, market, label, warnings = _split_market(frame, benchmark)
-    r = scored.to_numpy(dtype=float)
+    # Dates down, one ticker per contiguous column: the layout pandas
+    # returns, and the one whose numpy sums the native windows reproduce.
+    r = np.asfortranarray(scored.to_numpy(dtype=float))
     m = market.to_numpy(dtype=float)
 
     out: Dict[str, pd.DataFrame] = {}

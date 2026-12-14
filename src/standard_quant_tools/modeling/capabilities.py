@@ -370,8 +370,11 @@ def modeling_capabilities() -> Dict[str, Any]:
 #: with pearson_correlation, pandas' correlation matrix for
 #: hierarchical_risk_parity. 45 with binomial_lattice (the binomial option
 #: tree), regime_em_step (detect_regimes' EM step), and order_queue_ahead
-#: and order_lifetimes (the two order-event passes).
-_EXPECTED_NATIVE_EXPORTS = 45
+#: and order_lifetimes (the two order-event passes). 50 with
+#: reality_check_draws (the reality check's bootstrap draws) and the four
+#: rolling price-factor windows (rolling_low_volatility, rolling_low_beta,
+#: rolling_residual_momentum, rolling_high_52w_proximity).
+_EXPECTED_NATIVE_EXPORTS = 50
 
 
 def _importable(module: str) -> bool:

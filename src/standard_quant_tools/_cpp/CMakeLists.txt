@@ -24,6 +24,8 @@ set(SQT_SOURCES
     src/correlation.cpp
     src/order_events.cpp
     src/regimes.cpp
+    src/reality_check.cpp
+    src/price_factors.cpp
     src/build_info.cpp
     bindings/bindings.cpp
 )

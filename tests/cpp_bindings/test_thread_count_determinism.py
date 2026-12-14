@@ -173,6 +173,31 @@ def jobs():
     gapped[rng.random(gapped.shape) < 0.05] = np.nan
     add("pearson_correlation", lambda: c.pearson_correlation(corr_values, 1))
     add("pearson_correlation.gapped", lambda: c.pearson_correlation(gapped, 1))
+
+    # reality_check.cpp: one bootstrap draw per task, several columns and one.
+    block_sums = rng.normal(0, 0.01, (300, 9))
+    tail_sums = rng.normal(0, 0.01, (300, 9))
+    starts = rng.integers(0, 300, (500, 16))
+    add("reality_check_draws", lambda: c.reality_check_draws(
+        block_sums, tail_sums, starts, 15, 20, 310, 1.03, True)[0])
+    add("reality_check_draws.errors", lambda: c.reality_check_draws(
+        block_sums, tail_sums, starts, 15, 20, 310, 1.03, True)[1])
+    add("reality_check_draws.single", lambda: c.reality_check_draws(
+        block_sums[:, :1].copy(), tail_sums[:, :1].copy(), starts, 15, 20, 310,
+        1.0, True)[1])
+
+    # price_factors.cpp: one ticker per task.
+    factor_returns = np.asfortranarray(rng.normal(0, 0.02, (320, 9)))
+    factor_returns[rng.random(factor_returns.shape) < 0.05] = np.nan
+    factor_market = np.nanmean(factor_returns, axis=1)
+    add("rolling_low_volatility",
+        lambda: c.rolling_low_volatility(factor_returns, 63, 51, 15.87))
+    add("rolling_low_beta",
+        lambda: c.rolling_low_beta(factor_returns, factor_market, 252, 202))
+    add("rolling_residual_momentum", lambda: c.rolling_residual_momentum(
+        factor_returns, factor_market, 252, 231, 202, 185))
+    add("rolling_high_52w_proximity",
+        lambda: c.rolling_high_52w_proximity(factor_returns, 252, 202))
     return todo
 
 
