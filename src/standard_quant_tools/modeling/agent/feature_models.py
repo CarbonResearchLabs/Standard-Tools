@@ -656,7 +656,7 @@ class SelectFeaturesInput(BaseModel):
         "n_permutations exceeds this; counted after redundancy and the floor, "
         "before the first draw. A draw costs about 10 ns a panel row under "
         "'entity_shuffle' on a panel with missing rows (under 1 ns when every "
-        "date has every entity) and about 50 ns under 'circular_shift'.",
+        "date has every entity) and about 35 ns under 'circular_shift'.",
     )
     selection_end: Optional[str] = Field(
         None,
@@ -1248,9 +1248,9 @@ class ScreenFeatureSignificanceInput(BaseModel):
         ge=1,
         le=MAX_PERMUTATION_DRAWS,
         description="Refuse to start if features x n_permutations exceeds "
-        "this. A draw costs about 50 ns a panel row under 'circular_shift' "
-        "(1.3-1.4 ms on a 31,680-row panel, so the default is about half a "
-        "minute there), about 10 ns under 'entity_shuffle' when some dates "
+        "this. A draw costs about 35 ns a panel row under 'circular_shift' "
+        "(about 1 ms on a 31,575-row panel, so the default is about twenty "
+        "seconds there), about 10 ns under 'entity_shuffle' when some dates "
         "miss an entity and under 1 ns when none do, and about 2 ns under "
         "'within_date'. The product is computed before the first shuffle "
         "and the screen is REFUSED rather than truncated.",

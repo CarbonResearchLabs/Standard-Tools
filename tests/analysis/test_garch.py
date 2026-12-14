@@ -427,3 +427,41 @@ class TestForecastVariancePath:
         path = forecast_variance_path(2e-6, 0.9, 4e-4, 200)
         assert path[-1] == pytest.approx(2e-6 / 0.1, rel=1e-6)
         assert np.all(np.diff(path) < 0)
+
+
+class TestResidualDiagnosticsCanBeLeftOut:
+    """The rolling filter reads only the fitted parameters, so it asks for a
+    fit without the residual tests; everything else must be the same."""
+
+    _DIAGNOSTIC_KEYS = (
+        "ljung_box_p",
+        "ljung_box_squared_p",
+        "standardized_skew",
+        "standardized_kurtosis",
+        "misspecified",
+    )
+
+    def test_the_fit_is_the_same_and_only_the_diagnostics_are_missing(self):
+        returns = _simulate_garch11(750, 2e-6, 0.08, 0.9, seed=3)
+        full = garch_volatility_forecast(returns, forecast_horizon=5)
+        lean = garch_volatility_forecast(
+            returns, forecast_horizon=5, residual_diagnostics=False
+        )
+        for key in self._DIAGNOSTIC_KEYS:
+            assert key in full and key not in lean
+        for key in set(full) - set(self._DIAGNOSTIC_KEYS) - {"conditional_variance"}:
+            assert lean[key] == full[key], key
+        pd.testing.assert_series_equal(
+            lean["conditional_variance"], full["conditional_variance"]
+        )
+
+    def test_the_filter_asks_for_the_lean_fit(self):
+        from standard_quant_tools.analysis.garch import GarchFilter
+
+        window = _simulate_garch11(504, 2e-6, 0.08, 0.9, seed=4).to_numpy()
+        garch = GarchFilter()
+        garch.step(window, refit=True)
+        assert "ljung_box_squared_p" not in garch.fit
+        reference = garch_volatility_forecast(pd.Series(window), forecast_horizon=1)
+        for key in ("omega", "alpha", "beta", "persistence", "converged"):
+            assert garch.fit[key] == reference[key]

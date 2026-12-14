@@ -399,7 +399,9 @@ class GarchFilter:
 
     def step(self, window: np.ndarray, *, refit: bool) -> "tuple[np.ndarray, float]":
         if self.fit is None or refit:
-            fitted = garch_volatility_forecast(pd.Series(window), forecast_horizon=1)
+            fitted = garch_volatility_forecast(
+                pd.Series(window), forecast_horizon=1, residual_diagnostics=False
+            )
             self.fit = fitted
             self.mu = float(window.mean())
             self.n_fits += 1
@@ -450,6 +452,7 @@ def garch_volatility_forecast(
     returns: pd.Series,
     forecast_horizon: int = 10,
     periods_per_year: int = 252,
+    residual_diagnostics: bool = True,
 ) -> Dict[str, Any]:
     """
     Fit GARCH(1,1) to a return series and forecast conditional volatility.
@@ -459,6 +462,10 @@ def garch_volatility_forecast(
     returns          : pd.Series  Simple or log returns (NOT price levels).
     forecast_horizon : Number of periods ahead to forecast (default 10).
     periods_per_year : Annualization factor (default 252, daily bars).
+    residual_diagnostics : False leaves out the tests of the standardized
+                       residuals, for a caller that reads only the fitted
+                       parameters: `GarchFilter` refits on a schedule and
+                       they were half of each refit's time.
 
     Returns
     -------
@@ -602,7 +609,7 @@ def garch_volatility_forecast(
         omega, persistence, current_var, forecast_horizon
     )
 
-    diagnostics = _residual_diagnostics(resid, sigma2)
+    diagnostics = _residual_diagnostics(resid, sigma2) if residual_diagnostics else {}
 
     result = {
         "omega": omega,
