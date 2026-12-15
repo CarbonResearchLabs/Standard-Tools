@@ -1,14 +1,15 @@
 """
-`regime_em_step` is one numpy EM step of `detect_regimes`, bit for bit.
+`regime_em` is the numpy EM loop of `detect_regimes`, bit for bit.
 
 The fit runs 100 EM iterations on every series it was measured on, each
 about 8k + 10 numpy calls: 23-60 ms on 2,000-5,000 daily returns with 2-4
 regimes, 87-95% of the regime tool's call from the disk cache. The kernel
-does each step but the exponentials, which stay one `np.exp` per regime
-as the numpy loop calls them (numpy's float64 exp is its own routine on
-some machines and the C library's on others). The loop stays in the module
-as the fallback (`_em_python`) and is the reference here, together with
-one step written out in numpy below. See the CHANGELOG entry of 2026-10-04.
+runs the loop and each step but the exponentials, which stay numpy's: it
+calls `np.exp` itself, over the (k, n) block of exponents (numpy's float64
+exp is its own routine on some machines and the C library's on others).
+The loop stays in the module as the fallback (`_em_python`) and is the
+reference here, together with one step written out in numpy below. See the
+CHANGELOG entry of 2026-10-04.
 """
 
 from __future__ import annotations
@@ -27,11 +28,11 @@ _cpp: Any = None
 try:
     from standard_quant_tools import _sqt_core as _cpp  # type: ignore[attr-defined]
 
-    HAS_CPP = hasattr(_cpp, "regime_em_step")
+    HAS_CPP = hasattr(_cpp, "regime_em")
 except ImportError:
     HAS_CPP = False
 
-pytestmark = pytest.mark.skipif(not HAS_CPP, reason="regime_em_step not built")
+pytestmark = pytest.mark.skipif(not HAS_CPP, reason="regime_em not built")
 
 
 def _numpy_step(values, means, variances, weights):
@@ -62,13 +63,16 @@ def _numpy_step(values, means, variances, weights):
 
 
 def _kernel_step(values, means, variances, weights):
-    exponents = np.stack(
-        [-0.5 * (values - means[j]) ** 2 / variances[j] for j in range(len(means))]
-    )
-    exponentials = np.empty_like(exponents)
-    for j in range(len(means)):
-        np.exp(exponents[j], out=exponentials[j])
-    return _cpp.regime_em_step(values, exponentials, means, variances, weights)
+    """One iteration of the kernel's loop: (responsibility, means,
+    variances, weights), the weights counts / n unless it converged."""
+    return _cpp.regime_em(values, means, variances, weights, 1)
+
+
+def _held_to_one_step(got, want, n):
+    _bits(got[0].T, want[0])
+    _bits(got[1], want[2])
+    _bits(got[2], want[3])
+    _bits(got[3], want[1] / n)
 
 
 def _bits(a, b):
@@ -96,10 +100,8 @@ class TestOneStep:
         weights = rng.dirichlet(np.ones(k))
         got = _kernel_step(values, means, variances, weights)
         want = _numpy_step(values, means, variances, weights)
-        _bits(got[0].T, want[0])
-        for g, w in zip(got[1:5], want[1:5]):
-            _bits(g, w)
-        assert got[5] is want[5] is False
+        assert want[5] is False
+        _held_to_one_step(got, want, len(values))
 
     def test_underflow_an_empty_regime_and_the_floors(self):
         """Observations far from every regime underflow to zero density
@@ -111,35 +113,54 @@ class TestOneStep:
         weights = np.array([1.0, 0.0])
         got = _kernel_step(values, means, variances, weights)
         want = _numpy_step(values, means, variances, weights)
-        _bits(got[0].T, want[0])
-        for g, w in zip(got[1:5], want[1:5]):
-            _bits(g, w)
-        assert got[3][0] == 1e-12
+        assert want[5] is False
+        _held_to_one_step(got, want, len(values))
+        assert got[2][0] == 1e-12
 
     def test_the_convergence_test_is_allclose(self):
-        """The old means enter only the convergence test, so they are moved
-        around the new ones, from equal to 1e-3 away, and the kernel's
-        answer is held to np.allclose(new, old, atol=1e-10) at each."""
-        values = _returns(500, 3).to_numpy()
-        variances, weights = np.full(3, 1e-4), np.full(3, 1 / 3)
-        means = np.array([-0.01, 0.0, 0.01])
-        exponentials = np.exp(
-            np.stack([-0.5 * (values - m) ** 2 / v for m, v in zip(means, variances)])
-        )
-        new = _cpp.regime_em_step(values, exponentials, means, variances, weights)[2]
+        """The loop stops on the first step whose new means are
+        np.allclose(new, old, atol=1e-10) to the old. Started from points
+        around a converged fit, from on it to 1e-3 away, the first step's
+        answer goes both ways; two iterations then either stop after the
+        first (keeping its starting weights) or take a second, so any
+        disagreement with numpy's test shows in the bits."""
+        rng = np.random.default_rng(5)
+        values = np.concatenate([rng.normal(-5, 0.1, 300), rng.normal(5, 0.4, 200)])
+        q = np.quantile(values, np.linspace(0.1, 0.9, 2))
+        start = (q.copy(), np.full(2, float(values.var(ddof=1))), np.full(2, 0.5))
+        _, fixed, variances, weights = stationarity._em_python(values, *start, 100)
         answers = set()
         for scale in (0.0, 1e-13, 5e-11, 1e-10, 2e-10, 1e-9, 1e-7, 1e-5, 1e-3):
             for direction in (1.0, -1.0):
-                old = new + direction * scale * (1.0 + np.abs(new))
-                got = _cpp.regime_em_step(
-                    values, exponentials, old, variances, weights
-                )[5]
-                assert got is np.allclose(new, old, atol=1e-10), scale
-                answers.add(got)
+                old = fixed + direction * scale * (1.0 + np.abs(fixed))
+                answers.add(_numpy_step(values, old, variances, weights)[5])
+                native = stationarity._em_native(values, old, variances, weights, 2)
+                python = stationarity._em_python(values, old, variances, weights, 2)
+                for g, w in zip(native, python):
+                    _bits(g, w)
         assert answers == {True, False}
 
 
 class TestTheWholeFit:
+    @pytest.mark.parametrize("n", [1, 2, 7, 8, 9, 33, 1_001])
+    @pytest.mark.parametrize("k", [2, 3, 6, 7])
+    @pytest.mark.parametrize("iterations", [1, 2, 5, 100])
+    def test_the_loop_is_numpys(self, n, k, iterations):
+        """Odd lengths and every regime count the kernel takes, including
+        the six and seven detect_regimes never asks for, at each stopping
+        point: the (k, n) block's single np.exp is numpy's per-row exp."""
+        rng = np.random.default_rng(n * 100 + k)
+        values = rng.normal(0.0, 0.015, n)
+        start = (
+            np.sort(rng.normal(0.0, 0.01, k)),
+            rng.uniform(1e-5, 4e-4, k),
+            rng.dirichlet(np.ones(k)),
+        )
+        native = stationarity._em_native(values, *start, iterations)
+        python = stationarity._em_python(values, *start, iterations)
+        for g, w in zip(native, python):
+            _bits(g, w)
+
     @pytest.mark.parametrize("n", [20, 251, 2_000, 5_000])
     @pytest.mark.parametrize("k", [2, 3, 4, 5])
     def test_detect_regimes_is_the_same_on_both_paths(self, n, k):
@@ -194,19 +215,28 @@ class TestTheWholeFit:
 
 class TestTheBinding:
     def test_shapes_are_checked(self):
-        values, e = np.zeros(10), np.ones((2, 10))
+        values = np.zeros(10)
         ok = (np.zeros(2), np.ones(2), np.full(2, 0.5))
-        with pytest.raises(ValueError, match="columns"):
-            _cpp.regime_em_step(values, np.ones((2, 9)), *ok)
         with pytest.raises(ValueError, match="one value"):
-            _cpp.regime_em_step(values, e, np.zeros(3), np.ones(2), np.full(2, 0.5))
+            _cpp.regime_em(values, np.zeros(2), np.ones(3), np.full(2, 0.5), 5)
+        with pytest.raises(ValueError, match="one value"):
+            _cpp.regime_em(values, np.zeros(2), np.ones(2), np.full(3, 0.5), 5)
         for k in (1, 8):
             with pytest.raises(ValueError, match="2 to 7"):
-                _cpp.regime_em_step(
-                    values, np.ones((k, 10)), np.zeros(k), np.ones(k), np.ones(k)
-                )
-        with pytest.raises(ValueError, match="2-D"):
-            _cpp.regime_em_step(values, np.ones(10), *ok)
+                _cpp.regime_em(values, np.zeros(k), np.ones(k), np.ones(k), 5)
+        with pytest.raises(ValueError, match="1-D"):
+            _cpp.regime_em(np.zeros((2, 5)), *ok, 5)
+        for bad in (0, -1):
+            with pytest.raises(ValueError, match="max_iterations"):
+                _cpp.regime_em(values, *ok, bad)
+
+    def test_the_inputs_are_not_written(self):
+        values = _returns(300, 2).to_numpy()
+        start = [np.array([-0.01, 0.01]), np.full(2, 1e-4), np.full(2, 0.5)]
+        before = [a.copy() for a in start]
+        _cpp.regime_em(values, *start, 10)
+        for a, b in zip(start, before):
+            _bits(a, b)
 
     def test_concurrent_calls_keep_their_own_series(self):
         """The step runs with the GIL released."""
@@ -229,5 +259,5 @@ class TestTheBinding:
                 _bits(a, b)
 
     def test_the_docstring_names_the_contract(self):
-        doc = _cpp.regime_em_step.__doc__
+        doc = _cpp.regime_em.__doc__
         assert "bit for bit" in doc and "ValueError" in doc

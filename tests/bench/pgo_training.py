@@ -212,6 +212,14 @@ def panel_stats(c, rng):
     )
     c.standardize_by_date(values, codes, n_dates, 3.0)
     c.rank_by_date(values, codes, n_dates)
+    # A DataFrame's own Fortran order, which the feature transforms pass in.
+    columns = np.asfortranarray(values)
+    stats = c.fit_preprocess_stats(columns, 0.01, 0.99)
+    c.apply_preprocess_stats(
+        columns, stats["lo"], stats["hi"], stats["mean"], stats["std"]
+    )
+    c.standardize_by_date(columns, codes, n_dates, 3.0)
+    c.rank_by_date(columns, codes, n_dates)
     y, yhat = values[:, 0].copy(), values[:, 1].copy()
     for spearman in (True, False):
         c.cross_sectional_correlation(y, yhat, codes, n_dates, spearman)
@@ -265,19 +273,12 @@ def lattice_regimes_and_order_events(c, rng):
                 c.binomial_lattice(
                     u, d, 100.0, rng.uniform(70, 130), sign, p, disc, american
                 )
-    # The regime step, 2 to 5 regimes, as detect_regimes drives it.
+    # The regime loop, 2 to 5 regimes, as detect_regimes drives it.
     for n, k in ((250, 2), (2_000, 3), (5_000, 4), (2_000, 5)):
         x = rng.normal(0.0003, 0.012, n)
         means = np.quantile(x, np.linspace(0.1, 0.9, k))
         variances, weights = np.full(k, x.var(ddof=1)), np.full(k, 1.0 / k)
-        exponents = np.stack(
-            [-0.5 * (x - m) ** 2 / v for m, v in zip(means, variances)]
-        )
-        for _ in range(20):
-            _, counts, means, variances, exponents, _ = c.regime_em_step(
-                x, np.exp(exponents), means, variances, weights
-            )
-            weights = counts / n
+        c.regime_em(x, means, variances, weights, 20)
     # The order-event passes over a coded stream: adds, cancels, fills,
     # trades, a clear, and the snapshot that opens it.
     n = 200_000

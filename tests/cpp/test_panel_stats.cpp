@@ -1,6 +1,6 @@
 /**
- * C++ unit tests for sqt::fit_preprocess_stats and
- * sqt::apply_preprocess_stats.
+ * C++ unit tests for sqt::fit_preprocess_stats,
+ * sqt::apply_preprocess_stats and the per-date panel kernels.
  *
  * These kernels replace a pandas expression, so the properties worth
  * asserting here are the ones a Python-side comparison would find hardest
@@ -93,7 +93,8 @@ static void test_quantile_is_linearly_interpolated() {
 
     Fitted fitted(1);
     const bool ok =
-        sqt::fit_preprocess_stats(values.data(), 11, 1, 0.25, 0.75, fitted.view());
+        sqt::fit_preprocess_stats(values.data(), 11, 1, sqt::PanelLayout::row_major(1),
+            0.25, 0.75, fitted.view());
     expect(ok, "fit succeeds");
     expect_near(fitted.lo[0], 2.5, 1e-15, "q=0.25 interpolates to 2.5");
     expect_near(fitted.hi[0], 7.5, 1e-15, "q=0.75 interpolates to 7.5");
@@ -103,7 +104,8 @@ static void test_quantile_endpoints() {
     std::printf("test_quantile_endpoints\n");
     std::vector<double> values{5.0, 1.0, 4.0, 2.0, 3.0};
     Fitted fitted(1);
-    sqt::fit_preprocess_stats(values.data(), 5, 1, 0.0, 1.0, fitted.view());
+    sqt::fit_preprocess_stats(values.data(), 5, 1, sqt::PanelLayout::row_major(1), 0.0,
+        1.0, fitted.view());
     expect_near(fitted.lo[0], 1.0, 1e-15, "q=0 is the minimum");
     expect_near(fitted.hi[0], 5.0, 1e-15, "q=1 is the maximum");
 }
@@ -126,7 +128,8 @@ static void test_quantile_endpoints_on_a_long_column() {
     const double pairs[][2] = {{0.0, 1.0}, {0.01, 1.0}, {0.0, 0.99}};
     for (const auto& q : pairs) {
         Fitted fitted(1);
-        sqt::fit_preprocess_stats(values.data(), n, 1, q[0], q[1], fitted.view());
+        sqt::fit_preprocess_stats(values.data(), n, 1, sqt::PanelLayout::row_major(1),
+            q[0], q[1], fitted.view());
         if (q[1] == 1.0)
             expect_near(fitted.hi[0], hi_true, 0.0, "q_high=1 is the maximum");
         if (q[0] == 0.0)
@@ -143,7 +146,8 @@ static void test_std_uses_ddof_one() {
     // apart. pandas' Series.std() is ddof=1 and fit_preprocessing uses it.
     std::vector<double> values{1.0, 2.0, 3.0, 4.0};
     Fitted fitted(1);
-    sqt::fit_preprocess_stats(values.data(), 4, 1, 0.0, 1.0, fitted.view());
+    sqt::fit_preprocess_stats(values.data(), 4, 1, sqt::PanelLayout::row_major(1), 0.0,
+        1.0, fitted.view());
     expect_near(fitted.mean[0], 2.5, 1e-15, "mean of 1..4");
     expect_near(fitted.stdev[0], std::sqrt(5.0 / 3.0), 1e-15, "ddof=1 std");
 }
@@ -154,7 +158,8 @@ static void test_moments_are_of_the_clipped_column() {
     // mean: the Python path clips first, then takes the moments.
     std::vector<double> values{0.0, 1.0, 2.0, 3.0, 1000.0};
     Fitted fitted(1);
-    sqt::fit_preprocess_stats(values.data(), 5, 1, 0.0, 0.75, fitted.view());
+    sqt::fit_preprocess_stats(values.data(), 5, 1, sqt::PanelLayout::row_major(1), 0.0,
+        0.75, fitted.view());
     // q=0.75 over 5 points: h = 4*0.75 = 3 exactly, so hi = 3.0.
     expect_near(fitted.hi[0], 3.0, 1e-15, "upper bound is 3.0");
     // Clipped column is 0,1,2,3,3 -> mean 1.8.
@@ -167,14 +172,16 @@ static void test_constant_column_gets_unit_std() {
     std::printf("test_constant_column_gets_unit_std\n");
     std::vector<double> values{7.0, 7.0, 7.0, 7.0};
     Fitted fitted(1);
-    sqt::fit_preprocess_stats(values.data(), 4, 1, 0.01, 0.99, fitted.view());
+    sqt::fit_preprocess_stats(values.data(), 4, 1, sqt::PanelLayout::row_major(1), 0.01,
+        0.99, fitted.view());
     expect_near(fitted.mean[0], 7.0, 1e-15, "mean of a constant column");
     // Zero dispersion: 1.0 keeps the caller's division defined and leaves
     // the standardized value at 0, which is what the column deserves.
     expect_near(fitted.stdev[0], 1.0, 0.0, "constant column std is 1.0");
 
     std::vector<double> out(4);
-    sqt::apply_preprocess_stats(values.data(), 4, 1, fitted.view(), out.data());
+    sqt::apply_preprocess_stats(values.data(), 4, 1, sqt::PanelLayout::row_major(1),
+        fitted.view(), out.data(), sqt::PanelLayout::row_major(1));
     for (std::size_t i = 0; i < 4; ++i)
         expect_near(out[i], 0.0, 1e-15, "constant column standardizes to 0");
 }
@@ -183,7 +190,8 @@ static void test_single_row_column() {
     std::printf("test_single_row_column\n");
     std::vector<double> values{42.0};
     Fitted fitted(1);
-    sqt::fit_preprocess_stats(values.data(), 1, 1, 0.01, 0.99, fitted.view());
+    sqt::fit_preprocess_stats(values.data(), 1, 1, sqt::PanelLayout::row_major(1), 0.01,
+        0.99, fitted.view());
     expect_near(fitted.lo[0], 42.0, 0.0, "single value is both bounds");
     expect_near(fitted.hi[0], 42.0, 0.0, "single value is both bounds");
     // One observation has no ddof=1 dispersion at all.
@@ -194,7 +202,8 @@ static void test_all_nan_column() {
     std::printf("test_all_nan_column\n");
     std::vector<double> values{kNaN, kNaN, kNaN};
     Fitted fitted(1);
-    sqt::fit_preprocess_stats(values.data(), 3, 1, 0.01, 0.99, fitted.view());
+    sqt::fit_preprocess_stats(values.data(), 3, 1, sqt::PanelLayout::row_major(1), 0.01,
+        0.99, fitted.view());
     expect(std::isnan(fitted.lo[0]), "all-NaN column has NaN bounds");
     expect(std::isnan(fitted.mean[0]), "all-NaN column has NaN mean");
     expect_near(fitted.stdev[0], 1.0, 0.0, "all-NaN column still gets std 1.0");
@@ -209,8 +218,10 @@ static void test_nan_is_skipped_by_the_moments() {
     std::vector<double> with_gaps{1.0, kNaN, 2.0, 3.0, kNaN, 4.0};
     std::vector<double> without{1.0, 2.0, 3.0, 4.0};
     Fitted a(1), b(1);
-    sqt::fit_preprocess_stats(with_gaps.data(), 6, 1, 0.0, 1.0, a.view());
-    sqt::fit_preprocess_stats(without.data(), 4, 1, 0.0, 1.0, b.view());
+    sqt::fit_preprocess_stats(with_gaps.data(), 6, 1, sqt::PanelLayout::row_major(1),
+        0.0, 1.0, a.view());
+    sqt::fit_preprocess_stats(without.data(), 4, 1, sqt::PanelLayout::row_major(1), 0.0,
+        1.0, b.view());
     expect_near(a.mean[0], b.mean[0], 0.0, "NaN does not change the mean");
     expect_near(a.stdev[0], b.stdev[0], 0.0, "NaN does not change the std");
     expect_near(a.lo[0], b.lo[0], 0.0, "NaN does not change the bounds");
@@ -223,9 +234,11 @@ static void test_nan_survives_the_transform() {
     // fabricated observation sitting exactly on the winsorize boundary.
     std::vector<double> values{1.0, kNaN, 3.0};
     Fitted fitted(1);
-    sqt::fit_preprocess_stats(values.data(), 3, 1, 0.0, 1.0, fitted.view());
+    sqt::fit_preprocess_stats(values.data(), 3, 1, sqt::PanelLayout::row_major(1), 0.0,
+        1.0, fitted.view());
     std::vector<double> out(3);
-    sqt::apply_preprocess_stats(values.data(), 3, 1, fitted.view(), out.data());
+    sqt::apply_preprocess_stats(values.data(), 3, 1, sqt::PanelLayout::row_major(1),
+        fitted.view(), out.data(), sqt::PanelLayout::row_major(1));
     expect(std::isnan(out[1]), "NaN passes through apply untouched");
     expect(!std::isnan(out[0]) && !std::isnan(out[2]), "other rows transform");
 }
@@ -277,6 +290,37 @@ static void test_is_nan_is_std_isnan() {
     expect(random_agree, "is_nan agrees with std::isnan on a million bit patterns");
 }
 
+static void test_is_inf_is_std_isinf() {
+    std::printf("test_is_inf_is_std_isinf\n");
+    // numerics::is_inf flags an infinite column in fit's gather. Same edges
+    // and the same million bit patterns as is_nan's test, half of them with
+    // the exponent forced to all ones, where both infinities live.
+    const std::uint64_t edges[] = {
+        0x0000000000000000ULL, 0x8000000000000000ULL, 0x0000000000000001ULL,
+        0x7FEFFFFFFFFFFFFFULL, 0xFFEFFFFFFFFFFFFFULL, 0x7FF0000000000000ULL,
+        0xFFF0000000000000ULL, 0x7FF0000000000001ULL, 0xFFF0000000000001ULL,
+        0x7FF8000000000000ULL, 0xFFF8000000000000ULL, 0xFFFFFFFFFFFFFFFFULL,
+    };
+    bool all_agree = true;
+    for (const std::uint64_t b : edges) {
+        const double x = from_bits(b);
+        all_agree = all_agree && (sqt::numerics::is_inf(x) == std::isinf(x));
+    }
+    expect(all_agree, "is_inf agrees with std::isinf at every edge pattern");
+    std::uint64_t state = 0x2545F4914F6CDD1DULL;
+    bool random_agree = true;
+    for (int i = 0; i < 1'000'000; ++i) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        std::uint64_t b = state;
+        if (i % 2) b = (state & 0x800000000000000FULL) | 0x7FF0000000000000ULL;
+        const double x = from_bits(b);
+        random_agree = random_agree && (sqt::numerics::is_inf(x) == std::isinf(x));
+    }
+    expect(random_agree, "is_inf agrees with std::isinf on a million bit patterns");
+}
+
 static void test_every_nan_passes_through_apply_bit_for_bit() {
     std::printf("test_every_nan_passes_through_apply_bit_for_bit\n");
     // Whatever NaN arrives -- either sign, any payload, signalling -- is the
@@ -288,14 +332,17 @@ static void test_every_nan_passes_through_apply_bit_for_bit() {
     };
     std::vector<double> values{1.0, 2.0, 3.0, 4.0, 5.0};
     Fitted fitted(1);
-    sqt::fit_preprocess_stats(values.data(), 5, 1, 0.0, 1.0, fitted.view());
+    sqt::fit_preprocess_stats(values.data(), 5, 1, sqt::PanelLayout::row_major(1), 0.0,
+        1.0, fitted.view());
     std::vector<double> panel;
     for (const std::uint64_t b : nan_bits) panel.push_back(from_bits(b));
     panel.push_back(kInf);
     panel.push_back(-kInf);
     panel.push_back(-0.0);
     std::vector<double> out(panel.size());
-    sqt::apply_preprocess_stats(panel.data(), panel.size(), 1, fitted.view(), out.data());
+    sqt::apply_preprocess_stats(panel.data(), panel.size(), 1,
+        sqt::PanelLayout::row_major(1), fitted.view(), out.data(),
+        sqt::PanelLayout::row_major(1));
     bool kept = true;
     for (std::size_t i = 0; i < 5; ++i) kept = kept && to_bits(out[i]) == nan_bits[i];
     expect(kept, "every NaN leaves with the bits it arrived with");
@@ -311,7 +358,8 @@ static void test_infinity_is_not_treated_as_missing() {
     // pathological, order statistic and must participate in the quantile.
     std::vector<double> values{1.0, 2.0, 3.0, kInf};
     Fitted fitted(1);
-    sqt::fit_preprocess_stats(values.data(), 4, 1, 0.0, 1.0, fitted.view());
+    sqt::fit_preprocess_stats(values.data(), 4, 1, sqt::PanelLayout::row_major(1), 0.0,
+        1.0, fitted.view());
     expect(std::isinf(fitted.hi[0]), "inf is the maximum, not skipped");
 }
 
@@ -329,7 +377,8 @@ static void test_columns_are_independent() {
         4.0, 5.0, 400.0,
     };
     Fitted fitted(3);
-    sqt::fit_preprocess_stats(values.data(), 4, 3, 0.0, 1.0, fitted.view());
+    sqt::fit_preprocess_stats(values.data(), 4, 3, sqt::PanelLayout::row_major(3), 0.0,
+        1.0, fitted.view());
     expect_near(fitted.mean[0], 2.5, 1e-15, "column 0 mean");
     expect_near(fitted.mean[1], 5.0, 1e-15, "column 1 mean");
     expect_near(fitted.mean[2], 250.0, 1e-13, "column 2 mean");
@@ -337,7 +386,8 @@ static void test_columns_are_independent() {
     expect_near(fitted.stdev[0], std::sqrt(5.0 / 3.0), 1e-15, "column 0 std");
 
     std::vector<double> out(12);
-    sqt::apply_preprocess_stats(values.data(), 4, 3, fitted.view(), out.data());
+    sqt::apply_preprocess_stats(values.data(), 4, 3, sqt::PanelLayout::row_major(3),
+        fitted.view(), out.data(), sqt::PanelLayout::row_major(3));
     // Column 0 standardized: (1-2.5)/1.290994 = -1.161895
     expect_near(out[0], (1.0 - 2.5) / std::sqrt(5.0 / 3.0), 1e-14,
                 "row 0, column 0 standardized");
@@ -354,11 +404,12 @@ static void test_apply_can_write_into_its_own_input() {
     std::vector<double> values{1.0, 2.0, 3.0, 4.0};
     std::vector<double> expected(4);
     Fitted fitted(1);
-    sqt::fit_preprocess_stats(values.data(), 4, 1, 0.0, 1.0, fitted.view());
-    sqt::apply_preprocess_stats(values.data(), 4, 1, fitted.view(),
-                                expected.data());
-    sqt::apply_preprocess_stats(values.data(), 4, 1, fitted.view(),
-                                values.data());
+    sqt::fit_preprocess_stats(values.data(), 4, 1, sqt::PanelLayout::row_major(1), 0.0,
+        1.0, fitted.view());
+    sqt::apply_preprocess_stats(values.data(), 4, 1, sqt::PanelLayout::row_major(1),
+        fitted.view(), expected.data(), sqt::PanelLayout::row_major(1));
+    sqt::apply_preprocess_stats(values.data(), 4, 1, sqt::PanelLayout::row_major(1),
+        fitted.view(), values.data(), sqt::PanelLayout::row_major(1));
     for (std::size_t i = 0; i < 4; ++i)
         expect_near(values[i], expected[i], 0.0, "in-place matches out-of-place");
 }
@@ -367,8 +418,8 @@ static void test_empty_panel_is_a_no_op() {
     std::printf("test_empty_panel_is_a_no_op\n");
     Fitted fitted(1);
     fitted.lo[0] = fitted.hi[0] = fitted.mean[0] = fitted.stdev[0] = -1.0;
-    const bool ok = sqt::fit_preprocess_stats(nullptr, 0, 0, 0.01, 0.99,
-                                              fitted.view());
+    const bool ok = sqt::fit_preprocess_stats(nullptr, 0, 0,
+        sqt::PanelLayout::row_major(0), 0.01, 0.99, fitted.view());
     expect(ok, "null/empty input reports success rather than failing");
     expect_near(fitted.lo[0], -1.0, 0.0, "untouched on an empty panel");
 }
@@ -379,7 +430,8 @@ static void test_zero_rows_with_columns() {
     // all-NaN rule applies rather than a division by zero.
     std::vector<double> values;  // empty, but n_cols = 2
     Fitted fitted(2);
-    sqt::fit_preprocess_stats(values.data(), 0, 2, 0.01, 0.99, fitted.view());
+    sqt::fit_preprocess_stats(values.data(), 0, 2, sqt::PanelLayout::row_major(2), 0.01,
+        0.99, fitted.view());
     expect(std::isnan(fitted.mean[0]) && std::isnan(fitted.mean[1]),
            "zero rows -> NaN means");
     expect_near(fitted.stdev[0], 1.0, 0.0, "zero rows -> std 1.0");
@@ -394,7 +446,8 @@ static void test_rank_is_one_based_and_averages_ties() {
     const double values[] = {5.0, 5.0, 5.0, 9.0};
     const long long codes[] = {0, 0, 0, 0};
     double out[4] = {0, 0, 0, 0};
-    const bool ok = sqt::rank_by_date(values, 4, 1, codes, 1, out);
+    const bool ok = sqt::rank_by_date(values, 4, 1, sqt::PanelLayout::row_major(1),
+        codes, 1, out, sqt::PanelLayout::row_major(1));
     expect(ok, "rank_by_date reports success");
     // Ordinals 1,2,3 average to 2.0; the odd one out takes 4.
     expect_near(out[0], 2.0, 0.0, "tied rows share the mean ordinal");
@@ -408,7 +461,8 @@ static void test_rank_skips_nan_and_preserves_it() {
     const double values[] = {10.0, kNaN, 30.0, 20.0};
     const long long codes[] = {0, 0, 0, 0};
     double out[4] = {0, 0, 0, 0};
-    expect(sqt::rank_by_date(values, 4, 1, codes, 1, out), "success");
+    expect(sqt::rank_by_date(values, 4, 1, sqt::PanelLayout::row_major(1), codes, 1,
+        out, sqt::PanelLayout::row_major(1)), "success");
     expect(std::isnan(out[1]), "a missing value stays missing");
     // The three present values rank 1..3 -- the absent one does not shift them.
     expect_near(out[0], 1.0, 0.0, "present values rank among themselves");
@@ -424,7 +478,8 @@ static void test_rank_is_per_date_and_per_column() {
     const double values[] = {1.0, 9.0, 2.0, 8.0, 5.0, 0.0, 4.0, 7.0};
     const long long codes[] = {0, 0, 1, 1};
     double out[8] = {0};
-    expect(sqt::rank_by_date(values, 4, 2, codes, 2, out), "success");
+    expect(sqt::rank_by_date(values, 4, 2, sqt::PanelLayout::row_major(2), codes, 2,
+        out, sqt::PanelLayout::row_major(2)), "success");
     expect_near(out[0], 1.0, 0.0, "date 0 col 0");
     expect_near(out[2], 2.0, 0.0, "date 0 col 0");
     expect_near(out[1], 2.0, 0.0, "date 0 col 1 ranks independently");
@@ -440,7 +495,8 @@ static void test_rank_does_not_need_sorted_dates() {
     const double values[] = {1.0, 9.0, 2.0, 8.0};
     const long long codes[] = {1, 0, 1, 0};
     double out[4] = {0, 0, 0, 0};
-    expect(sqt::rank_by_date(values, 4, 1, codes, 2, out), "success");
+    expect(sqt::rank_by_date(values, 4, 1, sqt::PanelLayout::row_major(1), codes, 2,
+        out, sqt::PanelLayout::row_major(1)), "success");
     expect_near(out[0], 1.0, 0.0, "interleaved dates rank within themselves");
     expect_near(out[2], 2.0, 0.0, "interleaved dates rank within themselves");
     expect_near(out[1], 2.0, 0.0, "interleaved dates rank within themselves");
@@ -452,7 +508,8 @@ static void test_rank_all_nan_date_is_all_nan() {
     const double values[] = {kNaN, kNaN};
     const long long codes[] = {0, 0};
     double out[2] = {0, 0};
-    expect(sqt::rank_by_date(values, 2, 1, codes, 1, out), "success");
+    expect(sqt::rank_by_date(values, 2, 1, sqt::PanelLayout::row_major(1), codes, 1,
+        out, sqt::PanelLayout::row_major(1)), "success");
     expect(std::isnan(out[0]) && std::isnan(out[1]),
            "a date with nothing present ranks nothing");
 }
@@ -460,7 +517,8 @@ static void test_rank_all_nan_date_is_all_nan() {
 static void test_rank_empty_panel_is_a_no_op() {
     std::printf("test_rank_empty_panel_is_a_no_op\n");
     double out[1] = {7.0};
-    expect(sqt::rank_by_date(nullptr, 0, 1, nullptr, 0, out), "empty is success");
+    expect(sqt::rank_by_date(nullptr, 0, 1, sqt::PanelLayout::row_major(1), nullptr, 0,
+        out, sqt::PanelLayout::row_major(1)), "empty is success");
     expect_near(out[0], 7.0, 0.0, "nothing was written");
 }
 
@@ -580,8 +638,10 @@ static void test_out_of_range_codes_come_back_nan() {
         double ranked[8], standardized[8];
         for (double& v : ranked) v = kSentinel;
         for (double& v : standardized) v = kSentinel;
-        expect(sqt::rank_by_date(values, 4, 2, codes, 1, ranked), "rank success");
-        expect(sqt::standardize_by_date(values, 4, 2, codes, 1, 0.0, standardized),
+        expect(sqt::rank_by_date(values, 4, 2, sqt::PanelLayout::row_major(2), codes, 1,
+            ranked, sqt::PanelLayout::row_major(2)), "rank success");
+        expect(sqt::standardize_by_date(values, 4, 2, sqt::PanelLayout::row_major(2),
+            codes, 1, 0.0, standardized, sqt::PanelLayout::row_major(2)),
                "standardize success");
         expect(std::isnan(ranked[4]) && std::isnan(ranked[5]),
                "the unplaceable row is NaN in every rank column");
@@ -604,8 +664,10 @@ static void test_in_range_codes_leave_no_nan() {
     const double values[] = {1.0, 2.0, 3.0, 4.0};
     const long long codes[] = {0, 1, 0, 1};
     double ranked[4] = {0, 0, 0, 0}, standardized[4] = {0, 0, 0, 0};
-    expect(sqt::rank_by_date(values, 4, 1, codes, 2, ranked), "rank success");
-    expect(sqt::standardize_by_date(values, 4, 1, codes, 2, 0.0, standardized),
+    expect(sqt::rank_by_date(values, 4, 1, sqt::PanelLayout::row_major(1), codes, 2,
+        ranked, sqt::PanelLayout::row_major(1)), "rank success");
+    expect(sqt::standardize_by_date(values, 4, 1, sqt::PanelLayout::row_major(1), codes,
+        2, 0.0, standardized, sqt::PanelLayout::row_major(1)),
            "standardize success");
     for (int i = 0; i < 4; ++i) {
         expect(!std::isnan(ranked[i]), "valid rows rank");
@@ -999,6 +1061,145 @@ static void test_label_uniqueness_search_matches_a_full_binary_search() {
     }
 }
 
+// ── Layouts ───────────────────────────────────────────────────────────────────
+
+namespace {
+
+// The same (n_rows, n_cols) panel stored with the given layout, in a buffer
+// big enough for it (a row stride of 2 * n_cols leaves every other row empty).
+std::vector<double> store(const std::vector<double>& row_major, std::size_t n_rows,
+                          std::size_t n_cols, sqt::PanelLayout layout) {
+    std::size_t extent = 1;
+    if (n_rows && n_cols) extent += static_cast<std::size_t>(layout.at(n_rows - 1, n_cols - 1));
+    std::vector<double> out(extent, -12345.0);
+    for (std::size_t r = 0; r < n_rows; ++r)
+        for (std::size_t c = 0; c < n_cols; ++c)
+            out[static_cast<std::size_t>(layout.at(r, c))] = row_major[r * n_cols + c];
+    return out;
+}
+
+std::vector<double> load(const std::vector<double>& stored, std::size_t n_rows,
+                         std::size_t n_cols, sqt::PanelLayout layout) {
+    std::vector<double> out(n_rows * n_cols);
+    for (std::size_t r = 0; r < n_rows; ++r)
+        for (std::size_t c = 0; c < n_cols; ++c)
+            out[r * n_cols + c] = stored[static_cast<std::size_t>(layout.at(r, c))];
+    return out;
+}
+
+}  // namespace
+
+static void test_every_layout_gives_the_same_bits() {
+    std::printf("test_every_layout_gives_the_same_bits\n");
+    // Row-major is the reference. Column-major in and out (a DataFrame's
+    // layout, apply's column path), each mixed pair (apply's general path),
+    // and a row stride that skips every other row must all answer the same
+    // doubles. Row counts cross apply's 8,192-row block on both sides; the
+    // values carry NaNs and ties so every branch is taken.
+    const std::size_t n_cols = 3;
+    for (const std::size_t n_rows : {1u, 2u, 7u, 8191u, 8192u, 8193u, 20001u}) {
+        std::vector<double> panel(n_rows * n_cols);
+        std::vector<long long> codes(n_rows);
+        std::uint64_t state = 0x9E3779B97F4A7C15ULL ^ n_rows;
+        for (std::size_t k = 0; k < panel.size(); ++k) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            const double u = static_cast<double>(state >> 11) * 0x1.0p-53;
+            panel[k] = (k % 11 == 3) ? kNaN : (k % 5 == 1) ? 0.25 : u * 4.0 - 2.0;
+        }
+        const std::size_t n_dates = std::max<std::size_t>(1, n_rows / 9);
+        for (std::size_t r = 0; r < n_rows; ++r)
+            codes[r] = static_cast<long long>((r * 7) % n_dates);
+
+        const sqt::PanelLayout c_layout = sqt::PanelLayout::row_major(n_cols);
+        Fitted want(n_cols);
+        expect(sqt::fit_preprocess_stats(panel.data(), n_rows, n_cols, c_layout, 0.01,
+                                         0.99, want.view()),
+               "row-major fit");
+        std::vector<double> want_apply(panel.size()), want_std(panel.size()),
+            want_rank(panel.size());
+        sqt::apply_preprocess_stats(panel.data(), n_rows, n_cols, c_layout, want.view(),
+                                    want_apply.data(), c_layout);
+        sqt::standardize_by_date(panel.data(), n_rows, n_cols, c_layout, codes.data(),
+                                 n_dates, 3.0, want_std.data(), c_layout);
+        sqt::rank_by_date(panel.data(), n_rows, n_cols, c_layout, codes.data(), n_dates,
+                          want_rank.data(), c_layout);
+
+        const sqt::PanelLayout f_layout = sqt::PanelLayout::column_major(n_rows);
+        const sqt::PanelLayout skip{static_cast<std::ptrdiff_t>(2 * n_cols), 1};
+        const sqt::PanelLayout pairs[][2] = {
+            {f_layout, f_layout}, {c_layout, f_layout}, {f_layout, c_layout},
+            {skip, c_layout},     {skip, f_layout},
+        };
+        bool fit_same = true, apply_same = true, std_same = true, rank_same = true;
+        for (const auto& pair : pairs) {
+            const sqt::PanelLayout in = pair[0], out = pair[1];
+            const std::vector<double> stored = store(panel, n_rows, n_cols, in);
+            Fitted got(n_cols);
+            sqt::fit_preprocess_stats(stored.data(), n_rows, n_cols, in, 0.01, 0.99,
+                                      got.view());
+            fit_same = fit_same && same_bits(got.lo, want.lo) &&
+                       same_bits(got.hi, want.hi) && same_bits(got.mean, want.mean) &&
+                       same_bits(got.stdev, want.stdev);
+            std::vector<double> result = store(panel, n_rows, n_cols, out);
+            sqt::apply_preprocess_stats(stored.data(), n_rows, n_cols, in, want.view(),
+                                        result.data(), out);
+            apply_same = apply_same && same_bits(load(result, n_rows, n_cols, out), want_apply);
+            sqt::standardize_by_date(stored.data(), n_rows, n_cols, in, codes.data(),
+                                     n_dates, 3.0, result.data(), out);
+            std_same = std_same && same_bits(load(result, n_rows, n_cols, out), want_std);
+            sqt::rank_by_date(stored.data(), n_rows, n_cols, in, codes.data(), n_dates,
+                              result.data(), out);
+            rank_same = rank_same && same_bits(load(result, n_rows, n_cols, out), want_rank);
+        }
+        expect(fit_same, "fit is the same in every layout");
+        expect(apply_same, "apply is the same in every layout");
+        expect(std_same, "standardize_by_date is the same in every layout");
+        expect(rank_same, "rank_by_date is the same in every layout");
+    }
+}
+
+static void test_apply_column_major_in_place() {
+    std::printf("test_apply_column_major_in_place\n");
+    // Column-major in and out may be the same buffer, as row-major may.
+    const std::size_t n_rows = 9000, n_cols = 2;
+    std::vector<double> values(n_rows * n_cols);
+    for (std::size_t k = 0; k < values.size(); ++k)
+        values[k] = (k % 13 == 0) ? kNaN : static_cast<double>(k % 101) - 50.0;
+    const sqt::PanelLayout f_layout = sqt::PanelLayout::column_major(n_rows);
+    Fitted fitted(n_cols);
+    sqt::fit_preprocess_stats(values.data(), n_rows, n_cols, f_layout, 0.05, 0.95,
+                              fitted.view());
+    std::vector<double> expected(values.size());
+    sqt::apply_preprocess_stats(values.data(), n_rows, n_cols, f_layout, fitted.view(),
+                                expected.data(), f_layout);
+    sqt::apply_preprocess_stats(values.data(), n_rows, n_cols, f_layout, fitted.view(),
+                                values.data(), f_layout);
+    expect(same_bits(values, expected), "column-major apply in place");
+}
+
+static void test_fit_flags_infinite_columns() {
+    std::printf("test_fit_flags_infinite_columns\n");
+    // The flag the binding refuses an infinity from, in either layout; NaN
+    // is missing, not infinite, and a column with none stays unflagged.
+    const std::size_t n_rows = 5, n_cols = 4;
+    std::vector<double> panel(n_rows * n_cols, 1.0);
+    panel[3 * n_cols + 1] = kInf;
+    panel[4 * n_cols + 3] = -kInf;
+    panel[0 * n_cols + 2] = kNaN;
+    for (const sqt::PanelLayout layout : {sqt::PanelLayout::row_major(n_cols),
+                                          sqt::PanelLayout::column_major(n_rows)}) {
+        const std::vector<double> stored = store(panel, n_rows, n_cols, layout);
+        Fitted fitted(n_cols);
+        bool flags[n_cols] = {true, false, true, false};
+        sqt::fit_preprocess_stats(stored.data(), n_rows, n_cols, layout, 0.01, 0.99,
+                                  fitted.view(), flags);
+        expect(!flags[0] && flags[1] && !flags[2] && flags[3],
+               "+inf and -inf flag their columns, NaN does not");
+    }
+}
+
 int main() {
     std::printf("=== sqt panel_stats tests ===\n");
     test_quantile_is_linearly_interpolated();
@@ -1012,6 +1213,7 @@ int main() {
     test_nan_is_skipped_by_the_moments();
     test_nan_survives_the_transform();
     test_is_nan_is_std_isnan();
+    test_is_inf_is_std_isinf();
     test_every_nan_passes_through_apply_bit_for_bit();
     test_infinity_is_not_treated_as_missing();
     test_columns_are_independent();
@@ -1036,6 +1238,9 @@ int main() {
     test_permutation_matches_the_reference_draws();
     test_label_uniqueness_ties_keep_row_order();
     test_label_uniqueness_search_matches_a_full_binary_search();
+    test_every_layout_gives_the_same_bits();
+    test_apply_column_major_in_place();
+    test_fit_flags_infinite_columns();
 
     std::printf("\n%d assertion(s), %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

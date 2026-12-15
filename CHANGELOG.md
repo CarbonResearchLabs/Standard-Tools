@@ -38,6 +38,17 @@
   search sums four columns per pass and a pair scan reuses its design
   matrix: 1.5–2× from 1,000 bars. The parallel thresholds for both were
   re-measured.
+- **The panel transforms keep a DataFrame's layout.** The preprocessing,
+  cross-sectional standardization and rank kernels read Fortran-ordered
+  panels in place and answer in the same order, so neither side of the
+  call copies the panel: `fit_and_apply_preprocessing` is 2.4–2.8× faster,
+  `apply_preprocessing` 7× and the per-date standardization and rank about
+  2×, with identical output. The fit flags an infinity during its own
+  gather instead of scanning the panel first; the refusal's message is
+  unchanged.
+- **`detect_regimes`' EM loop is one native call.** `regime_em` replaces
+  the per-step `regime_em_step` binding and calls numpy's `exp` itself, so
+  the bits are numpy's: 2.2× at 250 returns, about 1.2× at 2,000.
 - **Existing kernels reach more callers.**
   - `pairwise_correlation_summary` and the network features use the HRP
     Pearson kernel (100× at 500 assets).

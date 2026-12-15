@@ -949,9 +949,9 @@ class TestRegimes:
 @pytest.mark.skipif(not stationarity.HAS_CPP, reason="native extension not built")
 class TestRegimesOnBothPaths:
     """
-    Each EM step after numpy's exponentials is the extension's
-    `regime_em_step` when it is built, the numpy loop otherwise (see the
-    CHANGELOG entry of 2026-10-04). The labels, the regimes and every
+    The EM loop is the extension's `regime_em` when it is built, numpy's
+    exponentials included, and the numpy loop otherwise (see the CHANGELOG
+    entry of 2026-10-04). The labels, the regimes and every
     float in them are the same on both paths, on the series the tests
     above fit and on 2,000 daily returns with 2 to 5 regimes.
     """

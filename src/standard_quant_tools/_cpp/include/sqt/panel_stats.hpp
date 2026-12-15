@@ -46,10 +46,38 @@ struct PreprocessStats {
 };
 
 /**
+ * Where element (row, col) of a 2-D panel lives: at
+ * data[row * row + col * col], both strides in elements.
+ *
+ * The panels arrive from `DataFrame.to_numpy()`, which hands back pandas'
+ * column blocks transposed -- Fortran order -- and the frames built from
+ * the results take Fortran order back without a copy. Reading and writing
+ * through strides lets both ends stay in that order, where a row-major
+ * contract cost one transposing copy before the kernel and another after
+ * it. Row-major arrays (a C caller's, or numpy's default) are read in place
+ * just the same.
+ */
+struct PanelLayout {
+    std::ptrdiff_t row;  ///< distance between consecutive rows
+    std::ptrdiff_t col;  ///< distance between consecutive columns
+
+    static PanelLayout row_major(std::size_t n_cols) {
+        return {static_cast<std::ptrdiff_t>(n_cols), 1};
+    }
+    static PanelLayout column_major(std::size_t n_rows) {
+        return {1, static_cast<std::ptrdiff_t>(n_rows)};
+    }
+    std::ptrdiff_t at(std::size_t r, std::size_t c) const {
+        return static_cast<std::ptrdiff_t>(r) * row + static_cast<std::ptrdiff_t>(c) * col;
+    }
+};
+
+/**
  * Fit winsorize bounds and clipped moments for every column.
  *
- * `values` is row-major (n_rows, n_cols) -- the layout `DataFrame.to_numpy()`
- * hands over, so no transpose is needed on the Python side.
+ * `values` is (n_rows, n_cols) laid out as `layout` says. Each column is
+ * gathered in row order whatever the layout, so the answer does not depend
+ * on it; column-major makes that gather a contiguous read.
  *
  * Reproduces, per column:
  *     lo, hi = col.quantile(q_low), col.quantile(q_high)
@@ -73,7 +101,9 @@ struct PreprocessStats {
  *
  * An infinity sorts as an order statistic here. The Python binding refuses
  * a panel that holds one, as fit_preprocessing does: it has no quantile to
- * winsorize to and no z-score.
+ * winsorize to and no z-score. So that it need not scan the panel a second
+ * time, the gather reports it: when `infinite_columns` is not null, entry c
+ * is set to whether column c holds +/-inf.
  *
  * @return false if a working buffer could not be allocated (the caller then
  *         falls back to the Python path); true otherwise.
@@ -81,19 +111,25 @@ struct PreprocessStats {
 bool fit_preprocess_stats(const double* values,
                           std::size_t n_rows,
                           std::size_t n_cols,
+                          PanelLayout layout,
                           double q_low,
                           double q_high,
-                          PreprocessStats out);
+                          PreprocessStats out,
+                          bool* infinite_columns = nullptr);
 
 /**
  * Apply fitted stats: clip to [lo, hi], then (x - mean) / std, in place-safe
  * form into `out`.
  *
- * `values` and `out` are both row-major (n_rows, n_cols) and may alias.
+ * `values` and `out` are (n_rows, n_cols), laid out as `layout` and
+ * `out_layout` say; they may alias when the two layouts are the same.
  *
- * One fused pass with the inner loop over COLUMNS, which is the contiguous
- * direction in row-major and lets the small per-column parameter arrays stay
- * resident in L1 for the whole sweep. The Python version it replaces
+ * One fused pass. When both panels are column-major it runs down each
+ * column, a contiguous stream with that column's four parameters in
+ * registers; otherwise the inner loop is over COLUMNS, the contiguous
+ * direction in row-major, with the small per-column parameter arrays
+ * resident in L1 for the whole sweep. Each value is transformed on its own,
+ * so the order cannot change a bit. The Python version it replaces
  * allocates two full-panel temporaries per column (the clip result and the
  * standardized result); this allocates nothing.
  *
@@ -103,8 +139,10 @@ bool fit_preprocess_stats(const double* values,
 void apply_preprocess_stats(const double* values,
                             std::size_t n_rows,
                             std::size_t n_cols,
+                            PanelLayout layout,
                             const PreprocessStats& stats,
-                            double* out);
+                            double* out,
+                            PanelLayout out_layout);
 
 
 /**
@@ -143,7 +181,8 @@ bool cross_sectional_correlation(const double* y_true,
 /**
  * Standardize every column within each date's cross-section.
  *
- * `values` and `out` are row-major (n_rows, n_cols) and may alias.
+ * `values` and `out` are (n_rows, n_cols), laid out as `layout` and
+ * `out_layout` say; they may alias when the two layouts are the same.
  * `date_codes[i]` is row i's date index, as above; rows need not be sorted.
  * A row whose code is outside [0, n_dates) belongs to no cross-section and
  * comes back NaN in every column. The binding refuses such a code before
@@ -165,16 +204,19 @@ bool cross_sectional_correlation(const double* y_true,
 bool standardize_by_date(const double* values,
                          std::size_t n_rows,
                          std::size_t n_cols,
+                         PanelLayout layout,
                          const long long* date_codes,
                          std::size_t n_dates,
                          double clip_sigma,
-                         double* out);
+                         double* out,
+                         PanelLayout out_layout);
 
 
 /**
  * Average rank of every value within its own date's cross-section.
  *
- * `values` and `out` are row-major (n_rows, n_cols) and may alias.
+ * `values` and `out` are (n_rows, n_cols), laid out as `layout` and
+ * `out_layout` say; they may alias when the two layouts are the same.
  * `date_codes[i]` is row i's date index; rows need not be sorted. A row
  * whose code is outside [0, n_dates) comes back NaN in every column, as in
  * standardize_by_date.
@@ -195,9 +237,11 @@ bool standardize_by_date(const double* values,
 bool rank_by_date(const double* values,
                   std::size_t n_rows,
                   std::size_t n_cols,
+                  PanelLayout layout,
                   const long long* date_codes,
                   std::size_t n_dates,
-                  double* out);
+                  double* out,
+                  PanelLayout out_layout);
 
 
 /**

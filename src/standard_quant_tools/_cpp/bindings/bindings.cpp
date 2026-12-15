@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -386,6 +387,57 @@ static void require_simulation_scalars(
     require_positive_int(n_simulations, "n_simulations", fn);
     require_positive_int(block_size, "block_size", fn);
     require_positive(initial_capital, "initial_capital", fn);
+}
+
+// A 2-D float64 panel read in place through its strides, in either order.
+//
+// DataFrame.to_numpy() returns a frame of one dtype Fortran-ordered (pandas'
+// column block, transposed), so requiring C order cost a full transposing
+// copy before the kernel ran. The strides are passed instead, in doubles;
+// only a stride that is not a whole number of doubles (a view into a
+// byte-offset buffer) is copied to C order first. The caller checks ndim.
+using Panel2D = py::array_t<double, py::array::forcecast>;
+
+struct PanelInPlace {
+    py::array_t<double, py::array::c_style | py::array::forcecast> copy;
+    const double* data = nullptr;
+    sqt::PanelLayout layout{0, 1};
+    // Fortran-contiguous and not also C-contiguous: a result allocated in
+    // this order is what pandas wraps as a frame without copying it.
+    bool column_major = false;
+};
+
+static PanelInPlace panel_in_place(const Panel2D& values) {
+    constexpr auto item = static_cast<py::ssize_t>(sizeof(double));
+    PanelInPlace panel;
+    if (values.strides(0) % item == 0 && values.strides(1) % item == 0) {
+        panel.data = values.data();
+        panel.layout = {static_cast<std::ptrdiff_t>(values.strides(0) / item),
+                        static_cast<std::ptrdiff_t>(values.strides(1) / item)};
+        panel.column_major = (values.flags() & py::array::f_style) != 0 &&
+                             (values.flags() & py::array::c_style) == 0;
+    } else {
+        panel.copy =
+            py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(values);
+        if (!panel.copy) throw py::error_already_set();
+        panel.data = panel.copy.data();
+        panel.layout = sqt::PanelLayout::row_major(static_cast<std::size_t>(values.shape(1)));
+    }
+    return panel;
+}
+
+// A fresh (n_rows, n_cols) result in the panel's own order, and its layout:
+// Fortran for a column-major panel, so pd.DataFrame(out, copy=False) wraps
+// it as the frame's column block where a C-ordered result was copied again.
+static py::array_t<double> panel_result(const PanelInPlace& panel, py::ssize_t n_rows,
+                                        py::ssize_t n_cols, sqt::PanelLayout& layout) {
+    constexpr auto item = static_cast<py::ssize_t>(sizeof(double));
+    if (panel.column_major) {
+        layout = sqt::PanelLayout::column_major(static_cast<std::size_t>(n_rows));
+        return py::array_t<double>({n_rows, n_cols}, {item, item * n_rows});
+    }
+    layout = sqt::PanelLayout::row_major(static_cast<std::size_t>(n_cols));
+    return py::array_t<double>({n_rows, n_cols});
 }
 
 static py::dict hurst_result_to_dict(const sqt::HurstResult& r) {
@@ -2237,11 +2289,9 @@ PYBIND11_MODULE(_sqt_core, m) {
     // ── Modeling panel statistics ─────────────────────────────────────────
     m.def(
         "fit_preprocess_stats",
-        [](py::array_t<double, py::array::c_style | py::array::forcecast> values,
-           double q_low, double q_high) -> py::dict
+        [](Panel2D values, double q_low, double q_high) -> py::dict
         {
-            auto buf = values.request();
-            if (buf.ndim != 2)
+            if (values.ndim() != 2)
                 throw std::invalid_argument(
                     "values must be 2-D (n_rows, n_cols)");
             if (!(q_low >= 0.0 && q_low <= 1.0) || !(q_high >= 0.0 && q_high <= 1.0))
@@ -2250,30 +2300,44 @@ PYBIND11_MODULE(_sqt_core, m) {
             if (!(q_low < q_high))
                 throw std::invalid_argument("need q_low < q_high");
 
-            const auto n_rows = static_cast<std::size_t>(buf.shape[0]);
-            const auto n_cols = static_cast<std::size_t>(buf.shape[1]);
+            const auto n_rows = static_cast<std::size_t>(values.shape(0));
+            const auto n_cols = static_cast<std::size_t>(values.shape(1));
             const auto nc = static_cast<py::ssize_t>(n_cols);
+            const PanelInPlace panel = panel_in_place(values);
 
             py::array_t<double> a_lo(nc), a_hi(nc), a_mean(nc), a_std(nc);
             sqt::PreprocessStats out{a_lo.mutable_data(), a_hi.mutable_data(),
                                      a_mean.mutable_data(), a_std.mutable_data()};
-            const double* ptr = values.data();
+            std::unique_ptr<bool[]> infinite(new bool[n_cols]());
             bool ok = true;
             // An infinity is refused, not fitted. It has no finite neighbour
             // to interpolate a quantile towards and no z-score: the kernel's
             // bound came out +inf where pandas' came out NaN, and either way
             // the clipped mean was infinite and every transformed value -inf
-            // or NaN. NaN stays a missing value the fit skips. Scanned
-            // without the GIL; the refusal is raised once it is held again.
+            // or NaN. NaN stays a missing value the fit skips. The kernel's
+            // parallel gather flags an infinite column as it reads it, which
+            // replaced a serial scan of the whole panel ahead of the fit
+            // (3 ms of 23 at 146,800 x 30). Only when one is flagged, or the
+            // fit could not allocate (and so read nothing), is the panel
+            // scanned again, in row-major order, so the refusal names the
+            // column of the first infinity in that order, as it always has.
+            // Without the GIL; the refusal is raised once it is held again.
             std::size_t inf_col = n_cols;
             {
                 py::gil_scoped_release release;
-                for (std::size_t k = 0; k < n_rows * n_cols; ++k) {
-                    if (std::isinf(ptr[k])) { inf_col = k % n_cols; break; }
+                ok = sqt::fit_preprocess_stats(panel.data, n_rows, n_cols, panel.layout,
+                                               q_low, q_high, out, infinite.get());
+                const bool flagged =
+                    std::find(infinite.get(), infinite.get() + n_cols, true) !=
+                    infinite.get() + n_cols;
+                if (flagged || !ok) {
+                    for (std::size_t r = 0; r < n_rows && inf_col == n_cols; ++r)
+                        for (std::size_t c = 0; c < n_cols; ++c)
+                            if (sqt::numerics::is_inf(panel.data[panel.layout.at(r, c)])) {
+                                inf_col = c;
+                                break;
+                            }
                 }
-                if (inf_col == n_cols)
-                    ok = sqt::fit_preprocess_stats(ptr, n_rows, n_cols,
-                                                   q_low, q_high, out);
             }
             if (inf_col != n_cols)
                 throw std::invalid_argument(
@@ -2295,8 +2359,8 @@ PYBIND11_MODULE(_sqt_core, m) {
         py::arg("values"),
         py::arg("q_low"),
         py::arg("q_high"),
-        "Per-column winsorize bounds and clipped moments for a row-major\n"
-        "(n_rows, n_cols) feature panel.\n\n"
+        "Per-column winsorize bounds and clipped moments for an (n_rows,\n"
+        "n_cols) feature panel, read in place in C or Fortran order.\n\n"
         "Reproduces pandas exactly, including the conventions that are\n"
         "pandas' choice rather than mathematical necessity: quantiles are\n"
         "LINEARLY INTERPOLATED at h=(n-1)*q, the standard deviation is\n"
@@ -2309,19 +2373,18 @@ PYBIND11_MODULE(_sqt_core, m) {
 
     m.def(
         "apply_preprocess_stats",
-        [](py::array_t<double, py::array::c_style | py::array::forcecast> values,
+        [](Panel2D values,
            py::array_t<double, py::array::c_style | py::array::forcecast> lo,
            py::array_t<double, py::array::c_style | py::array::forcecast> hi,
            py::array_t<double, py::array::c_style | py::array::forcecast> mean,
            py::array_t<double, py::array::c_style | py::array::forcecast> stdev)
             -> py::array_t<double>
         {
-            auto buf = values.request();
-            if (buf.ndim != 2)
+            if (values.ndim() != 2)
                 throw std::invalid_argument(
                     "values must be 2-D (n_rows, n_cols)");
-            const auto n_rows = static_cast<std::size_t>(buf.shape[0]);
-            const auto n_cols = static_cast<std::size_t>(buf.shape[1]);
+            const auto n_rows = static_cast<std::size_t>(values.shape(0));
+            const auto n_cols = static_cast<std::size_t>(values.shape(1));
             const auto expected = static_cast<py::ssize_t>(n_cols);
             if (lo.size() != expected || hi.size() != expected ||
                 mean.size() != expected || stdev.size() != expected)
@@ -2354,15 +2417,18 @@ PYBIND11_MODULE(_sqt_core, m) {
                         "; the clip bounds must satisfy lo <= hi");
             }
 
-            py::array_t<double> out({buf.shape[0], buf.shape[1]});
+            const PanelInPlace panel = panel_in_place(values);
+            sqt::PanelLayout out_layout{};
+            py::array_t<double> out =
+                panel_result(panel, values.shape(0), values.shape(1), out_layout);
             sqt::PreprocessStats stats{
                 const_cast<double*>(lo.data()), const_cast<double*>(hi.data()),
                 const_cast<double*>(mean.data()), const_cast<double*>(stdev.data())};
-            const double* ptr = values.data();
             double* out_ptr = out.mutable_data();
             {
                 py::gil_scoped_release release;
-                sqt::apply_preprocess_stats(ptr, n_rows, n_cols, stats, out_ptr);
+                sqt::apply_preprocess_stats(panel.data, n_rows, n_cols, panel.layout,
+                                            stats, out_ptr, out_layout);
             }
             return out;
         },
@@ -2372,6 +2438,8 @@ PYBIND11_MODULE(_sqt_core, m) {
         py::arg("mean"),
         py::arg("std"),
         "Clip to [lo, hi] then standardize, in one fused pass.\n\n"
+        "values is read in place in C or Fortran order, and the result comes\n"
+        "back in the same order (C for any other layout).\n\n"
         "The Python form allocates two full-panel temporaries per column\n"
         "(the clip result and the standardized result); this allocates one\n"
         "output array and nothing else. NaN passes through untouched, which\n"
@@ -2441,18 +2509,17 @@ PYBIND11_MODULE(_sqt_core, m) {
 
     m.def(
         "standardize_by_date",
-        [](py::array_t<double, py::array::c_style | py::array::forcecast> values,
+        [](Panel2D values,
            py::object date_codes_obj,
            py::ssize_t n_dates,
            double clip_sigma) -> py::array_t<double>
         {
             constexpr const char* fn = "standardize_by_date";
-            auto buf = values.request();
-            if (buf.ndim != 2)
+            if (values.ndim() != 2)
                 throw std::invalid_argument("values must be 2-D (n_rows, n_cols)");
             const IndexArray date_codes = exact_int64(date_codes_obj, "date_codes", fn);
             require_1d(date_codes, "date_codes");
-            if (date_codes.size() != buf.shape[0])
+            if (date_codes.size() != values.shape(0))
                 throw std::invalid_argument(
                     "date_codes must have one entry per row of values");
             if (n_dates < 0)
@@ -2465,18 +2532,20 @@ PYBIND11_MODULE(_sqt_core, m) {
             require_indices_below(date_codes, static_cast<long long>(n_dates),
                                   "date_codes", fn, kFactorizeHint);
 
-            const auto n_rows = static_cast<std::size_t>(buf.shape[0]);
-            const auto n_cols = static_cast<std::size_t>(buf.shape[1]);
-            py::array_t<double> out({buf.shape[0], buf.shape[1]});
-            const double* ptr = values.data();
+            const auto n_rows = static_cast<std::size_t>(values.shape(0));
+            const auto n_cols = static_cast<std::size_t>(values.shape(1));
+            const PanelInPlace panel = panel_in_place(values);
+            sqt::PanelLayout out_layout{};
+            py::array_t<double> out =
+                panel_result(panel, values.shape(0), values.shape(1), out_layout);
             const long long* codes = date_codes.data();
             double* out_ptr = out.mutable_data();
             bool ok = true;
             {
                 py::gil_scoped_release release;
-                ok = sqt::standardize_by_date(ptr, n_rows, n_cols, codes,
-                                              static_cast<std::size_t>(n_dates),
-                                              clip_sigma, out_ptr);
+                ok = sqt::standardize_by_date(panel.data, n_rows, n_cols, panel.layout,
+                                              codes, static_cast<std::size_t>(n_dates),
+                                              clip_sigma, out_ptr, out_layout);
             }
             if (!ok)
                 throw std::runtime_error(
@@ -2494,22 +2563,23 @@ PYBIND11_MODULE(_sqt_core, m) {
         "back 0.0 rather than NaN -- NaN would drop the whole date\n"
         "downstream. NaN inputs are skipped by the moments and preserved in\n"
         "the output.\n\n"
+        "values is read in place in C or Fortran order, and the result comes\n"
+        "back in the same order (C for any other layout).\n\n"
         "date_codes is an integer array with every code in [0, n_dates);\n"
         "anything else raises ValueError. pd.factorize codes a NaT date as -1,\n"
         "so those rows need a code of their own or must be dropped first.");
     m.def(
         "rank_by_date",
-        [](py::array_t<double, py::array::c_style | py::array::forcecast> values,
+        [](Panel2D values,
            py::object date_codes_obj,
            py::ssize_t n_dates) -> py::array_t<double>
         {
             constexpr const char* fn = "rank_by_date";
-            auto buf = values.request();
-            if (buf.ndim != 2)
+            if (values.ndim() != 2)
                 throw std::invalid_argument("values must be 2-D (n_rows, n_cols)");
             const IndexArray date_codes = exact_int64(date_codes_obj, "date_codes", fn);
             require_1d(date_codes, "date_codes");
-            if (date_codes.size() != buf.shape[0])
+            if (date_codes.size() != values.shape(0))
                 throw std::invalid_argument(
                     "date_codes must have one entry per row of values");
             if (n_dates < 0)
@@ -2519,17 +2589,20 @@ PYBIND11_MODULE(_sqt_core, m) {
             require_indices_below(date_codes, static_cast<long long>(n_dates),
                                   "date_codes", fn, kFactorizeHint);
 
-            const auto n_rows = static_cast<std::size_t>(buf.shape[0]);
-            const auto n_cols = static_cast<std::size_t>(buf.shape[1]);
-            py::array_t<double> out({buf.shape[0], buf.shape[1]});
-            const double* ptr = values.data();
+            const auto n_rows = static_cast<std::size_t>(values.shape(0));
+            const auto n_cols = static_cast<std::size_t>(values.shape(1));
+            const PanelInPlace panel = panel_in_place(values);
+            sqt::PanelLayout out_layout{};
+            py::array_t<double> out =
+                panel_result(panel, values.shape(0), values.shape(1), out_layout);
             const long long* codes = date_codes.data();
             double* out_ptr = out.mutable_data();
             bool ok = true;
             {
                 py::gil_scoped_release release;
-                ok = sqt::rank_by_date(ptr, n_rows, n_cols, codes,
-                                       static_cast<std::size_t>(n_dates), out_ptr);
+                ok = sqt::rank_by_date(panel.data, n_rows, n_cols, panel.layout, codes,
+                                       static_cast<std::size_t>(n_dates), out_ptr,
+                                       out_layout);
             }
             if (!ok)
                 throw std::runtime_error(
@@ -2545,6 +2618,8 @@ PYBIND11_MODULE(_sqt_core, m) {
         "each date, so several models' predictions rank in one call. NaN is\n"
         "skipped by the ranking and preserved in the output, and does not\n"
         "shift the ranks of the values that are present.\n\n"
+        "values is read in place in C or Fortran order, and the result comes\n"
+        "back in the same order (C for any other layout).\n\n"
         "date_codes is an integer array with every code in [0, n_dates);\n"
         "anything else raises ValueError, as in standardize_by_date.");
     m.def(
@@ -2969,49 +3044,30 @@ PYBIND11_MODULE(_sqt_core, m) {
 
     // ── Pearson correlation, pandas' arithmetic ───────────────────────────────
     //
-    // The panel is read in place through its strides, in either order: the
-    // matrix DataFrame.to_numpy() returns for a frame of one dtype is
-    // Fortran-ordered, and copying it to C order would cost a pass over the
-    // panel for nothing. Only a stride that is not a whole number of doubles
-    // (a view into a byte-offset buffer) is copied to C order first. The data
-    // is not validated: NaN and +/-inf are missing values, exactly as pandas
-    // treats them, and min_periods is taken as pandas takes it.
+    // The panel is read in place through its strides, in either order
+    // (panel_in_place above). The data is not validated: NaN and +/-inf are
+    // missing values, exactly as pandas treats them, and min_periods is taken
+    // as pandas takes it.
 
     m.def(
         "pearson_correlation",
-        [](py::array_t<double, py::array::forcecast> values,
-           long long min_periods) -> py::array_t<double>
+        [](Panel2D values, long long min_periods) -> py::array_t<double>
         {
             constexpr const char* fn = "pearson_correlation";
             if (values.ndim() != 2)
                 throw std::invalid_argument(
                     std::string(fn) + ": values must be a 2-D array (n_rows, n_cols), "
                     "got ndim=" + std::to_string(values.ndim()));
-            constexpr auto item = static_cast<py::ssize_t>(sizeof(double));
-            py::array_t<double, py::array::c_style | py::array::forcecast> contiguous;
-            const double* data = values.data();
-            std::ptrdiff_t row_stride = 0;
-            std::ptrdiff_t col_stride = 0;
-            if (values.strides(0) % item == 0 && values.strides(1) % item == 0) {
-                row_stride = static_cast<std::ptrdiff_t>(values.strides(0) / item);
-                col_stride = static_cast<std::ptrdiff_t>(values.strides(1) / item);
-            } else {
-                contiguous =
-                    py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(
-                        values);
-                if (!contiguous) throw py::error_already_set();
-                data = contiguous.data();
-                row_stride = static_cast<std::ptrdiff_t>(values.shape(1));
-                col_stride = 1;
-            }
+            const PanelInPlace panel = panel_in_place(values);
             const auto n_rows = static_cast<std::size_t>(values.shape(0));
             const auto n_cols = static_cast<std::size_t>(values.shape(1));
             py::array_t<double> out({values.shape(1), values.shape(1)});
             double* out_ptr = out.mutable_data();
             {
                 py::gil_scoped_release release;
-                sqt::pearson_correlation_into(data, n_rows, n_cols, row_stride,
-                                              col_stride, min_periods, out_ptr);
+                sqt::pearson_correlation_into(panel.data, n_rows, n_cols,
+                                              panel.layout.row, panel.layout.col,
+                                              min_periods, out_ptr);
             }
             return out;
         },
@@ -3102,35 +3158,26 @@ PYBIND11_MODULE(_sqt_core, m) {
         "arrays must be 1-D, of one length and at least 4 long; anything else\n"
         "raises ValueError.");
 
-    // ── One EM step of the regime mixture ─────────────────────────────────────
+    // ── The EM loop of the regime mixture ─────────────────────────────────────
     //
-    // analysis.stationarity.detect_regimes keeps the loop, the weights update
-    // and numpy's exp; this is the rest of one step and the convergence
-    // test. The exponentials are read as the (k, n) rows np.exp wrote them.
+    // analysis.stationarity.detect_regimes' whole loop in one call. numpy's
+    // exp stays numpy's: the loop calls the np.exp ufunc itself, with the GIL
+    // held, and releases it around each step's arithmetic. A call per step
+    // from Python cost about 5 us of argument casts, five fresh arrays and a
+    // tuple, whatever n, on top of the step.
 
     m.def(
-        "regime_em_step",
-        [](Array1D values,
-           py::array_t<double, py::array::c_style | py::array::forcecast> exponentials,
-           Array1D means,
-           Array1D variances,
-           Array1D weights) -> py::tuple
+        "regime_em",
+        [](Array1D values, Array1D means, Array1D variances, Array1D weights,
+           py::ssize_t max_iterations) -> py::tuple
         {
-            constexpr const char* fn = "regime_em_step";
+            constexpr const char* fn = "regime_em";
             require_1d(values, "values");
             require_1d(means, "means");
             require_1d(variances, "variances");
             require_1d(weights, "weights");
-            if (exponentials.ndim() != 2)
-                throw std::invalid_argument(
-                    std::string(fn) + ": exponentials must be a 2-D array (k, n), got "
-                    "ndim=" + std::to_string(exponentials.ndim()));
-            const py::ssize_t k = exponentials.shape(0);
-            const py::ssize_t n = exponentials.shape(1);
-            if (n != values.size())
-                throw std::invalid_argument(
-                    std::string(fn) + ": exponentials has " + std::to_string(n) +
-                    " columns for " + std::to_string(values.size()) + " values");
+            const py::ssize_t k = means.size();
+            const py::ssize_t n = values.size();
             // Two to seven: numpy sums one regime's column pairwise (an (n, 1)
             // array is contiguous along axis 0), and eight or more values
             // across a row pairwise too, so outside this range the kernel's
@@ -3139,60 +3186,84 @@ PYBIND11_MODULE(_sqt_core, m) {
                 throw std::invalid_argument(
                     std::string(fn) + ": the mixture needs 2 to 7 regimes, got " +
                     std::to_string(k));
-            if (means.size() != k || variances.size() != k || weights.size() != k)
+            if (variances.size() != k || weights.size() != k)
                 throw std::invalid_argument(
                     std::string(fn) + ": means, variances and weights need one value "
                     "per regime (" + std::to_string(k) + "), got " +
                     std::to_string(means.size()) + ", " +
                     std::to_string(variances.size()) + " and " +
                     std::to_string(weights.size()));
+            if (max_iterations < 1)
+                throw std::invalid_argument(
+                    std::string(fn) + ": max_iterations must be >= 1, got " +
+                    std::to_string(max_iterations));
+            const auto nn = static_cast<std::size_t>(n);
+            const auto kk = static_cast<std::size_t>(k);
+            const py::object exp = py::module_::import("numpy").attr("exp");
+            py::array_t<double> exponents({k, n});
+            py::array_t<double> exponentials({k, n});
             py::array_t<double> responsibility({k, n});
-            py::array_t<double> counts(k);
-            py::array_t<double> new_means(k);
-            py::array_t<double> new_variances(k);
-            py::array_t<double> next_exponents({k, n});
-            std::vector<double> totals(static_cast<std::size_t>(n));
+            py::array_t<double> out_means(k), out_variances(k), out_weights(k);
+            std::vector<double> mu(means.data(), means.data() + k);
+            std::vector<double> var(variances.data(), variances.data() + k);
+            std::vector<double> w(weights.data(), weights.data() + k);
+            std::vector<double> next_mu(kk), next_var(kk), counts(kk), totals(nn);
             const double* x = values.data();
-            const double* e = exponentials.data();
-            const double* mu = means.data();
-            const double* v = variances.data();
-            const double* w = weights.data();
+            double* e = exponents.mutable_data();
+            const double* ex = exponentials.data();
             double* r = responsibility.mutable_data();
-            double* c = counts.mutable_data();
-            double* nm = new_means.mutable_data();
-            double* nv = new_variances.mutable_data();
-            double* u = next_exponents.mutable_data();
-            double* t = totals.data();
-            bool converged = false;
             {
                 py::gil_scoped_release release;
-                converged = sqt::regime_em_step(x, static_cast<std::size_t>(n), e, mu, v,
-                                                w, static_cast<std::size_t>(k), r, c, nm,
-                                                nv, u, t);
+                sqt::regime_exponents(x, nn, mu.data(), var.data(), kk, e);
             }
-            return py::make_tuple(responsibility, counts, new_means, new_variances,
-                                  next_exponents, converged);
+            for (py::ssize_t iteration = 0; iteration < max_iterations; ++iteration) {
+                // One np.exp over the (k, n) block, which numpy evaluates
+                // element by element as it does each regime's row: the same
+                // doubles as the Python's np.exp per regime.
+                exp(exponents, exponentials);
+                bool converged = false;
+                {
+                    py::gil_scoped_release release;
+                    converged = sqt::regime_em_step(x, nn, ex, mu.data(), var.data(),
+                                                    w.data(), kk, r, counts.data(),
+                                                    next_mu.data(), next_var.data(), e,
+                                                    totals.data());
+                }
+                mu.swap(next_mu);
+                var.swap(next_var);
+                if (converged) break;
+                // counts / n: one IEEE division per regime, as numpy divides
+                // by the int it converts to float64.
+                for (std::size_t j = 0; j < kk; ++j)
+                    w[j] = counts[j] / static_cast<double>(nn);
+            }
+            std::copy(mu.begin(), mu.end(), out_means.mutable_data());
+            std::copy(var.begin(), var.end(), out_variances.mutable_data());
+            std::copy(w.begin(), w.end(), out_weights.mutable_data());
+            return py::make_tuple(responsibility, out_means, out_variances, out_weights);
         },
         py::arg("values"),
-        py::arg("exponentials"),
         py::arg("means"),
         py::arg("variances"),
         py::arg("weights"),
-        "One EM step of the Gaussian mixture detect_regimes fits, from the\n"
-        "exponentials of its exponents (row j is np.exp of regime j's).\n\n"
-        "r[j, i] = weights[j] * (exponentials[j, i] / sqrt(2 * pi * variances[j])),\n"
-        "each observation's column divided by its left-to-right sum (1e-300 if\n"
-        "0); counts, means and variances are the observation-ordered sums the\n"
-        "numpy expressions form, with the 1e-12 floors. The arithmetic is the\n"
-        "numpy step's, operation for operation, and its result bit for bit.\n\n"
-        "Returns (responsibility (k, n), counts (k,), new means (k,), new\n"
-        "variances (k,), next_exponents (k, n), converged): responsibility is\n"
-        "the transpose of the Python's (n, k) array, next_exponents is\n"
-        "-0.5 * (x - mean) ** 2 / variance under the new means and variances,\n"
-        "and converged is np.allclose(new means, means, atol=1e-10). values,\n"
-        "means, variances and weights must be 1-D and exponentials (k, n) with\n"
-        "2 <= k <= 7 (one regime's sums, and eight or more, numpy forms\n"
-        "pairwise); anything else raises ValueError.");
+        py::arg("max_iterations"),
+        "The EM loop of the Gaussian mixture detect_regimes fits, from its\n"
+        "starting means, variances and weights, bit for bit the numpy loop's.\n\n"
+        "Each step is r[j, i] = weights[j] * (np.exp(-0.5 * (x - means[j]) ** 2\n"
+        "/ variances[j])[i] / sqrt(2 * pi * variances[j])), each observation's\n"
+        "column divided by its left-to-right sum (1e-300 if 0); counts, means\n"
+        "and variances are the observation-ordered sums the numpy expressions\n"
+        "form, with the 1e-12 floors, and weights become counts / n. The loop\n"
+        "stops after max_iterations steps, or after the first step whose new\n"
+        "means are np.allclose(new, old, atol=1e-10) to the old, keeping that\n"
+        "step's means and variances and the weights it started from. The\n"
+        "exponentials are numpy's own np.exp.\n\n"
+        "Returns (responsibility (k, n), means (k,), variances (k,), weights\n"
+        "(k,)): responsibility is the last step's, the transpose of the\n"
+        "Python's (n, k) array. All four arrays must be 1-D, means, variances\n"
+        "and weights one value per regime with 2 <= k <= 7 (one regime's sums,\n"
+        "and eight or more, numpy forms pairwise), and max_iterations >= 1;\n"
+        "anything else raises ValueError.");
 
     // ── The reality check's bootstrap draws ───────────────────────────────────
     //

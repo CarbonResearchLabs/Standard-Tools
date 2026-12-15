@@ -111,16 +111,23 @@ bool regime_em_step(const double* SQT_RESTRICT values, std::size_t n,
     }
 
     // The next step's argument to np.exp: -0.5 * (x - mean) ** 2 / variance.
+    regime_exponents(values, n, new_means, new_variances, k, next_exponents);
+    return converged;
+}
+
+void regime_exponents(const double* SQT_RESTRICT values, std::size_t n,
+                      const double* SQT_RESTRICT means,
+                      const double* SQT_RESTRICT variances, std::size_t k,
+                      double* SQT_RESTRICT out) {
     for (std::size_t j = 0; j < k; ++j) {
-        const double m = mean[j];
-        const double variance = new_variances[j];
-        double* SQT_RESTRICT out = next_exponents + j * n;
+        const double m = means[j];
+        const double variance = variances[j];
+        double* SQT_RESTRICT row = out + j * n;
         for (std::size_t i = 0; i < n; ++i) {
             const double d = values[i] - m;
-            out[i] = (-0.5 * (d * d)) / variance;
+            row[i] = (-0.5 * (d * d)) / variance;
         }
     }
-    return converged;
 }
 
 }  // namespace sqt

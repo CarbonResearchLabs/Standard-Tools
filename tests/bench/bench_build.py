@@ -282,13 +282,10 @@ def cases():
     x = rng.normal(0.0003, 0.012, 5_000)
     means = np.quantile(x, np.linspace(0.1, 0.9, 4))
     variances = np.full(4, x.var(ddof=1))
-    exponentials = np.exp(
-        np.stack([-0.5 * (x - m) ** 2 / v for m, v in zip(means, variances)])
-    )
     case(
-        "regime_em_step 5000 x 4",
+        "regime_em 5000 x 4, 10 iterations",
         False,
-        lambda: c.regime_em_step(x, exponentials, means, variances, np.full(4, 0.25)),
+        lambda: c.regime_em(x, means, variances, np.full(4, 0.25), 10),
     )
     n = 200_000
     actions = rng.choice([0, 0, 0, 1, 1, 2, 4], size=n).astype(np.int64)

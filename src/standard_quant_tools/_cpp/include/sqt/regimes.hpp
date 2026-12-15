@@ -18,8 +18,9 @@ namespace sqt {
  * the disk cache. The exponentials stay in numpy, one `np.exp` per regime
  * as the Python path calls it: numpy's float64 exp is its own SIMD routine
  * on some x86 machines and the C library's elsewhere, so a C++ exp would
- * match it on some machines and not others. Everything around it is here,
- * in one call per step.
+ * match it on some machines and not others. Everything around it is here;
+ * the binding (`regime_em`) runs the loop, calling numpy's exp between the
+ * steps, so a whole fit is one call from Python.
  *
  * THE SAME ARITHMETIC, NOT A SIMILAR ONE. With e[j][i] the exponential of
  * observation i under regime j, and s_j = sqrt(2 * pi * variances[j]):
@@ -47,8 +48,7 @@ namespace sqt {
  * 1e-5 * |old| where old is finite, or new == old, for every regime. And it
  * writes the next step's exponents from the new means and variances,
  * (-0.5 * (d * d)) / vars_j with d = x[i] - means_j, the argument the Python
- * hands np.exp -- so the caller's loop is one np.exp per regime and one
- * call here per step.
+ * hands np.exp -- so the loop is one np.exp and one call here per step.
  *
  * Layouts: `exponentials`, `responsibility` and `next_exponents` are
  * row-major (k, n), one contiguous row per regime (the transpose of the
@@ -69,5 +69,17 @@ bool regime_em_step(const double* SQT_RESTRICT values, std::size_t n,
                     double* SQT_RESTRICT new_variances,
                     double* SQT_RESTRICT next_exponents,
                     double* SQT_RESTRICT totals);
+
+/**
+ * The exponents the first step's np.exp is handed: row j of the row-major
+ * (k, n) `out` is (-0.5 * (d * d)) / variances[j] with d = values[i] -
+ * means[j], which is how numpy evaluates the Python's
+ * `-0.5 * (x - mean) ** 2 / variance`. regime_em_step writes the next
+ * step's from its new means and variances with this.
+ */
+void regime_exponents(const double* SQT_RESTRICT values, std::size_t n,
+                      const double* SQT_RESTRICT means,
+                      const double* SQT_RESTRICT variances, std::size_t k,
+                      double* SQT_RESTRICT out);
 
 }  // namespace sqt

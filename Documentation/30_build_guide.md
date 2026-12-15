@@ -755,8 +755,9 @@ Standard Tools/
     │   ├── test_cpp_binomial.py             ← binomial lattice, the numpy backward induction bit for bit on x86
     │   ├── test_cpp_cusum.py                ← CUSUM peaks, bit for bit against the numpy loop
     │   ├── test_cpp_correlation.py          ← Pearson correlation matrix, bit for bit against `DataFrame.corr()`
+    │   ├── test_cpp_panel_layouts.py        ← panel kernels read C, Fortran and strided panels in place, to the same bits
     │   ├── test_cpp_order_events.py         ← queue ahead and order lifetimes against the Python loops
-    │   ├── test_cpp_regimes.py              ← regime EM step, bit for bit against the numpy step
+    │   ├── test_cpp_regimes.py              ← regime EM loop, bit for bit against the numpy loop
     │   ├── test_cpp_array1d_validation.py   ← 1-D array validation across every binding
     │   ├── test_cpp_gil_release.py          ← GIL actually released around pure-C++ calls
     │   ├── test_cpp_nan_data_contract.py    ← the NaN/Inf contract the fuzz harness does not generate
@@ -822,7 +823,7 @@ Standard Tools/
 | Chain implied volatility and greeks (`implied_volatility_batch`, `black_scholes_greeks_batch` — the scalar Black-Scholes-Merton arithmetic over every contract at once) | `options.hpp` | `options.cpp` | `analysis/options_batch.py`, used by `analysis/derivatives.py` |
 | Binomial lattice (`binomial_lattice`) | `options.hpp` | `options.cpp` | `analysis/pricing.py` |
 | Two-sided CUSUM peaks (`cusum_peaks` — every row of a standardized panel, for the simulated null paths) | `cusum.hpp` | `cusum.cpp` | `analysis/liquidity_events.py` |
-| Gaussian-mixture EM step (`regime_em_step`, after numpy's exponentials) | `regimes.hpp` | `regimes.cpp` | `analysis/stationarity.py`'s `detect_regimes` |
+| Gaussian-mixture EM loop (`regime_em`, calling numpy's exp between its steps) | `regimes.hpp` | `regimes.cpp` | `analysis/stationarity.py`'s `detect_regimes` |
 | Order-event passes (`order_queue_ahead`, `order_lifetimes` — the size resting ahead of each new order, and how long each order lived) | `order_events.hpp` | `order_events.cpp` | `analysis/order_events.py` |
 | Pearson correlation matrix (`pearson_correlation(values, min_periods=1)` — pandas' `DataFrame.corr()` arithmetic per pair, bit for bit, before pandas 3's clip; each complete column's Welford recursion computed once, pairs in blocks across threads) | `correlation.hpp` | `correlation.cpp` | `portfolio/construction.py`'s `hierarchical_risk_parity`, with `frame.corr()` as the fallback |
 

@@ -145,6 +145,20 @@ def jobs():
     cs = np.round(rng.normal(0, 1, (codes.size, 3)), 1)  # rounded: ties to rank
     add("standardize_by_date", lambda: c.standardize_by_date(cs, codes, n_dates, 3.0))
     add("rank_by_date", lambda: c.rank_by_date(cs, codes, n_dates))
+    # The same four on Fortran-ordered panels, a DataFrame's own layout,
+    # read and written in place; apply splits each column into blocks of
+    # 8,192 rows, so this one is tall enough for several.
+    tall = np.asfortranarray(rng.normal(0, 1, (20_000, 3)))
+    tall[rng.random(tall.shape) < 0.03] = np.nan
+    tall_stats = c.fit_preprocess_stats(tall, 0.01, 0.99)
+    add("fit_preprocess_stats.F", lambda: c.fit_preprocess_stats(tall, 0.01, 0.99))
+    add("apply_preprocess_stats.F", lambda: c.apply_preprocess_stats(
+        tall, tall_stats["lo"], tall_stats["hi"], tall_stats["mean"],
+        tall_stats["std"]))
+    cs_f = np.asfortranarray(cs)
+    add("standardize_by_date.F",
+        lambda: c.standardize_by_date(cs_f, codes, n_dates, 3.0))
+    add("rank_by_date.F", lambda: c.rank_by_date(cs_f, codes, n_dates))
     y_true, y_pred = cs[:, 0].copy(), cs[:, 1].copy()
     for spearman in (True, False):
         add(f"cross_sectional_correlation.{spearman}",

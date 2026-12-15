@@ -54,8 +54,14 @@ def _date_codes(dates: np.ndarray) -> "tuple[np.ndarray, int]":
 
 def _native_matrix(frame: pd.DataFrame) -> Optional[np.ndarray]:
     """
-    The frame as a C-contiguous float64 matrix, or None if it is not the
-    shape the kernel accepts.
+    The frame as a float64 matrix, or None if it is not the shape the
+    kernel accepts.
+
+    Left in the order `to_numpy` returns it -- Fortran for a frame of one
+    dtype, pandas' column block transposed. The kernels read either order
+    in place and answer in the order they were given, and `_native_frame`
+    wraps a Fortran result back into a frame without a copy, so no
+    transposing copy is made on either side of the kernel.
 
     A non-numeric column is the disqualifying case: `to_numpy(dtype=float)`
     would raise on it, and the Python path handles it (or fails with a
@@ -64,9 +70,21 @@ def _native_matrix(frame: pd.DataFrame) -> Optional[np.ndarray]:
     if frame.empty or frame.shape[1] == 0:
         return None
     try:
-        return np.ascontiguousarray(frame.to_numpy(dtype=np.float64))
+        return frame.to_numpy(dtype=np.float64)
     except (TypeError, ValueError):
         return None
+
+
+def _native_frame(values: np.ndarray, like: pd.DataFrame) -> pd.DataFrame:
+    """
+    A kernel's fresh result as a frame with `like`'s index and columns.
+
+    `copy=False` because nothing else holds `values`: a Fortran-ordered
+    (rows, cols) array is exactly pandas' (cols, rows) block, so it is
+    wrapped as it is. Without it pandas 3 copies the array into a new
+    block -- 26 ms of a 119 ms fit-and-apply at 146,800 x 30, per frame.
+    """
+    return pd.DataFrame(values, index=like.index, columns=like.columns, copy=False)
 
 
 # `winsorize`, `zscore_time_series` and `zscore_cross_sectional` all stood
@@ -223,7 +241,7 @@ def apply_preprocessing(
                 np.array([stats[c]["mean"] for c in columns], dtype=np.float64),
                 np.array([stats[c]["std"] for c in columns], dtype=np.float64),
             )
-            return pd.DataFrame(transformed, index=df.index, columns=df.columns)
+            return _native_frame(transformed, df)
 
     out = df.copy()
     for col, s in stats.items():
@@ -264,7 +282,7 @@ def rank_within_date(frame: pd.DataFrame, dates: np.ndarray) -> pd.DataFrame:
                 np.ascontiguousarray(codes),
                 n_dates,
             )
-            return pd.DataFrame(ranked, index=frame.index, columns=frame.columns)
+            return _native_frame(ranked, frame)
 
     grouped = frame.groupby(codes, sort=False)
     return grouped.rank(method="average")
@@ -299,13 +317,11 @@ def fit_and_apply_preprocessing(
     materialising each frame exactly ONCE.
 
     Identical in result to `fit_preprocessing` followed by two
-    `apply_preprocessing` calls. It exists because that sequence converts
-    the training block to a C-contiguous matrix twice: `to_numpy` returns
-    the column block transposed, so it is F-contiguous, and the
-    `ascontiguousarray` the kernel needs is a full copy. On a 100,000 x 20
-    training block that copy measured 3.7 ms, paid twice per fold, on every
-    fold of every walk-forward run and every candidate of every
-    hyperparameter search.
+    `apply_preprocessing` calls. It exists because that sequence
+    materialises the training block twice, and `to_numpy` on a frame of
+    more than one block is a full copy, paid per fold, on every fold of
+    every walk-forward run and every candidate of every hyperparameter
+    search.
 
     Falls back to the public pair whenever the fast path does not apply, so
     there is exactly one implementation of the arithmetic.
@@ -352,15 +368,11 @@ def _fit_and_apply_with_stats(
         for i, col in enumerate(train.columns)
     }
     return (
-        pd.DataFrame(
-            _cpp_core.apply_preprocess_stats(train_matrix, lo, hi, mean, std),
-            index=train.index,
-            columns=train.columns,
+        _native_frame(
+            _cpp_core.apply_preprocess_stats(train_matrix, lo, hi, mean, std), train
         ),
-        pd.DataFrame(
-            _cpp_core.apply_preprocess_stats(test_matrix, lo, hi, mean, std),
-            index=test.index,
-            columns=test.columns,
+        _native_frame(
+            _cpp_core.apply_preprocess_stats(test_matrix, lo, hi, mean, std), test
         ),
         stats,
     )
@@ -424,7 +436,7 @@ def standardize_cross_sectional(
                 n_dates,
                 float(clip_sigma),
             )
-            return pd.DataFrame(standardized, index=frame.index, columns=frame.columns)
+            return _native_frame(standardized, frame)
 
     values = frame.to_numpy(dtype=np.float64, copy=True)
     order = np.argsort(codes, kind="stable")

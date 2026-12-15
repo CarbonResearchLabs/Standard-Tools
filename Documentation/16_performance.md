@@ -65,7 +65,7 @@ the size named:
 | `cusum_peaks` (200 AR(1) null paths × 2 105 steps) | **20×** (14.4ms → 0.71ms) | — | Against the numpy loop it replaces; there is no numba path. `cusum` gains 2.5× and `detect_basis_dislocation` 1.7× end to end. Bit-identical. The recursion clips at zero, so it has no filter or scan form, and every vectorized closed form measured slower than the loop. Serial on purpose: on 16 threads the kernel ran in a sixth of the time and its callers got 1.7× slower, because OpenMP's idle workers keep spinning beside the Python that runs next. |
 | `order_queue_ahead` + `order_lifetimes` (`order_event_metrics`, 2,000,000 events) | **17×** (8,516ms → 498ms) | — | Against the Python loops they replace: the queue pass 18.6× (4,327 → 232 ms), the lifetime pass 22.4× (3,936 → 176 ms); 15.5× (770 → 50 ms) at 200,000 events. Same state machines over `pd.factorize` codes, every number the loops' to the bit. Serial: a state machine. The two passes called on their own run the loops below 64 events. |
 | `binomial_lattice` (American put) | **28×** at 200 steps (1.13ms → 0.04ms), **7.2×** at 2,000 (17.8ms → 2.5ms) | — | Against the numpy loop of one expression per level; 26.5× (726 → 27 ms) on 476 contracts at 256 steps priced one call each. Bit for bit on x86. At 5,000 steps 1.5× only: 2.6% of the nodes are subnormal (below 2.2e-308, far out of the money) and both paths spend most of their time on them. Since 2026-12-15 an American level reads one buffer and writes another, front to back, so the loop vectorizes: a further 2.8–3.8× at 200–5,000 steps (31 → 11 µs at 200), the same doubles. The European loop stays in place; two buffers measured slower there. |
-| `regime_em_step` (`detect_regimes`, 100 EM iterations) | **3.6–4.6×** (2,000–5,000 returns, 2–4 regimes: 21.5–57.6ms → 4.8–16.1ms) | — | numpy's `exp` stays numpy's (its own SIMD routine on some x86 machines, the C library's elsewhere) and is now the larger part of a step; the kernel does the rest of the step and the convergence test in numpy's summation order, bit for bit. The regime tool with prices from the disk cache: 2.7–3.7×. |
+| `regime_em` (`detect_regimes`, 100 EM iterations) | **3.6–4.6×** (2,000–5,000 returns, 2–4 regimes: 21.5–57.6ms → 4.8–16.1ms) | — | numpy's `exp` stays numpy's (its own SIMD routine on some x86 machines, the C library's elsewhere) and is now the larger part of a step; the kernel does the rest of the step and the convergence test in numpy's summation order, bit for bit. The regime tool with prices from the disk cache: 2.7–3.7×. |
 | `garch11_variance_recursion` (n = 2 000, warm steady-state) | **0.8×** (10.8ms → 12.9ms, i.e. slightly *slower*) | 219ms → 4.8ms first call | The whole point of this port is the cold-start column, not this one — see below. |
 | `kalman_filter_*` | not separately re-measured | same cold-start pattern as GARCH/ADX above | |
 | `donchian_state_machine`, `vwap_reversion_state_machine` (raw kernel) | **0.5×** at 2,500 bars; tied to **1.8×** at 200,000 | same cold-start pattern | Branch-free since 2026-12-14; see the sixth finding below. |
@@ -282,6 +282,7 @@ included. Minimum of four interleaved runs on a loaded machine, one thread
   comparison sort is faster (2.2× at 128) and stays. The pooled rank IC's
   threaded sort radix-sorts its runs, but its time is in the merges, so
   only its one-thread figure moves.
+
 **Rolling Hurst and the Engle-Granger lag search.** `rolling_hurst` used
 to rebuild, for every window, what depends only on the window length: the
 box sizes (`log_sizes`, an unordered set, 20 `pow` calls and a sort, about
@@ -298,6 +299,25 @@ rows (and the report refit's pivot search four candidates), each sum in its
 own unchanged order, and a pair scan reuses its design matrix instead of
 mapping fresh pages for every pair. `engle_granger` is 1.6–1.8× faster at
 1,000–2,000 bars and 1.5–2× at 5,000–10,000, with the same bits.
+
+**The panel transforms keep a DataFrame's own layout.** `to_numpy()` hands
+a frame of one dtype over in Fortran order, and the four panel kernels
+(`fit_preprocess_stats`, `apply_preprocess_stats`, `standardize_by_date`,
+`rank_by_date`) used to require C order: a transposing copy before each
+call, and under pandas 3 a second one building the frame from the C-ordered
+result. They now read any layout in place through its strides, answer in
+the layout they were given, and the frame wraps a Fortran result with
+`copy=False`. The fit's column gather becomes a contiguous read, and it
+flags an infinite column as it reads, which replaced a serial scan of the
+whole panel before the fit. `fit_and_apply_preprocessing` is 2.4–2.8×
+faster (146,800 × 30: 65–74 → 27 ms; 20,000 × 30: 8.4–9.2 → 2.9–3.5 ms),
+`apply_preprocessing` at 630,000 × 10 7× (59 → 8.3 ms),
+`standardize_cross_sectional` 1.8× (89 → 50 ms) and `rank_within_date`
+2.3× (153 → 65 ms). Every output is the previous code's to the bit, in
+every layout. `detect_regimes`' EM loop is also one native call now
+(`regime_em`), which calls numpy's `exp` itself between its steps; that
+removed about 5 µs of argument handling per iteration, 2.2× at 250 returns
+and 1.1–1.3× at 2,000 (3.9–4.5 → 3.5–3.6 ms), within noise at 5,000 × 4.
 
 Raw C++-only (no Python involved) numbers from `tests/cpp/bench_hurst.cpp` and `tests/cpp/bench_backtest.cpp`, run via `ctest`:
 

@@ -58,6 +58,17 @@ inline bool is_finite(double x) noexcept {
 // (cusum.cpp relies on the same compare).
 inline bool is_nan(double x) noexcept { return x != x; }
 
+// True when `x` is +inf or -inf: exactly std::isinf(x), for a per-element
+// loop, and inline for the reason is_finite is. A bit test -- the exponent
+// all ones and the mantissa zero -- so no floating-point mode can fold it,
+// and it reduces branch-free across a column (fit_preprocess_stats flags an
+// infinite column during the gather it already makes).
+inline bool is_inf(double x) noexcept {
+    std::uint64_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    return (bits & 0x7FFFFFFFFFFFFFFFULL) == 0x7FF0000000000000ULL;
+}
+
 // Relative-epsilon singularity/pivot test, replacing fixed absolute
 // thresholds like `< 1e-14` that don't scale with the input's magnitude.
 // `scale` should be a magnitude representative of the *original*

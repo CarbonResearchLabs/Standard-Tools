@@ -42,8 +42,8 @@ from standard_quant_tools._special import norm_cdf
 from standard_quant_tools.analysis._series import clean_series
 from standard_quant_tools.error import ValidationError
 
-# Optional native fast path for one EM step of `detect_regimes` (everything
-# but numpy's exp). The numpy loop stays as the reference and the fallback.
+# Optional native fast path for the EM loop of `detect_regimes` (numpy's exp
+# is still numpy's). The numpy loop stays as the reference and the fallback.
 _cpp_core: Any = None
 HAS_CPP = False
 try:
@@ -51,7 +51,7 @@ try:
         _sqt_core as _cpp_core,  # type: ignore[attr-defined]
     )
 
-    HAS_CPP = hasattr(_cpp_core, "regime_em_step")
+    HAS_CPP = hasattr(_cpp_core, "regime_em")
 except ImportError:
     pass
 
@@ -576,36 +576,29 @@ def _em_python(values, means, variances, weights, max_iterations):
 
 def _em_native(values, means, variances, weights, max_iterations):
     """
-    The same loop with each step after the exponentials in
-    `_sqt_core.regime_em_step`, and the same doubles.
+    The same loop in `_sqt_core.regime_em`, one call per fit, and the same
+    doubles.
 
-    The exponentials stay numpy's, one `np.exp` per regime over a
-    contiguous row of n exponents, as `_gaussian` calls it: numpy's
+    The exponentials stay numpy's: the kernel calls `np.exp` itself between
+    its steps, over the (k, n) block of exponents, which numpy evaluates
+    element by element exactly as `_gaussian`'s per-regime calls do. numpy's
     float64 exp is its own routine on some machines and the C library's on
     others, so only numpy's own call gives numpy's bits everywhere. The
-    kernel answers the np.allclose test as numpy's isclose forms it; the
-    weights update stays here. On 2,000-5,000 returns with 2-4 regimes the
-    numpy loop was 23-60 ms (always 100 iterations; see the CHANGELOG entry
-    of 2026-10-04).
+    kernel answers the np.allclose test as numpy's isclose forms it and
+    divides the counts by n as numpy does. On 2,000-5,000 returns with 2-4
+    regimes the numpy loop was 23-60 ms (always 100 iterations; see the
+    CHANGELOG entry of 2026-10-04).
     """
     n, n_regimes = len(values), len(means)
-    values = np.ascontiguousarray(values, dtype=np.float64)
     if max_iterations <= 0:
         return np.zeros((n, n_regimes)), means, variances, weights
-    exponents = np.empty((n_regimes, n))
-    for k in range(n_regimes):
-        exponents[k] = -0.5 * (values - means[k]) ** 2 / variances[k]
-    exponentials = np.empty_like(exponents)
-    for _ in range(max_iterations):
-        for k in range(n_regimes):
-            np.exp(exponents[k], out=exponentials[k])
-        responsibility, counts, new_means, new_vars, exponents, converged = (
-            _cpp_core.regime_em_step(values, exponentials, means, variances, weights)
-        )
-        if converged:
-            means, variances = new_means, new_vars
-            break
-        means, variances, weights = new_means, new_vars, counts / n
+    responsibility, means, variances, weights = _cpp_core.regime_em(
+        np.ascontiguousarray(values, dtype=np.float64),
+        means,
+        variances,
+        weights,
+        int(max_iterations),
+    )
     # Regime-major in the kernel; the (n, k) view holds the same values.
     return responsibility.T, means, variances, weights
 

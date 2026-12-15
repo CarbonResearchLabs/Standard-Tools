@@ -86,9 +86,11 @@ double interpolated_quantile(std::vector<double>& scratch,
 bool fit_preprocess_stats(const double* values,
                           std::size_t n_rows,
                           std::size_t n_cols,
+                          PanelLayout layout,
                           double q_low,
                           double q_high,
-                          PreprocessStats out) {
+                          PreprocessStats out,
+                          bool* infinite_columns) {
     if (n_cols == 0) return true;
     // A zero-row panel still has columns, and each of them is "entirely
     // missing" rather than absent -- so the outputs must be filled with the
@@ -113,11 +115,12 @@ bool fit_preprocess_stats(const double* values,
     for (std::ptrdiff_t col = 0; col < static_cast<std::ptrdiff_t>(n_cols); ++col) {
         const auto c = static_cast<std::size_t>(col);
 
-        // Gather the column into a contiguous, thread-local buffer. The
-        // panel is row-major, so a column has stride n_cols; nth_element
-        // needs to permute it anyway, and it must not touch the caller's
-        // data. Copying once and working contiguously beats striding
-        // through the original twice.
+        // Gather the column into a contiguous, thread-local buffer, in row
+        // order. nth_element needs to permute it anyway, and it must not
+        // touch the caller's data. Copying once and working contiguously
+        // beats striding through the original twice. A column-major panel
+        // (a DataFrame's own layout) makes the gather itself contiguous; a
+        // row-major one reads every cache line of the panel per column.
         std::vector<double> scratch;
         try {
             scratch.resize(n_rows);
@@ -127,17 +130,21 @@ bool fit_preprocess_stats(const double* values,
         }
 
         std::size_t finite_count = 0;
+        bool infinite = false;
         if (readable) {
+            const double* column = values + layout.at(0, c);
             for (std::size_t row = 0; row < n_rows; ++row) {
-                const double v = values[row * n_cols + c];
+                const double v = column[static_cast<std::ptrdiff_t>(row) * layout.row];
                 // NaN is skipped, matching Series.quantile/std. Infinities
                 // are NOT: pandas treats only NaN as missing, so an inf is a
                 // real (if pathological) order statistic and sorts as one
-                // here. The Python binding refuses a panel holding one
-                // before calling this, so that case is a C++ caller's.
-                if (!std::isnan(v)) scratch[finite_count++] = v;
+                // here. The Python binding refuses a panel holding one,
+                // from the flag below, so that case is a C++ caller's.
+                infinite |= numerics::is_inf(v);
+                if (!numerics::is_nan(v)) scratch[finite_count++] = v;
             }
         }
+        if (infinite_columns != nullptr) infinite_columns[c] = infinite;
 
         if (finite_count == 0) {
             out.lo[c] = std::nan("");
@@ -195,12 +202,59 @@ bool fit_preprocess_stats(const double* values,
 void apply_preprocess_stats(const double* values,
                             std::size_t n_rows,
                             std::size_t n_cols,
+                            PanelLayout layout,
                             const PreprocessStats& stats,
-                            double* out) {
+                            double* out,
+                            PanelLayout out_layout) {
     if (values == nullptr || out == nullptr || n_cols == 0) return;
 
-    // Parallel over ROW BLOCKS, with the inner loop over columns. Row-major
-    // means the inner loop walks contiguous memory, and the four per-column
+    const sqt::omp_policy::parallel_call omp_call(n_rows, n_cols,
+                                                  sqt::omp_policy::cost::apply_preprocess);
+
+    // NaN passes through untouched: Series.clip leaves missing values
+    // missing rather than pinning them to a bound.
+    //
+    // numerics::is_nan, not std::isnan: under MSVC the latter is a call into
+    // the CRT DLL for every value, and that call -- not the static schedule,
+    // nor memory -- was a quarter to a third of this loop's serial time
+    // (1.3-1.5x faster without it, measured; numerics.hpp has why).
+    if (layout.row == 1 && out_layout.row == 1) {
+        // Both column-major, a DataFrame's layout: each column is one
+        // contiguous run with its four parameters in registers. Parallel
+        // over (column, block of rows) so a panel of few columns still
+        // spreads across the threads; every value is computed on its own,
+        // so the split cannot change a bit. The block is long enough to
+        // stream and short enough that ten columns of 630,000 rows make
+        // hundreds of tasks. schedule(static) for the reason given below:
+        // every task is the same work, and the loop is bandwidth bound.
+        constexpr std::size_t kBlock = 8192;
+        const std::size_t blocks = (n_rows + kBlock - 1) / kBlock;
+        const auto tasks = static_cast<std::ptrdiff_t>(blocks * n_cols);
+        #pragma omp parallel for schedule(static) \
+            if (omp_call.parallel()) \
+            num_threads(sqt::omp_policy::max_threads() > 0 \
+                            ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        for (std::ptrdiff_t task = 0; task < tasks; ++task) {
+            const std::size_t c = static_cast<std::size_t>(task) / blocks;
+            const std::size_t begin = (static_cast<std::size_t>(task) % blocks) * kBlock;
+            const std::size_t end = std::min(begin + kBlock, n_rows);
+            const double lo = stats.lo[c];
+            const double hi = stats.hi[c];
+            const double mean = stats.mean[c];
+            const double stdev = stats.stdev[c];
+            const double* src = values + layout.at(0, c);
+            double* dst = out + out_layout.at(0, c);
+            for (std::size_t r = begin; r < end; ++r) {
+                const double v = src[r];
+                const double z = (std::min(std::max(v, lo), hi) - mean) / stdev;
+                dst[r] = numerics::is_nan(v) ? v : z;
+            }
+        }
+        return;
+    }
+
+    // Any other layout: parallel over ROW BLOCKS, with the inner loop over
+    // columns. Row-major means the inner loop walks contiguous memory, and the four per-column
     // parameter arrays are small enough to stay in L1 for the whole sweep --
     // so each row costs one streaming read, one streaming write, and no
     // cache pressure from the parameters.
@@ -221,30 +275,22 @@ void apply_preprocess_stats(const double* values,
     // needs no thread cap tuned to this one; the point-to-point wobble
     // beyond that is measurement noise on a workstation with other work on
     // it, not a scheduling defect worth engineering against.
-    const sqt::omp_policy::parallel_call omp_call(n_rows, n_cols,
-                                                  sqt::omp_policy::cost::apply_preprocess);
     #pragma omp parallel for schedule(static) \
         if (omp_call.parallel()) \
         num_threads(sqt::omp_policy::max_threads() > 0 \
                         ? sqt::omp_policy::max_threads() : omp_get_max_threads())
     for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(n_rows); ++row) {
-        const std::size_t base = static_cast<std::size_t>(row) * n_cols;
+        const double* src = values + row * layout.row;
+        double* dst = out + row * out_layout.row;
         for (std::size_t c = 0; c < n_cols; ++c) {
-            const double v = values[base + c];
-            // NaN passes through untouched: Series.clip leaves missing
-            // values missing rather than pinning them to a bound.
-            //
-            // numerics::is_nan, not std::isnan: under MSVC the latter is a
-            // call into the CRT DLL for every value, and that call -- not
-            // the static schedule, nor memory -- was a quarter to a third of
-            // this loop's serial time (1.3-1.5x faster without it, measured;
-            // numerics.hpp has why).
+            const auto ci = static_cast<std::ptrdiff_t>(c);
+            const double v = src[ci * layout.col];
             if (numerics::is_nan(v)) {
-                out[base + c] = v;
+                dst[ci * out_layout.col] = v;
                 continue;
             }
             const double clipped = std::min(std::max(v, stats.lo[c]), stats.hi[c]);
-            out[base + c] = (clipped - stats.mean[c]) / stats.stdev[c];
+            dst[ci * out_layout.col] = (clipped - stats.mean[c]) / stats.stdev[c];
         }
     }
 }
@@ -313,7 +359,7 @@ bool bucket_by_date(const long long* date_codes,
 }
 
 /**
- * NaN into every row of a row-major (n_rows, n_cols) output whose date code
+ * NaN into every row of an (n_rows, n_cols) output whose date code
  * bucket_by_date dropped.
  *
  * The per-row kernels write only the rows they bucketed, so without this a
@@ -327,13 +373,14 @@ void fill_rows_outside_dates(const long long* date_codes,
                              std::size_t n_cols,
                              std::size_t n_dates,
                              std::size_t bucketed,
-                             double* out) {
+                             double* out,
+                             PanelLayout out_layout) {
     if (bucketed >= n_rows) return;
     for (std::size_t i = 0; i < n_rows; ++i) {
         const long long code = date_codes[i];
         if (code < 0 || static_cast<std::size_t>(code) >= n_dates) {
-            std::fill_n(out + i * n_cols, n_cols,
-                        std::numeric_limits<double>::quiet_NaN());
+            for (std::size_t c = 0; c < n_cols; ++c)
+                out[out_layout.at(i, c)] = std::numeric_limits<double>::quiet_NaN();
         }
     }
 }
@@ -682,10 +729,12 @@ bool cross_sectional_correlation(const double* y_true,
 bool standardize_by_date(const double* values,
                          std::size_t n_rows,
                          std::size_t n_cols,
+                         PanelLayout layout,
                          const long long* date_codes,
                          std::size_t n_dates,
                          double clip_sigma,
-                         double* out) {
+                         double* out,
+                         PanelLayout out_layout) {
     if (out == nullptr || n_cols == 0) return true;
     if (n_rows == 0 || values == nullptr || date_codes == nullptr) return true;
 
@@ -699,7 +748,7 @@ bool standardize_by_date(const double* values,
                         order))
         return false;
     fill_rows_outside_dates(date_codes, n_rows, n_cols, n_dates,
-                            offsets[n_dates], out);
+                            offsets[n_dates], out, out_layout);
 
     bool alloc_error = false;
 
@@ -745,7 +794,7 @@ bool standardize_by_date(const double* values,
             // with pandas in the last bits.
             std::size_t n_valid = 0;
             for (std::size_t i = 0; i < n; ++i) {
-                const double v = values[order[base + i] * n_cols + c];
+                const double v = values[layout.at(order[base + i], c)];
                 if (!numerics::is_nan(v)) column[n_valid++] = v;
             }
             const double* buffer = column.data();
@@ -772,11 +821,12 @@ bool standardize_by_date(const double* values,
             const bool usable = (stdev > 0.0) && std::isfinite(stdev);
 
             for (std::size_t i = 0; i < n; ++i) {
-                const std::size_t index = order[base + i] * n_cols + c;
-                const double raw = values[index];
+                const std::size_t row = order[base + i];
+                const double raw = values[layout.at(row, c)];
+                double* const target = out + out_layout.at(row, c);
                 if (numerics::is_nan(raw)) {
                     // Absent stays absent.
-                    out[index] = raw;
+                    *target = raw;
                     continue;
                 }
                 double z = usable ? (raw - mean) / stdev : 0.0;
@@ -784,7 +834,7 @@ bool standardize_by_date(const double* values,
                 if (clip_sigma > 0.0) {
                     z = std::min(std::max(z, -clip_sigma), clip_sigma);
                 }
-                out[index] = z;
+                *target = z;
             }
         }
     }
@@ -796,9 +846,11 @@ bool standardize_by_date(const double* values,
 bool rank_by_date(const double* values,
                   std::size_t n_rows,
                   std::size_t n_cols,
+                  PanelLayout layout,
                   const long long* date_codes,
                   std::size_t n_dates,
-                  double* out) {
+                  double* out,
+                  PanelLayout out_layout) {
     if (out == nullptr || n_cols == 0) return true;
     if (n_rows == 0 || values == nullptr || date_codes == nullptr) return true;
 
@@ -811,7 +863,7 @@ bool rank_by_date(const double* values,
                         order))
         return false;
     fill_rows_outside_dates(date_codes, n_rows, n_cols, n_dates,
-                            offsets[n_dates], out);
+                            offsets[n_dates], out, out_layout);
 
     bool alloc_error = false;
 
@@ -847,13 +899,13 @@ bool rank_by_date(const double* values,
             std::size_t n_valid = 0;
             for (std::size_t i = 0; i < n; ++i) {
                 const std::size_t row = order[base + i];
-                const double v = values[row * n_cols + c];
-                if (!std::isnan(v)) {
+                const double v = values[layout.at(row, c)];
+                if (!numerics::is_nan(v)) {
                     column[n_valid] = v;
                     rows[n_valid] = row;
                     ++n_valid;
                 }
-                out[row * n_cols + c] = std::numeric_limits<double>::quiet_NaN();
+                out[out_layout.at(row, c)] = std::numeric_limits<double>::quiet_NaN();
             }
             if (n_valid == 0) continue;
             // The per-date segments are small, so the parallel sort inside
@@ -861,7 +913,7 @@ bool rank_by_date(const double* values,
             // parallel region.
             average_ranks(column.data(), n_valid, scratch, ranks.data(), false);
             for (std::size_t i = 0; i < n_valid; ++i) {
-                out[rows[i] * n_cols + c] = ranks[i];
+                out[out_layout.at(rows[i], c)] = ranks[i];
             }
         }
     }
