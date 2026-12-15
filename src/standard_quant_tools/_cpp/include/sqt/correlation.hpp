@@ -45,7 +45,9 @@ namespace sqt {
  * update and E = vy - meany before it, accumulated in row order -- the
  * same products added in the same order. 1.0 / nobs, the same for every
  * column on a row, is divided once per row. The pair sums run many pairs
- * side by side, which reorders nothing within a pair. A pair with a missing
+ * side by side -- tiles of 4 x 8 pairs whose sums stay in registers over a
+ * chunk of rows, on AVX2 when the CPU has it -- which reorders nothing
+ * within a pair. A pair with a missing
  * value in either column runs pandas' loop exactly as written.
  *
  * THREADS. Pairs are independent and each cell is computed by one thread

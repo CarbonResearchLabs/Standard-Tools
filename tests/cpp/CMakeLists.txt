@@ -90,11 +90,11 @@ sqt_kernel_library(sqt_rolling_regression_impl ON
 sqt_kernel_library(sqt_options_impl ON options.cpp)
 sqt_kernel_library(sqt_cusum_impl OFF cusum.cpp)
 # The pair loop runs in parallel; the test holds it to one thread's answer.
-sqt_kernel_library(sqt_correlation_impl ON correlation.cpp)
+sqt_kernel_library(sqt_correlation_impl ON correlation.cpp isa_dispatch.cpp panel_avx2.cpp)
 sqt_kernel_library(sqt_order_events_impl OFF order_events.cpp)
 sqt_kernel_library(sqt_regimes_impl OFF regimes.cpp)
 sqt_kernel_library(sqt_reality_check_impl ON reality_check.cpp)
-sqt_kernel_library(sqt_price_factors_impl ON price_factors.cpp)
+sqt_kernel_library(sqt_price_factors_impl ON price_factors.cpp isa_dispatch.cpp panel_avx2.cpp)
 
 # See src/standard_quant_tools/_cpp/CMakeLists.txt's matching block for why
 # these flags are x86/x64-gated: they're x86-only and a hard compile error
@@ -104,12 +104,17 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i686|X86|i386)$")
     if(MSVC)
         set_source_files_properties(
             ${CMAKE_SOURCE_DIR}/src/standard_quant_tools/_cpp/src/rolling_beta_avx2.cpp
+            ${CMAKE_SOURCE_DIR}/src/standard_quant_tools/_cpp/src/panel_avx2.cpp
             PROPERTIES COMPILE_OPTIONS "/arch:AVX2"
         )
     else()
         set_source_files_properties(
             ${CMAKE_SOURCE_DIR}/src/standard_quant_tools/_cpp/src/rolling_beta_avx2.cpp
             PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma"
+        )
+        set_source_files_properties(
+            ${CMAKE_SOURCE_DIR}/src/standard_quant_tools/_cpp/src/panel_avx2.cpp
+            PROPERTIES COMPILE_OPTIONS "-mavx2"
         )
     endif()
 endif()

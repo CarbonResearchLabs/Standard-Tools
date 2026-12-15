@@ -8,7 +8,9 @@
  * the bit on panels with and without missing values, in C and Fortran
  * order; hand-checked coefficients; the NaN rules (constant columns, one
  * row, an all-missing column, min_periods); infinity read as missing; an
- * exactly symmetric result; and the same bits on one thread as on many.
+ * exactly symmetric result; the same bits on one thread as on many; and the
+ * same bits from the AVX2 pair sums as from the scalar ones, on shapes
+ * whose rows cross a chunk and whose columns end in a part block.
  *
  * Run via CTest:
  *   ctest --test-dir build --config Release -V -R cpp_correlation
@@ -16,6 +18,7 @@
 
 #include "sqt/fp_contract.hpp"  // the reference loop is held to the kernel's rule
 #include "sqt/correlation.hpp"
+#include "sqt/isa_dispatch.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -280,6 +283,30 @@ static void test_one_thread_and_many_give_the_same_bits() {
 #endif
 }
 
+// The complete-pair sums run as 4 x 8 tiles over chunks of 256 rows. Rows
+// either side of a chunk, and column counts that leave 1 to 7 columns in the
+// last block of 8 (a lone half tile at 1 to 4, two at 5 to 7): the AVX2 tile
+// and the scalar one both give the reference loop's bits.
+static void test_the_pair_tiles_are_the_reference_on_either_isa_path() {
+    const std::size_t shapes[][2] = {{1, 1},   {9, 1},    {255, 12}, {256, 13}, {257, 20},
+                                     {513, 21}, {300, 27}, {40, 33},  {600, 16}};
+    unsigned seed = 50;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) sqt::force_isa_features_for_testing({false, false});
+        for (const auto& shape : shapes) {
+            const std::size_t n_rows = shape[0], n_cols = shape[1];
+            std::vector<double> m = noise(n_rows, n_cols, seed++);
+            const auto ref = reference(m, n_rows, n_cols, 1);
+            CHECK(all_same(kernel(m, n_rows, n_cols), ref));
+            CHECK(all_same(kernel_fortran(m, n_rows, n_cols), ref));
+            // One gapped column among complete ones.
+            for (std::size_t i = 0; i < n_rows; i += 7) m[i * n_cols] = kNaN;
+            CHECK(all_same(kernel(m, n_rows, n_cols), reference(m, n_rows, n_cols, 1)));
+        }
+    }
+    sqt::reset_isa_features_override_for_testing();
+}
+
 int main() {
     test_no_columns_writes_nothing();
     test_no_rows_is_all_nan();
@@ -292,6 +319,7 @@ int main() {
     test_matches_the_reference_loop_bit_for_bit();
     test_the_result_is_exactly_symmetric();
     test_one_thread_and_many_give_the_same_bits();
+    test_the_pair_tiles_are_the_reference_on_either_isa_path();
 
     std::printf("%d/%d checks passed\n", g_tests_run - g_tests_failed, g_tests_run);
     return g_tests_failed == 0 ? 0 : 1;

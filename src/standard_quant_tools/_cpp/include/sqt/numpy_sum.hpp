@@ -32,29 +32,34 @@ namespace numpy_sum {
  *
  * `value_at(i)` supplies the i-th term, so a sum of products or of masked
  * values needs no buffer.
+ *
+ * `V` is the type summed, double unless the caller says otherwise. A type of
+ * several lanes (constructible from -0.0, with + and +=, each lane adding as
+ * a double does) runs the same tree in every lane at once: several sums of
+ * the same length, each in numpy's order.
  */
-template <typename F>
-double pairwise(const F& value_at, std::size_t begin, std::size_t n) {
+template <typename V = double, typename F>
+V pairwise(const F& value_at, std::size_t begin, std::size_t n) {
     if (n < 8) {
-        double res = -0.0;
+        V res = V(-0.0);
         for (std::size_t i = 0; i < n; ++i) res += value_at(begin + i);
         return res;
     }
     if (n <= 128) {
-        double r[8];
+        V r[8];
         for (std::size_t j = 0; j < 8; ++j) r[j] = value_at(begin + j);
         std::size_t i = 8;
         const std::size_t whole = n - (n % 8);
         for (; i < whole; i += 8) {
             for (std::size_t j = 0; j < 8; ++j) r[j] += value_at(begin + i + j);
         }
-        double res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+        V res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
         for (; i < n; ++i) res += value_at(begin + i);
         return res;
     }
     std::size_t half = n / 2;
     half -= half % 8;
-    return pairwise(value_at, begin, half) + pairwise(value_at, begin + half, n - half);
+    return pairwise<V>(value_at, begin, half) + pairwise<V>(value_at, begin + half, n - half);
 }
 
 /**
@@ -76,10 +81,13 @@ double contiguous(const F& value_at, std::size_t n, std::size_t buffer = 8192) {
     return res;
 }
 
-/** A left-to-right sum, numpy's order across the rows of a C-ordered panel. */
-template <typename F>
-double sequential(const F& value_at, std::size_t n) {
-    double res = -0.0;
+/**
+ * A left-to-right sum, numpy's order across the rows of a C-ordered panel.
+ * `V` as for `pairwise`.
+ */
+template <typename V = double, typename F>
+V sequential(const F& value_at, std::size_t n) {
+    V res = V(-0.0);
     for (std::size_t i = 0; i < n; ++i) res += value_at(i);
     return res;
 }

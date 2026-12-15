@@ -192,13 +192,13 @@ are the figures to rely on.
 | Call | Size | Before → after | Change |
 |---|---|---|---|
 | `reality_check`, Hansen SPA (`reality_check_draws`) | 500 candidates × 2,500 days, 2,000 draws | 2,839 → 191 ms (384 ms on one thread) | **15×** (7.4× serial). Same draws, every p-value to the bit |
-| `compute_price_factors`, all six (four rolling kernels) | 500 names × 1,500 bars | 10,606 → 494 ms (1,826 ms on one thread) | **21×** (5.8× serial). Bit-identical |
+| `compute_price_factors`, all six (four rolling kernels) | 500 names × 1,500 bars | 10,606 → 494 ms (1,826 ms on one thread) | **21×** (5.8× serial). Bit-identical. Since then the windows run side by side, four to an AVX2 instruction and sixteen for the 52-week high: 1,450 → 520–610 ms on one thread, 490 → 265 ms on all, still bit-identical |
 | `garch11_fit`: GARCH(1,1) fit | 500 returns | 8.63 → 0.45 ms | **19×**. At 2,520 returns, 5.1× |
 | `risk.garch_volatility` feature | 2,520 bars | 1,228 → 247 ms with the native fit; 164–173 → 91–93 ms more with the residual tests skipped | **about 13×** combined, same output |
 | `forecast_var_series`, filtered historical | 5,000 returns, window 500, refit every 20 | 4,195 → 1,483 ms | **2.8×** |
 | Survival experiment (concordance by merge tree) | 146,800 rows | 20.8 → 3.9 s | **5.3×**. `score_predictions` on 20,000 survival rows: 4,815 → 106 ms |
 | `run_prequential` (information-form RLS) | 146,800 rows | 2,757 → 145 ms | **19×**. Round-off only (6e-12), so its state hash changes |
-| `pairwise_correlation_summary` (the HRP Pearson kernel) | 500 assets × 2,520 days | 4,133 → 41 ms | **100×** |
+| `pairwise_correlation_summary` (the HRP Pearson kernel) | 500 assets × 2,520 days | 4,133 → 41 ms | **100×**. Its pair sums have since moved to 4 × 8 register tiles: the kernel alone 60–104 → 36–39 ms on one thread (2,520 × 1,000: 261–323 → 126–132 ms), the same bits |
 | `risk_parity` (Newton on Spinu's convex form) | 500 assets, factor-model covariance | 4.5 s, not converged after 5,000 iterations → 18 ms in 8 steps | **250×**. On positive correlations it is 14 → 12.7 ms at 500 assets and 1.5–1.9 → 0.43 ms at 100 |
 | Point-in-time fundamental features | 32,951 filings, 500 entities | `revenue_growth_yoy` 21.8 → 0.31 s; `roa_ttm` 9.4 → 0.94 s | **7–70×**, bit-identical |
 | `network.avg_correlation` / `network.mst_degree` | 1,000 names × 2,520 bars | 12.8 → 2.2 s / 16.7 → 3.3 s | **5–6×**. pandas' `nancorr` to the bit, and a compiled Prim |
@@ -798,7 +798,7 @@ size at which each goes parallel is 150,000 ns over the cost of one task:
 | `cross_sectional_correlation`, Spearman | one row of a date | 40 | 3,750 rows | 50,000 rows |
 | `cross_sectional_correlation`, Pearson | one row of a date | 3.0 | 50,000 rows | 50,000 rows |
 | `pearson_correlation`, complete columns: each column's recursion | one value | 3.0 | 50,000 values: 252 rows × 199 columns | 50,000 values |
-| `pearson_correlation`, complete columns: the pair sums | one row of one pair | 0.2 | 750,000 row-pairs: 252 rows × 77 columns | 50,000 row-pairs |
+| `pearson_correlation`, complete columns: the pair sums | one row of one pair | 0.15 (0.2 before the register tiles) | 1,000,000 row-pairs: 252 rows × 89 columns | 50,000 row-pairs |
 | `pearson_correlation`, pairs with a gap | one row of one pair | 3.0 | 50,000 row-pairs: 252 rows × 20 columns | 50,000 row-pairs |
 | `standardize_by_date` | one value (rows × columns) | 4.5 | about 33,300 values | 50,000 values |
 | `rank_by_date` | one value (rows × columns) | 15 | 10,000 values | 50,000 values |

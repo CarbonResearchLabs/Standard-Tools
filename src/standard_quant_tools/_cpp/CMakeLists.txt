@@ -20,6 +20,7 @@ set(SQT_SOURCES
     src/signal_state_machines.cpp
     src/isa_dispatch.cpp
     src/rolling_beta_avx2.cpp
+    src/panel_avx2.cpp
     src/panel_stats.cpp
     src/options.cpp
     src/cusum.cpp
@@ -105,11 +106,18 @@ endif()
 # CPUID check in front of it. Measured on MSVC 19.44, that does not happen;
 # the guarantee is enforced in source rather than left to the optimizer, by
 # marking rolling_beta_reduce_avx2 SQT_NOINLINE. See that file's header.
+#
+# panel_avx2.cpp is the same arrangement for the price-factor windows and
+# the Pearson pair sums. It needs AVX2 and not FMA -- its kernels hold every
+# product and sum to its own rounding -- so GCC and Clang get -mavx2 alone
+# and could not fuse even if contraction were on.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i686|X86|i386)$")
     if(MSVC)
-        set_source_files_properties(src/rolling_beta_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        set_source_files_properties(src/rolling_beta_avx2.cpp src/panel_avx2.cpp
+            PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     else()
         set_source_files_properties(src/rolling_beta_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+        set_source_files_properties(src/panel_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
     endif()
 endif()
 

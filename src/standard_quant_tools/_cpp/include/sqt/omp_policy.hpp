@@ -203,12 +203,13 @@ constexpr serial_cost apply_preprocess{2.2, 0.0};
 // unit rule did, at 50,000 rows.
 constexpr serial_cost cross_section_pearson{3.0, 0.0};
 // correlation.cpp. Units: one value of a complete column's recursion; one
-// row of one complete pair, summed in a vectorized row (0.16-0.23 ns); one
-// row of one pair with a gap, pandas' loop as written (3.0-3.4 ns). The
-// recursion measured 4.3-4.6 ns a value with the serial scan for gaps
-// counted in.
+// row of one complete pair, summed in 4 x 8 register tiles (0.09-0.18 ns at
+// 252 and 504 rows x 100-200 columns, against 0.14-0.24 ns when each row's
+// products went to memory); one row of one pair with a gap, pandas' loop as
+// written (3.0-3.4 ns). The recursion measured 4.3-4.6 ns a value with the
+// serial scan for gaps counted in.
 constexpr serial_cost correlation_columns{3.0, 0.0};
-constexpr serial_cost correlation_pairs{0.2, 0.0};
+constexpr serial_cost correlation_pairs{0.15, 0.0};
 constexpr serial_cost correlation_gapped_pairs{3.0, 0.0};
 constexpr serial_cost cross_section_spearman{40.0, 0.0};
 constexpr serial_cost standardize_by_date{4.5, 0.0};

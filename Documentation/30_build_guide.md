@@ -704,6 +704,7 @@ Standard Tools/
 │           │   ├── backtest.hpp             ← run_strategy / run_strategy_summary / batch_run_strategy kernel API
 │           │   ├── rolling_regression.hpp   ← rolling_beta / rolling_factor_loadings API
 │           │   ├── rolling_beta_avx2.hpp    ← AVX2+FMA rolling_beta reduction kernel API (internal, used only by rolling_regression.cpp)
+│           │   ├── panel_avx2.hpp           ← AVX2 lanes of the price-factor windows and the Pearson pair tiles, the scalar bits (internal)
 │           │   ├── monte_carlo.hpp          ← simulate_forward_paths (moving-block bootstrap) API
 │           │   ├── garch.hpp                ← GARCH(1,1) variance recursion + fused NLL/gradient API
 │           │   ├── panel_stats.hpp          ← Modeling-layer panel statistics API (preprocessing, per-date stats, label weights)
@@ -726,6 +727,7 @@ Standard Tools/
 │           │   ├── backtest.cpp             ← run_strategy / run_strategy_summary / batch_run_strategy (OpenMP across the grid) implementation
 │           │   ├── rolling_regression.cpp   ← incremental rolling beta (+ AVX2 dispatch) / factor loadings implementation
 │           │   ├── rolling_beta_avx2.cpp    ← AVX2+FMA kernel, its own translation unit (compiled with /arch:AVX2 unconditionally)
+│           │   ├── panel_avx2.cpp           ← AVX2 bodies for price_factors.cpp and correlation.cpp, its own translation unit, reached after the CPUID check
 │           │   ├── monte_carlo.cpp          ← moving-block bootstrap, optional OpenMP parallel loop
 │           │   ├── garch.cpp                ← GARCH(1,1) variance recursion + fused NLL/analytic-gradient implementation
 │           │   ├── panel_stats.cpp          ← modeling-layer panel statistics: per-column preprocessing, per-date correlation/standardization, label-overlap weights

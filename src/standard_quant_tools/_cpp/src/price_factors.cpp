@@ -1,9 +1,11 @@
 #include "sqt/fp_contract.hpp"  // first: no contraction in this unit
 #include "sqt/price_factors.hpp"
 
+#include "sqt/isa_dispatch.hpp"
 #include "sqt/numerics.hpp"
 #include "sqt/numpy_sum.hpp"
 #include "sqt/omp_policy.hpp"
+#include "sqt/panel_avx2.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -23,12 +25,16 @@ namespace {
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 // Serial cost of one unit, one row of one window of one ticker, measured
-// through the library on one thread at 1,500 dates x 500 tickers (Intel
-// i7-13620H, MSVC /arch:AVX2): 1.7, 2.6, 2.8 and 1.4 ns.
-constexpr omp_policy::serial_cost kLowVolatilityCost{1.7, 0.0};
-constexpr omp_policy::serial_cost kBetaCost{2.6, 0.0};
-constexpr omp_policy::serial_cost kResidualCost{2.8, 0.0};
-constexpr omp_policy::serial_cost kHighCost{1.4, 0.0};
+// through the library on one thread as the slope of time against units at
+// 400 dates x 1-16 tickers, the default windows (63 for low volatility, 252
+// for the rest), 20 us - 1 ms of work (Intel i7-13620H, MSVC /arch:AVX2,
+// the AVX2 lanes): 0.59-0.72, 0.76-1.07, 0.56-0.89 and 0.15-0.21 ns, the
+// low end taken. One window at a time they measured 1.1-1.8, 2.2-3.9,
+// 2.0-3.7 and 1.1-1.3 ns.
+constexpr omp_policy::serial_cost kLowVolatilityCost{0.6, 0.0};
+constexpr omp_policy::serial_cost kBetaCost{0.8, 0.0};
+constexpr omp_policy::serial_cost kResidualCost{0.6, 0.0};
+constexpr omp_policy::serial_cost kHighCost{0.15, 0.0};
 
 #ifdef _OPENMP
 inline int thread_budget() {
@@ -118,10 +124,10 @@ void pair_columns(const double* y, const double* x, std::size_t T, double* xs,
 }
 
 // _beta_parts over rows s .. s + window - 1: sxy / sxx about the pair
-// means, NaN unless there are 3 pairs and sxx > 0. Every sum is pairwise,
-// numpy's order down a contiguous window.
-double window_beta(const double* xs, const double* ys, const std::uint64_t* keep,
-                   std::size_t s, std::size_t window, std::uint64_t n) {
+// means. Every sum is pairwise, numpy's order down a contiguous window.
+void window_beta_sums(const double* xs, const double* ys, const std::uint64_t* keep,
+                      std::size_t s, std::size_t window, std::uint64_t n, double& sxx,
+                      double& sxy) {
     const double count = static_cast<double>(n);
     const double* wx = xs + s;
     const double* wy = ys + s;
@@ -130,21 +136,64 @@ double window_beta(const double* xs, const double* ys, const std::uint64_t* keep
                       count;
     const double my = numpy_sum::pairwise([&](std::size_t i) { return wy[i]; }, 0, window) /
                       count;
-    const double sxx = numpy_sum::pairwise(
+    sxx = numpy_sum::pairwise(
         [&](std::size_t i) {
             const double dx = masked(wx[i] - mx, wk[i]);
             return dx * dx;
         },
         0, window);
-    const double sxy = numpy_sum::pairwise(
+    sxy = numpy_sum::pairwise(
         [&](std::size_t i) {
             const double dx = masked(wx[i] - mx, wk[i]);
             const double dy = masked(wy[i] - my, wk[i]);
             return dx * dy;
         },
         0, window);
+}
+
+// The beta from its sums: NaN unless there are 3 pairs and sxx > 0.
+double beta_of(double sxx, double sxy, std::uint64_t n) {
     const double beta = sxy / sxx;
     return (n >= 3 && sxx > 0.0) ? beta : kNaN;
+}
+
+// Windows taken four at a time on the AVX2 path (panel_avx2.hpp), one per
+// lane; the windows left over, and every window without AVX2, run the
+// scalar code, which gives the same bits.
+constexpr std::size_t kLanes = 4;
+
+// The pair counts of windows s .. s + kLanes - 1, and the same as doubles.
+void lane_counts(const std::uint64_t* count, std::size_t s, std::size_t window,
+                 std::uint64_t* n, double* n_double) {
+    for (std::size_t l = 0; l < kLanes; ++l) {
+        n[l] = count[s + l + window] - count[s + l];
+        n_double[l] = static_cast<double>(n[l]);
+    }
+}
+
+// Windows of the 52-week high run side by side, each its own running
+// product and peak: kHighLanes independent multiply chains instead of one,
+// on AVX2 (high_lanes_avx2) or in plain code the compiler vectorizes.
+constexpr std::size_t kHighLanes = 16;
+
+void high_lanes(const double* growth, std::size_t window, double* price, double* peak) {
+    for (std::size_t l = 0; l < kHighLanes; ++l) {
+        price[l] = growth[l];
+        peak[l] = price[l];
+    }
+    for (std::size_t i = 1; i < window; ++i) {
+        const double* g = growth + i;
+        for (std::size_t l = 0; l < kHighLanes; ++l) {
+            price[l] *= g[l];
+            peak[l] = std::max(peak[l], price[l]);
+        }
+    }
+}
+
+// The proximity from a window's last price and its peak.
+double high_proximity(double price, double peak, std::uint64_t n, std::size_t need) {
+    const double ratio = price / peak;
+    return (n >= need && peak > 0.0) ? ratio : kNaN;
 }
 
 }  // namespace
@@ -154,6 +203,12 @@ void rolling_low_volatility(const double* returns, std::size_t T, std::size_t N,
                             double* out) {
     if (window == 0 || N == 0) return;
     const std::size_t windows = T >= window ? T - window + 1 : 0;
+    const bool lanes = detect_isa_features().avx2;
+    // sd -> the factor, NaN under `need` returns.
+    const auto value = [&](double ss, std::uint64_t n) {
+        const double sd = std::sqrt(ss / static_cast<double>(static_cast<long long>(n) - 1));
+        return n >= need ? (-sd) * annualize : kNaN;
+    };
     each_ticker(N, windows * window, kLowVolatilityCost, T, 2 * T + 1,
                 [&](std::size_t j, double* clean, std::uint64_t* words) {
         const double* y = returns + j * T;
@@ -168,7 +223,18 @@ void rolling_low_volatility(const double* returns, std::size_t T, std::size_t N,
             count[i + 1] = count[i] + static_cast<std::uint64_t>(present);
         }
         fill_nan_head(col, T, window);
-        for (std::size_t s = 0; s < windows; ++s) {
+        std::size_t s = 0;
+        if (lanes) {
+            for (; s + kLanes <= windows; s += kLanes) {
+                std::uint64_t n[kLanes];
+                double n_double[kLanes], ss[kLanes];
+                lane_counts(count, s, window, n, n_double);
+                low_volatility_quad_avx2(clean + s, keep + s, window, n_double, ss);
+                for (std::size_t l = 0; l < kLanes; ++l)
+                    col[s + l + window - 1] = value(ss[l], n[l]);
+            }
+        }
+        for (; s < windows; ++s) {
             const std::uint64_t n = count[s + window] - count[s];
             const double* w = clean + s;
             const std::uint64_t* k = keep + s;
@@ -181,9 +247,7 @@ void rolling_low_volatility(const double* returns, std::size_t T, std::size_t N,
                     return dev * dev;
                 },
                 0, window);
-            const double sd = std::sqrt(
-                ss / static_cast<double>(static_cast<long long>(n) - 1));
-            col[s + window - 1] = n >= need ? (-sd) * annualize : kNaN;
+            col[s + window - 1] = value(ss, n);
         }
     });
 }
@@ -192,6 +256,7 @@ void rolling_low_beta(const double* returns, const double* market, std::size_t T
                       std::size_t N, std::size_t window, std::size_t need, double* out) {
     if (window == 0 || N == 0) return;
     const std::size_t windows = T >= window ? T - window + 1 : 0;
+    const bool lanes = detect_isa_features().avx2;
     each_ticker(N, windows * window, kBetaCost, 2 * T, 2 * T + 1,
                 [&](std::size_t j, double* doubles, std::uint64_t* words) {
         double* xs = doubles;
@@ -201,9 +266,24 @@ void rolling_low_beta(const double* returns, const double* market, std::size_t T
         pair_columns(returns + j * T, market, T, xs, ys, keep, count);
         double* col = out + j * T;
         fill_nan_head(col, T, window);
-        for (std::size_t s = 0; s < windows; ++s) {
+        std::size_t s = 0;
+        if (lanes) {
+            for (; s + kLanes <= windows; s += kLanes) {
+                std::uint64_t n[kLanes];
+                double n_double[kLanes], sxx[kLanes], sxy[kLanes];
+                lane_counts(count, s, window, n, n_double);
+                beta_quad_avx2(xs + s, ys + s, keep + s, window, n_double, sxx, sxy);
+                for (std::size_t l = 0; l < kLanes; ++l) {
+                    const double beta = beta_of(sxx[l], sxy[l], n[l]);
+                    col[s + l + window - 1] = n[l] >= need ? -beta : kNaN;
+                }
+            }
+        }
+        for (; s < windows; ++s) {
             const std::uint64_t n = count[s + window] - count[s];
-            const double beta = window_beta(xs, ys, keep, s, window, n);
+            double sxx, sxy;
+            window_beta_sums(xs, ys, keep, s, window, n, sxx, sxy);
+            const double beta = beta_of(sxx, sxy, n);
             col[s + window - 1] = n >= need ? -beta : kNaN;
         }
     });
@@ -217,7 +297,18 @@ void rolling_residual_momentum(const double* returns, const double* market,
     if (window == 0 || N == 0) return;
     if (formation > window) formation = window;
     const std::size_t windows = T >= window ? T - window + 1 : 0;
-    each_ticker(N, windows * (window + formation), kResidualCost, 3 * T, 2 * T + 1,
+    const bool lanes = detect_isa_features().avx2;
+    // The score from a window's beta and its formation sums.
+    const auto value = [&](double beta, double total, double ss, std::uint64_t n,
+                           std::uint64_t nf) {
+        const double sd = std::sqrt(ss / static_cast<double>(static_cast<long long>(nf) - 1));
+        const double score = total / sd;
+        const bool ok =
+            n >= need_fit && nf >= need_form && numerics::is_finite(beta) && sd > 0.0;
+        return ok ? score : kNaN;
+    };
+    // u holds kLanes residuals a row on the AVX2 path, one on the scalar.
+    each_ticker(N, windows * (window + formation), kResidualCost, (2 + kLanes) * T, 2 * T + 1,
                 [&](std::size_t j, double* doubles, std::uint64_t* words) {
         const double* y = returns + j * T;
         double* xs = doubles;
@@ -228,10 +319,28 @@ void rolling_residual_momentum(const double* returns, const double* market,
         pair_columns(y, market, T, xs, ys, keep, count);
         double* col = out + j * T;
         fill_nan_head(col, T, window);
-        for (std::size_t s = 0; s < windows; ++s) {
+        std::size_t s = 0;
+        if (lanes) {
+            for (; s + kLanes <= windows; s += kLanes) {
+                std::uint64_t n[kLanes], nf[kLanes];
+                double n_double[kLanes], nf_double[kLanes], sxx[kLanes], sxy[kLanes];
+                double beta[kLanes], total[kLanes], ss[kLanes];
+                lane_counts(count, s, window, n, n_double);
+                lane_counts(count, s, formation, nf, nf_double);
+                beta_quad_avx2(xs + s, ys + s, keep + s, window, n_double, sxx, sxy);
+                for (std::size_t l = 0; l < kLanes; ++l) beta[l] = beta_of(sxx[l], sxy[l], n[l]);
+                residual_quad_avx2(y + s, market + s, keep + s, formation, beta, nf_double,
+                                   sequential_formation, u, total, ss);
+                for (std::size_t l = 0; l < kLanes; ++l)
+                    col[s + l + window - 1] = value(beta[l], total[l], ss[l], n[l], nf[l]);
+            }
+        }
+        for (; s < windows; ++s) {
             const std::uint64_t n = count[s + window] - count[s];
             const std::uint64_t nf = count[s + formation] - count[s];
-            const double beta = window_beta(xs, ys, keep, s, window, n);
+            double sxx, sxy;
+            window_beta_sums(xs, ys, keep, s, window, n, sxx, sxy);
+            const double beta = beta_of(sxx, sxy, n);
             // u = y - beta * m on the formation rows, +0.0 where a pair is
             // missing; computed from the raw values, as numpy did.
             for (std::size_t i = 0; i < formation; ++i)
@@ -249,12 +358,7 @@ void rolling_residual_momentum(const double* returns, const double* market,
             const double ss = sequential_formation
                                   ? numpy_sum::sequential(dev_sq, formation)
                                   : numpy_sum::pairwise(dev_sq, 0, formation);
-            const double sd =
-                std::sqrt(ss / static_cast<double>(static_cast<long long>(nf) - 1));
-            const double score = total / sd;
-            const bool ok = n >= need_fit && nf >= need_form &&
-                            numerics::is_finite(beta) && sd > 0.0;
-            col[s + window - 1] = ok ? score : kNaN;
+            col[s + window - 1] = value(beta, total, ss, n, nf);
         }
     });
 }
@@ -263,6 +367,7 @@ void rolling_high_52w_proximity(const double* returns, std::size_t T, std::size_
                                 std::size_t window, std::size_t need, double* out) {
     if (window == 0 || N == 0) return;
     const std::size_t windows = T >= window ? T - window + 1 : 0;
+    const bool avx2 = detect_isa_features().avx2;
     each_ticker(N, windows * window, kHighCost, T, T + 1,
                 [&](std::size_t j, double* growth, std::uint64_t* count) {
         const double* y = returns + j * T;
@@ -284,7 +389,22 @@ void rolling_high_52w_proximity(const double* returns, std::size_t T, std::size_
             count[i + 1] = count[i] + static_cast<std::uint64_t>(present);
         }
         fill_nan_head(col, T, window);
-        for (std::size_t s = 0; s < windows; ++s) {
+        // std::max(peak, price) keeps peak on a tie and when price is NaN
+        // (inf * 0 after a -100% return); peak itself is never NaN. Each
+        // lane is that chain, so vectorized or not the bits are the same.
+        std::size_t s = 0;
+        for (; s + kHighLanes <= windows; s += kHighLanes) {
+            double price[kHighLanes], peak[kHighLanes];
+            if (avx2)
+                high_lanes_avx2(growth + s, window, price, peak);
+            else
+                high_lanes(growth + s, window, price, peak);
+            for (std::size_t l = 0; l < kHighLanes; ++l) {
+                const std::uint64_t n = count[s + l + window] - count[s + l];
+                col[s + l + window - 1] = high_proximity(price[l], peak[l], n, need);
+            }
+        }
+        for (; s < windows; ++s) {
             const double* g = growth + s;
             double price = g[0];
             double peak = price;
@@ -293,8 +413,7 @@ void rolling_high_52w_proximity(const double* returns, std::size_t T, std::size_
                 peak = std::max(peak, price);
             }
             const std::uint64_t n = count[s + window] - count[s];
-            const double ratio = price / peak;
-            col[s + window - 1] = (n >= need && peak > 0.0) ? ratio : kNaN;
+            col[s + window - 1] = high_proximity(price, peak, n, need);
         }
     });
 }

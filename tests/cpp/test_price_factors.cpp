@@ -4,16 +4,25 @@
  * The Python-side tests hold every kernel to equity.price_factors' numpy
  * windows bit for bit on random panels with gaps. Asserted here: the head
  * of NaN before the first full window, the coverage rule, values with a
- * known answer (an exact beta, a new high, a constant series), and that a
- * ticker's column does not depend on the others.
+ * known answer (an exact beta, a new high, a constant series), that a
+ * ticker's column does not depend on the others, and that the windows run
+ * side by side (four to an AVX2 instruction, sixteen for the 52-week high)
+ * give the bits of the one-window-at-a-time code, for every length of
+ * window the pairwise sum treats differently and every count of windows
+ * either side of a whole group.
  *
  * Run directly: build\tests\cpp\test_price_factors.exe, or via CTest.
  */
 
 #include "sqt/price_factors.hpp"
 
+#include "sqt/isa_dispatch.hpp"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <random>
 #include <vector>
 
 static int g_tests_run = 0;
@@ -38,6 +47,52 @@ std::vector<double> market_series(std::size_t T) {
 }
 
 bool close(double a, double b, double tol) { return std::fabs(a - b) <= tol; }
+
+bool same_bits(const std::vector<double>& a, const std::vector<double>& b) {
+    return a.size() == b.size() &&
+           std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
+}
+
+// Three tickers of noise with gaps, a late listing, a -100% day after two
+// returns that overflow the running price, and a sign change of zero.
+std::vector<double> gappy_panel(std::size_t T, unsigned seed) {
+    std::mt19937_64 rng(seed);
+    std::normal_distribution<double> normal(0.0004, 0.02);
+    std::vector<double> r(3 * T);
+    for (double& v : r) v = (rng() % 9 == 0) ? kNaN : normal(rng);
+    for (std::size_t t = 0; t < T / 3; ++t) r[t] = kNaN;
+    if (T > 12) {
+        r[T + 3] = 1e200;
+        r[T + 5] = 1e200;
+        r[T + 9] = -1.0;
+        r[2 * T + 4] = -0.0;
+    }
+    return r;
+}
+
+// The 52-week high one window at a time, as the kernel computed it before
+// its windows ran side by side.
+std::vector<double> high_reference(const std::vector<double>& r, std::size_t T,
+                                   std::size_t N, std::size_t window, std::size_t need) {
+    std::vector<double> out(T * N, kNaN);
+    for (std::size_t j = 0; j < N; ++j) {
+        const double* y = r.data() + j * T;
+        for (std::size_t end = window - 1; end < T; ++end) {
+            const std::size_t s = end + 1 - window;
+            std::size_t n = 0;
+            double price = 0.0, peak = 0.0;
+            for (std::size_t i = 0; i < window; ++i) {
+                const bool present = !std::isnan(y[s + i]);
+                n += present ? 1 : 0;
+                const double g = present ? 1.0 + y[s + i] : 1.0;
+                price = i == 0 ? g : price * g;
+                peak = i == 0 ? price : std::max(peak, price);
+            }
+            out[j * T + end] = (n >= need && peak > 0.0) ? price / peak : kNaN;
+        }
+    }
+    return out;
+}
 
 }  // namespace
 
@@ -127,11 +182,70 @@ static void test_high_52w() {
     expect(std::isnan(out[T - 1]), "no returns at all is NaN");
 }
 
+// Each kernel once with the CPU's own instruction set and once forced onto
+// the scalar code: the same bits. Windows of 1, under 8, 8, a pairwise leaf
+// of 64 and of 128, a split at 129 and 252; for each, history lengths that
+// leave 1 to 21 windows, so a group of four or sixteen is whole, partial or
+// absent.
+static void test_windows_side_by_side_are_the_one_at_a_time_bits() {
+    std::printf("test_windows_side_by_side_are_the_one_at_a_time_bits\n");
+    const std::size_t windows[] = {1, 5, 8, 64, 128, 129, 252};
+    bool low_vol = true, beta = true, resid = true, high = true;
+    unsigned seed = 1;
+    for (const std::size_t window : windows) {
+        for (std::size_t extra = 1; extra <= 21; extra += 4) {
+            const std::size_t T = window - 1 + extra, N = 3;
+            const std::vector<double> r = gappy_panel(T, seed++);
+            const std::vector<double> m = market_series(T);
+            const std::size_t formation = window > 21 ? window - 21 : window;
+            const std::size_t need = std::max<std::size_t>(2, window * 3 / 4);
+            std::vector<double> lanes(T * N), scalar(T * N);
+            for (int pass = 0; pass < 2; ++pass) {
+                if (pass == 1) sqt::force_isa_features_for_testing({false, false});
+                std::vector<double>& out = pass == 0 ? lanes : scalar;
+                std::vector<double> v(T * N), b(T * N), seq(T * N), pw(T * N);
+                sqt::rolling_low_volatility(r.data(), T, N, window, need, 15.9, v.data());
+                sqt::rolling_low_beta(r.data(), m.data(), T, N, window, 3, b.data());
+                sqt::rolling_residual_momentum(r.data(), m.data(), T, N, window, formation, 3,
+                                               2, true, seq.data());
+                sqt::rolling_residual_momentum(r.data(), m.data(), T, N, window, formation, 3,
+                                               2, false, pw.data());
+                out = v;
+                out.insert(out.end(), b.begin(), b.end());
+                out.insert(out.end(), seq.begin(), seq.end());
+                out.insert(out.end(), pw.begin(), pw.end());
+            }
+            const std::vector<double> want = high_reference(r, T, N, window, need);
+            std::vector<double> h(T * N);
+            sqt::rolling_high_52w_proximity(r.data(), T, N, window, need, h.data());
+            high = high && same_bits(h, want);  // still forced onto the scalar code
+            sqt::reset_isa_features_override_for_testing();
+            sqt::rolling_high_52w_proximity(r.data(), T, N, window, need, h.data());
+            high = high && same_bits(h, want);
+            const std::size_t part = T * N;
+            const auto slice = [&](const std::vector<double>& x, std::size_t k) {
+                return std::vector<double>(x.begin() + static_cast<std::ptrdiff_t>(k * part),
+                                           x.begin() + static_cast<std::ptrdiff_t>((k + 1) * part));
+            };
+            low_vol = low_vol && same_bits(slice(lanes, 0), slice(scalar, 0));
+            beta = beta && same_bits(slice(lanes, 1), slice(scalar, 1));
+            resid = resid && same_bits(slice(lanes, 2), slice(scalar, 2)) &&
+                    same_bits(slice(lanes, 3), slice(scalar, 3));
+        }
+    }
+    expect(low_vol, "low volatility: four windows at once are the scalar bits");
+    expect(beta, "low beta: four windows at once are the scalar bits");
+    expect(resid, "residual momentum, both orders: four windows at once are the scalar bits");
+    expect(high, "52-week high: sixteen windows at once, on either path, are the one-window "
+                 "loop's bits");
+}
+
 int main() {
     test_low_volatility();
     test_low_beta_exact();
     test_residual_momentum();
     test_high_52w();
+    test_windows_side_by_side_are_the_one_at_a_time_bits();
     std::printf("\n%d tests, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;
 }

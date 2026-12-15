@@ -13,6 +13,16 @@
     1,884 series it never ended less likely than SciPy's fit. Where they
     differ, SciPy had stopped early, and the native fit is 0.9 to 35 nats
     more likely.
+- **The price-factor windows and the Pearson pair sums run side by side.**
+  Every window of a price factor has the same length, so its pairwise sum
+  has the same tree: with AVX2, four windows run at once, one per lane, and
+  the 52-week high runs sixteen running products at once. The Pearson
+  kernel keeps 4 × 8 pair sums in registers over chunks of rows. Each lane
+  does its own sum's operations in the same order, so the output is the
+  same to the bit, with or without AVX2. `compute_price_factors` at 500
+  names × 1,500 bars is 2.4–2.8× faster on one thread (1,450 → 520–610 ms)
+  and 1.8× on all threads; the four kernels alone 4.4–10×. The correlation
+  matrix at 2,520 days × 500–1,000 assets is 1.7–2.5× faster on one thread.
 - **`libm_exp`: the C library's exp, elementwise.** This is the function
   `math.exp` calls, so the delta-hedge simulation compounds its paths with
   the same bits on every machine, where `np.exp` would differ on AVX-512

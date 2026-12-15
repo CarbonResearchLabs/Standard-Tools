@@ -23,6 +23,14 @@ namespace sqt {
  * row (`sequential_formation`) unless there is a single ticker, when they
  * are contiguous too. So every double is the numpy loop's to the bit.
  *
+ * WINDOWS SIDE BY SIDE. Every window has the same length, so every
+ * window's pairwise sum has the same tree; with AVX2 (panel_avx2.hpp) four
+ * adjacent windows run at once, one per lane, each lane doing its own
+ * window's operations in the scalar order, and the 52-week high runs sixteen
+ * running products at once. The lanes change how many windows advance per
+ * instruction, not any operation inside one, so the bits are the same with
+ * or without AVX2.
+ *
  * Layout: `returns` is column-major (ticker j's series at returns + j * T),
  * `market` has T values, and `out` is column-major like `returns`. NaN is
  * missing; the caller has refused infinite values.
