@@ -1,18 +1,31 @@
 # Changelog
 
-## The reality check, the price factors, the GARCH fit and the delta-hedge simulation's exp run natively, and a profiled pass makes the slowest research paths 3–250× faster
+## A second profiled pass over the native kernels: rolling factor loadings 10–13×, Monte Carlo paths 3×, rolling Hurst 3–5×, panel transforms 2–7×, every output unchanged to the bit
 
-- **Three new native kernels.**
-  - `reality_check_draws`: the Hansen SPA and White bootstraps. 15× on 500
-    candidates × 2,500 days with 2,000 draws (7.4× on one thread). The same
-    draws, so every p-value is unchanged to the bit.
-  - Four rolling price-factor kernels for `compute_price_factors`: 21× on
-    500 names × 1,500 bars, bit-identical.
-  - `garch11_fit`: a port of SciPy's L-BFGS-B from the same three starts,
-    then Newton steps with the exact Hessian. It is 5–19× faster, and across
-    1,884 series it never ended less likely than SciPy's fit. Where they
-    differ, SciPy had stopped early, and the native fit is 0.9 to 35 nats
-    more likely.
+Each change below gives the previous build's output to the bit, checked old
+against new on random inputs with NaN, ties and both zeros, at one thread and
+at the default thread count. The parallel thresholds of every kernel that
+changed were measured again.
+
+- **Rolling factor loadings solve their windows in parallel with a fused
+  QR.** Up to seven factors, each window's least squares runs a fixed-size
+  QR whose column sums share one pass over the rows, each in its own
+  unchanged order: about 2× on one thread and 10–13× on the default threads
+  at 2,520 bars.
+- **Monte Carlo paths seed only the generator words their draws read.**
+  Every path reseeds a 64-bit Mersenne Twister, and seeding all 312 words
+  cost more than a 21-day path's draws. The generator now seeds lazily,
+  four paths at a time, with the same stream: terminal simulation about 3×
+  faster on one thread at 252 days and 8× at 21 days.
+- **American binomial levels vectorize.** A level reads one buffer and
+  writes another, front to back: 2.8–3.8× at 200–5,000 steps.
+- **The GARCH fit runs its three starts on separate threads** from 264
+  returns: 1.5–2.4× on the fit, the same fit at any thread count.
+- **Parameter-grid backtests share their per-bar returns.** Every test reads
+  one set of price returns, divides for the drawdown only at a new trough
+  and sums its variance alongside a second test: 1.4–1.6× on one thread.
+- **The stochastic oscillator uses block extremes** instead of two deques:
+  2.4–3.9× alone, 1.5× on the five-indicator panel.
 - **The price-factor windows and the Pearson pair sums run side by side.**
   Every window of a price factor has the same length, so its pairwise sum
   has the same tree: with AVX2, four windows run at once, one per lane, and
@@ -23,15 +36,6 @@
   names × 1,500 bars is 2.4–2.8× faster on one thread (1,450 → 520–610 ms)
   and 1.8× on all threads; the four kernels alone 4.4–10×. The correlation
   matrix at 2,520 days × 500–1,000 assets is 1.7–2.5× faster on one thread.
-- **`libm_exp`: the C library's exp, elementwise.** This is the function
-  `math.exp` calls, so the delta-hedge simulation compounds its paths with
-  the same bits on every machine, where `np.exp` would differ on AVX-512
-  CPUs. 2.5× at 5,000 paths × 252 hedges, and identical output.
-- **The GARCH volatility feature skips what it never reads.**
-  `garch_volatility_forecast(residual_diagnostics=False)` leaves out the
-  residual tests, and the rolling GARCH filter asks for that. The feature
-  now takes half the time, with the same output: about 13× with the native
-  fit.
 - **Rolling Hurst and Engle-Granger, faster with the same bits.**
   `rolling_hurst` sets up each call's box sizes once and computes four
   adjacent windows together: 2.8–4.6× on one thread. The Engle-Granger lag
@@ -49,6 +53,42 @@
 - **`detect_regimes`' EM loop is one native call.** `regime_em` replaces
   the per-step `regime_em_step` binding and calls numpy's `exp` itself, so
   the bits are numpy's: 2.2× at 250 returns, about 1.2× at 2,000.
+- **Three panel kernels skip work that never changed the answer.** Every
+  output is the previous build's to the bit.
+  - `label_uniqueness` finds each label's last bar by stepping forward
+    from the previous label's, not by two binary searches of the whole
+    date axis: 4.4× on one thread at 2,520 dates × 500 names.
+  - `permutation_null_ic` computes the rejection threshold only for a draw
+    it could reject, and the target's half of each correlation once per
+    date rather than once per draw: 2× at 252 × 500 with 200 draws.
+  - The rankings radix-sort a cross-section of 256 values or more:
+    `rank_by_date` and the Spearman IC 1.9–2.7× on one thread, and a
+    pooled rank IC of 2,000,000 rows 3.3× on one thread.
+  - `label_uniqueness` and `permutation_null_ic` now go parallel from
+    50,000 rows (and row-draws), where they went at about 5,400 and 25,000.
+
+## The reality check, the price factors, the GARCH fit and the delta-hedge simulation's exp run natively, and a profiled pass makes the slowest research paths 3–250× faster
+
+- **Three new native kernels.**
+  - `reality_check_draws`: the Hansen SPA and White bootstraps. 15× on 500
+    candidates × 2,500 days with 2,000 draws (7.4× on one thread). The same
+    draws, so every p-value is unchanged to the bit.
+  - Four rolling price-factor kernels for `compute_price_factors`: 21× on
+    500 names × 1,500 bars, bit-identical.
+  - `garch11_fit`: a port of SciPy's L-BFGS-B from the same three starts,
+    then Newton steps with the exact Hessian. It is 5–19× faster, and across
+    1,884 series it never ended less likely than SciPy's fit. Where they
+    differ, SciPy had stopped early, and the native fit is 0.9 to 35 nats
+    more likely.
+- **`libm_exp`: the C library's exp, elementwise.** This is the function
+  `math.exp` calls, so the delta-hedge simulation compounds its paths with
+  the same bits on every machine, where `np.exp` would differ on AVX-512
+  CPUs. 2.5× at 5,000 paths × 252 hedges, and identical output.
+- **The GARCH volatility feature skips what it never reads.**
+  `garch_volatility_forecast(residual_diagnostics=False)` leaves out the
+  residual tests, and the rolling GARCH filter asks for that. The feature
+  now takes half the time, with the same output: about 13× with the native
+  fit.
 - **Existing kernels reach more callers.**
   - `pairwise_correlation_summary` and the network features use the HRP
     Pearson kernel (100× at 500 assets).
@@ -69,19 +109,6 @@
     block bootstrap, the futures hedge backtest, the audit hashing fast
     paths and the data-quality checks.
   - Hashes are byte-identical wherever the arithmetic is.
-- **Three panel kernels skip work that never changed the answer.** Every
-  output is the previous build's to the bit.
-  - `label_uniqueness` finds each label's last bar by stepping forward
-    from the previous label's, not by two binary searches of the whole
-    date axis: 4.4× on one thread at 2,520 dates × 500 names.
-  - `permutation_null_ic` computes the rejection threshold only for a draw
-    it could reject, and the target's half of each correlation once per
-    date rather than once per draw: 2× at 252 × 500 with 200 draws.
-  - The rankings radix-sort a cross-section of 256 values or more:
-    `rank_by_date` and the Spearman IC 1.9–2.7× on one thread, and a
-    pooled rank IC of 2,000,000 rows 3.3× on one thread.
-  - `label_uniqueness` and `permutation_null_ic` now go parallel from
-    50,000 rows (and row-draws), where they went at about 5,400 and 25,000.
 - **The Donchian and VWAP state machines are branch-free.** They no longer
   call into the C runtime per bar. At 200,000 bars they tie numba, and the
   VWAP loop beats it. At grid sizes they are still half numba's speed, so

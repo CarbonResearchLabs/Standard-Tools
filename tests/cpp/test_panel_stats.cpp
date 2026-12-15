@@ -576,7 +576,9 @@ static void test_rank_matches_a_comparison_sort_across_segment_sizes() {
             }
             const std::vector<long long> codes(n, 0);
             std::vector<double> got(n, -1.0);
-            expect(sqt::rank_by_date(values.data(), n, 1, codes.data(), 1, got.data()),
+            const sqt::PanelLayout column = sqt::PanelLayout::row_major(1);
+            expect(sqt::rank_by_date(values.data(), n, 1, column, codes.data(), 1, got.data(),
+                                     column),
                    "rank_by_date success");
             std::vector<double> present;
             for (double x : values)

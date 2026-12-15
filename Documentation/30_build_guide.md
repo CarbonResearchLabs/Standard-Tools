@@ -766,6 +766,7 @@ Standard Tools/
     └── cpp/
         ├── CMakeLists.txt                   ← C++ test build rules
         ├── test_hurst.cpp                   ← 26 C++ unit tests (no framework needed)
+        ├── test_hurst_portable_quad.cpp     ← the same tests against the four-plain-doubles window path built on non-x86 targets
         ├── test_indicators.cpp              ← 49 C++ unit tests (incl. Bollinger vs. an independent brute-force reference, and the NaN-bar regressions)
         ├── test_cointegration.cpp           ← 40 C++ unit tests (incl. Kalman 1-state/2-state, batch_engle_granger vs. serial, nested-RSS vs. per-prefix lstsq)
         ├── test_backtest.cpp                ← 34 C++ unit tests (incl. run_strategy_summary/batch OpenMP reproducibility, ref_prices fill model, crossover grid)
@@ -780,6 +781,9 @@ Standard Tools/
         ├── test_correlation.cpp             ← Pearson correlation matrix
         ├── test_order_events.cpp            ← queue ahead and order lifetimes
         ├── test_regimes.cpp                 ← regime EM step
+        ├── test_garch_fit.cpp               ← the native GARCH(1,1) fit, its starts on any thread count
+        ├── test_reality_check.cpp           ← the reality check's bootstrap draws
+        ├── test_price_factors.cpp           ← the rolling price factors, AVX2 against the scalar path
         ├── fuzz_cointegration.cpp           ← randomized-input harness: the largest assertion count of any binary here, and finite inputs only — the NaN/Inf contract is covered on the Python side
         ├── bench_hurst.cpp                  ← Hurst timing benchmark (run manually)
         └── bench_backtest.cpp               ← Backtest kernel timing benchmark (run manually)
