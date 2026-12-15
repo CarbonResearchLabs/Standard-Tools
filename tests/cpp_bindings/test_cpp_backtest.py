@@ -415,6 +415,53 @@ class TestCppBatchRunStrategy:
             ), f"row {i}"
 
     @requires_cpp
+    @pytest.mark.parametrize("num_tests", [1, 2, 3, 4, 7])
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {},
+            {"ref_prices": "refs"},
+            {"cash_rate": 0.03, "financing_rate": 0.06, "borrow_fee_bps": 50.0},
+            {"ref_prices": "refs", "cash_rate": 0.03, "risk_free_rate": 0.02},
+        ],
+    )
+    def test_each_row_is_the_bits_of_its_test_alone(self, num_tests, extra):
+        """The batch runs tests two at a time, the last alone when the count
+        is odd; every row must be the bits of a batch of that one test."""
+        rng = np.random.default_rng(num_tests)
+        n = 257
+        prices = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.02, n)))
+        refs = prices * np.exp(rng.normal(0.0, 0.005, n))
+        kwargs = {k: (refs if v == "refs" else v) for k, v in extra.items()}
+        sig_mat = rng.choice([-1.0, 0.0, 0.5, 1.0, 2.0], size=(num_tests, n))
+
+        batch = _cpp.batch_run_strategy(prices, sig_mat, **kwargs)
+        for t in range(num_tests):
+            alone = _cpp.batch_run_strategy(prices, sig_mat[t : t + 1], **kwargs)
+            assert batch[t].tobytes() == alone[0].tobytes(), f"row {t}"
+
+    @requires_cpp
+    @pytest.mark.parametrize("num_combos", [1, 2, 3, 5])
+    def test_crossover_rows_are_the_bits_of_their_signals(self, num_combos):
+        """The fused grid pairs its combinations the same way; each row must
+        be the bits of its materialized signal run alone."""
+        rng = np.random.default_rng(num_combos)
+        n = 300
+        prices = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.02, n)))
+        windows = [2, 5, 10, 30]
+        indicators = np.full((len(windows), n), np.nan)
+        for r, w in enumerate(windows):
+            c = np.cumsum(np.insert(prices, 0, 0.0))
+            indicators[r, w - 1 :] = (c[w:] - c[:-w]) / w
+        pairs = rng.integers(0, len(windows), size=(num_combos, 2)).astype(np.int64)
+
+        grid = _cpp.batch_backtest_crossover(prices, indicators, pairs)
+        for c, (fast, slow) in enumerate(pairs):
+            signal = (indicators[fast] > indicators[slow]).astype(np.float64)
+            alone = _cpp.batch_run_strategy(prices, signal[None, :])
+            assert grid[c].tobytes() == alone[0].tobytes(), f"combination {c}"
+
+    @requires_cpp
     def test_different_signals_produce_different_results(self):
         n = 120
         prices = np.linspace(100.0, 115.0, n)

@@ -929,6 +929,148 @@ static void test_crossover_rejects_out_of_range_pair_index() {
     }
 }
 
+// ── Tests run in pairs, and the drawdown's quotient ──────────────────────────
+//
+// The batch kernels run the variance pass of two tests in one walk over the
+// bars, the last test alone when the count is odd, and both read the price
+// quotients and excess rates formed once per call. Every test must still be
+// the bits run_strategy_summary gives it alone, whatever its position in a
+// pair, under every fill and financing specialization.
+
+static void test_batch_pairs_match_the_single_test_path() {
+    std::uint64_t state = 9001;
+    for (const std::size_t n : {std::size_t{1}, std::size_t{2}, std::size_t{3},
+                                std::size_t{64}}) {
+        std::vector<double> prices(n), refs(n), cash(n), debit(n), borrow(n), bench(n);
+        double p = 100.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            p *= 1.0 + pseudo_random(state) * 0.05;
+            prices[i] = p;
+            refs[i]   = p * (1.0 + pseudo_random(state) * 0.01);
+            cash[i]   = 1e-4 * std::abs(pseudo_random(state));
+            debit[i]  = 2e-4 * std::abs(pseudo_random(state));
+            borrow[i] = 1e-4 * std::abs(pseudo_random(state));
+            bench[i]  = 1e-4 * pseudo_random(state);
+        }
+        sqt::StrategyFinancing none;
+        sqt::StrategyFinancing scalars;
+        scalars.cash_rate      = 0.03;
+        scalars.financing_rate = 0.06;
+        scalars.borrow_fee_bps = 50.0;
+        sqt::StrategyFinancing arrays;
+        arrays.cash_per_bar      = cash.data();
+        arrays.debit_per_bar     = debit.data();
+        arrays.borrow_per_bar    = borrow.data();
+        arrays.benchmark_per_bar = bench.data();
+
+        for (std::size_t num_tests = 1; num_tests <= 7; ++num_tests) {
+            std::vector<double> signals(num_tests * n);
+            for (double& s : signals) {
+                const double u = pseudo_random(state);
+                s = (u > 0.3) ? 1.5 : (u < -0.3 ? -1.0 : 0.0);
+            }
+            for (const double* ref : {static_cast<const double*>(nullptr),
+                                      static_cast<const double*>(refs.data())}) {
+                for (const sqt::StrategyFinancing* fin : {&none, &scalars, &arrays}) {
+                    for (const double rf : {0.0, 0.04}) {
+                        const auto batch = sqt::batch_run_strategy(
+                            prices.data(), signals.data(), n, num_tests,
+                            10000.0, 0.001, 0.0005, 252.0, ref, rf, *fin);
+                        CHECK_EQ_SZ(batch.size(), num_tests);
+                        for (std::size_t t = 0; t < num_tests; ++t) {
+                            const auto alone = sqt::run_strategy_summary(
+                                prices.data(), signals.data() + t * n, n,
+                                10000.0, 0.001, 0.0005, 252.0, ref, rf, *fin);
+                            check_all_fields_match(alone, batch[t]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void test_crossover_odd_and_even_combination_counts() {
+    std::uint64_t state = 2718;
+    const std::size_t n = 90;
+    const std::size_t n_unique = 4;
+    std::vector<double> prices(n), refs(n);
+    double p = 100.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        p *= 1.0 + pseudo_random(state) * 0.03;
+        prices[i] = p;
+        refs[i]   = p * (1.0 + pseudo_random(state) * 0.01);
+    }
+    std::vector<double> indicators(n_unique * n, std::numeric_limits<double>::quiet_NaN());
+    for (std::size_t r = 0; r < n_unique; ++r) {
+        const std::size_t w = 2 + 3 * r;
+        for (std::size_t i = w - 1; i < n; ++i) {
+            double s = 0.0;
+            for (std::size_t j = i + 1 - w; j <= i; ++j) s += prices[j];
+            indicators[r * n + i] = s / static_cast<double>(w);
+        }
+    }
+    const std::vector<int> pairs = {0, 1, 1, 2, 3, 0, 2, 3, 0, 3};
+    for (const double* ref : {static_cast<const double*>(nullptr),
+                              static_cast<const double*>(refs.data())}) {
+        for (std::size_t num_combos = 1; num_combos <= pairs.size() / 2; ++num_combos) {
+            const auto results = sqt::batch_backtest_crossover(
+                prices.data(), indicators.data(), n, n_unique, pairs.data(),
+                num_combos, 10000.0, 0.001, 0.0005, 252.0, ref);
+            CHECK_EQ_SZ(results.size(), num_combos);
+            for (std::size_t c = 0; c < num_combos; ++c) {
+                const auto expected = crossover_reference(
+                    prices, indicators, n, pairs[c * 2], pairs[c * 2 + 1],
+                    0.001, 0.0005, ref);
+                check_all_fields_match(expected, results[c]);
+            }
+        }
+    }
+}
+
+// The drawdown is divided only at a new trough under its peak. It must be
+// the minimum of the quotient taken on every bar, bit for bit, including on
+// curves that cross zero, start at or below zero, or meet a NaN price.
+static double drawdown_every_bar(const std::vector<double>& equity) {
+    double peak = equity[0];
+    double mdd  = 0.0;
+    for (std::size_t i = 1; i < equity.size(); ++i) {
+        if (equity[i] > peak) peak = equity[i];
+        if (peak > 0.0) {
+            const double dd = (equity[i] - peak) / peak;
+            if (dd < mdd) mdd = dd;
+        }
+    }
+    return mdd;
+}
+
+static void test_max_drawdown_is_the_every_bar_minimum() {
+    std::uint64_t state = 1618;
+    for (int trial = 0; trial < 60; ++trial) {
+        const std::size_t n = 2 + static_cast<std::size_t>(std::abs(pseudo_random(state)) * 400);
+        std::vector<double> prices(n), signals(n);
+        double p = 100.0;
+        const double vol = (trial % 3 == 0) ? 0.4 : 0.02;
+        for (std::size_t i = 0; i < n; ++i) {
+            p *= 1.0 + pseudo_random(state) * vol;
+            prices[i] = p;
+            const double u = pseudo_random(state);
+            // Leverage up to 6x long or short, so some curves go through zero.
+            signals[i] = (trial % 2 == 0) ? (u > 0.0 ? 1.0 : 0.0) : u * 6.0;
+        }
+        if (trial % 7 == 0) prices[n / 2] = std::numeric_limits<double>::quiet_NaN();
+        const double capital = (trial % 11 == 0) ? -500.0 : (trial % 13 == 0 ? 0.0 : 10000.0);
+
+        const auto full = sqt::run_strategy(prices.data(), signals.data(), n,
+                                            capital, 0.002, 0.001);
+        const auto summ = sqt::run_strategy_summary(prices.data(), signals.data(), n,
+                                                    capital, 0.002, 0.001);
+        const double expected = drawdown_every_bar(full.equity_curve);
+        CHECK(same_value(full.max_drawdown, expected));
+        CHECK(same_value(summ.max_drawdown, expected));
+    }
+}
+
 static void test_crossover_empty_inputs() {
     std::vector<double> prices(10, 100.0);
     std::vector<double> indicators(20, 1.0);
@@ -1542,6 +1684,9 @@ int main() {
     test_crossover_honours_ref_prices();
     test_crossover_rejects_out_of_range_pair_index();
     test_crossover_empty_inputs();
+    test_batch_pairs_match_the_single_test_path();
+    test_crossover_odd_and_even_combination_counts();
+    test_max_drawdown_is_the_every_bar_minimum();
 
     // run_portfolio_simulation
     test_portfolio_healthy_run_writes_every_element();

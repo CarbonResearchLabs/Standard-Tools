@@ -154,6 +154,44 @@ class TestCppVwapReversionStateMachine:
             )
 
 
+class TestStateMachinesAgainstNumbaWithGaps:
+    """Both native machines against the numba reference on bars with NaN
+    holes in the bands, the VWAP and the close, exact ties with each band,
+    and lengths from one bar up."""
+
+    @staticmethod
+    def _bars(n: int, seed: int):
+        rng = np.random.default_rng(seed)
+        close = 100.0 + np.floor(rng.uniform(0.0, 8.0, n))
+        upper = 100.0 + np.floor(rng.uniform(0.0, 8.0, n))
+        lower = 100.0 + np.floor(rng.uniform(0.0, 8.0, n))
+        vwap = 100.0 + np.floor(rng.uniform(0.0, 8.0, n))
+        upper[: min(n, 3)] = np.nan
+        vwap[: min(n, 3)] = np.nan
+        upper[rng.random(n) < 0.05] = np.nan
+        lower[rng.random(n) < 0.05] = np.nan
+        vwap[rng.random(n) < 0.05] = np.nan
+        close[rng.random(n) < 0.03] = np.nan
+        return close, upper, lower, vwap
+
+    @requires_cpp
+    @pytest.mark.parametrize("n", [1, 2, 3, 17, 1000, 10_001])
+    def test_donchian_bits_match(self, n):
+        close, upper, lower, _ = self._bars(n, n)
+        native = _cpp.donchian_state_machine(close, upper, lower)
+        reference = _donchian_state_machine(close, upper, lower)
+        assert native.tobytes() == reference.tobytes()
+
+    @requires_cpp
+    @pytest.mark.parametrize("n", [1, 2, 3, 17, 1000, 10_001])
+    @pytest.mark.parametrize("threshold", [0.0, 0.01])
+    def test_vwap_bits_match(self, n, threshold):
+        close, _, _, vwap = self._bars(n, n + 1)
+        native = _cpp.vwap_reversion_state_machine(close, vwap, threshold)
+        reference = _vwap_reversion_state_machine(close, vwap, threshold)
+        assert native.tobytes() == reference.tobytes()
+
+
 class TestStrategiesWrapperDispatch:
     """Confirms _donchian_signals/_vwap_reversion_signals actually call the
     C++ path when available."""

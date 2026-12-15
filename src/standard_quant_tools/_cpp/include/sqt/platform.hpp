@@ -44,3 +44,16 @@
 #else
     #define SQT_NOINLINE
 #endif
+
+// Portable "always inline this into its caller" qualifier, for a small
+// per-element helper a hot loop calls through. MSVC's own heuristics left
+// backtest.cpp's per-bar strategy return as an out-of-line call inside the
+// summary's variance loop -- a call per bar per test, which cost more than
+// the divisions the loop had just shed.
+#if defined(_MSC_VER)
+    #define SQT_FORCEINLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+    #define SQT_FORCEINLINE inline __attribute__((always_inline))
+#else
+    #define SQT_FORCEINLINE inline
+#endif

@@ -3,12 +3,14 @@
 #include "sqt/omp_policy.hpp"
 
 #include "sqt/numerics.hpp"
+#include "sqt/platform.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #ifdef _OPENMP
@@ -137,61 +139,6 @@ namespace {
         return result;
     }
 
-    // The factor the position held INTO bar i earns before that bar's
-    // change: nothing under a close fill (a change transacts at the previous
-    // close, so the old position is gone before the bar's return), the
-    // overnight leg under a two-leg fill. The same expression
-    // gross_return_at compounds, so the split is the curve's own arithmetic.
-    inline double held_leg_at(
-        const double* prices,
-        const double* signals,
-        const double* ref_prices,
-        std::size_t   i)
-    {
-        if (ref_prices == nullptr) return 1.0;
-        const double prev_close = prices[i - 1];
-        const double exec_prev  = (i >= 2) ? signals[i - 2] : 0.0;
-        const double overnight  = (prev_close != 0.0)
-            ? (ref_prices[i] - prev_close) / prev_close : 0.0;
-        return 1.0 + exec_prev * overnight;
-    }
-
-    // Shared by both passes of the summary kernel and by run_strategy: the
-    // gross (pre-cost) strategy return for bar i. Factored out so the two
-    // passes cannot drift -- pass 1 accumulates the mean and pass 2
-    // recomputes the same value for the variance, and a divergence between
-    // them would produce a self-inconsistent Sharpe rather than an error.
-    inline double gross_return_at(
-        const double* prices,
-        const double* signals,
-        const double* ref_prices,
-        std::size_t   i)
-    {
-        const double prev_close = prices[i - 1];
-        const double exec_i     = signals[i - 1];
-        if (ref_prices == nullptr) {
-            const double ret_i = (prev_close != 0.0)
-                ? (prices[i] - prev_close) / prev_close : 0.0;
-            return exec_i * ret_i;
-        }
-        // Two-leg decomposition -- see run_strategy's ref_prices docs.
-        const double fill      = ref_prices[i];
-        const double exec_prev = (i >= 2) ? signals[i - 2] : 0.0;
-        const double overnight = (prev_close != 0.0)
-            ? (fill - prev_close) / prev_close : 0.0;
-        const double intraday  = (fill != 0.0)
-            ? (prices[i] - fill) / fill : 0.0;
-        // The two legs COMPOUND: the account carries yesterday's position
-        // to the fill, then today's position from the fill to the close,
-        // and the second leg is earned on the equity the first one left.
-        // They used to be added, which drops the product term; over five
-        // years of daily bars that put the equity curve 0.2-0.5 points
-        // below the fill-to-fill trade log at zero cost, with the curve as
-        // the approximate side. A position held through the bar now earns
-        // exactly close[i] / close[i-1] - 1, as it does under the close fill.
-        return (1.0 + exec_prev * overnight) * (1.0 + exec_i * intraday) - 1.0;
-    }
-
     // The per-bar rates StrategyFinancing describes, each annual rate over
     // periods_per_year. Python computes the same three quotients. Under a
     // financing spec the three come per bar from Python's arrays instead,
@@ -234,26 +181,200 @@ namespace {
         return out;
     }
 
+    // The terms of each bar that are the same for every test of a call.
+    // The price quotients: under a close fill the bar's return,
+    // (close[i] - close[i-1]) / close[i-1]; under a two-leg fill its
+    // overnight leg, from the previous close to the fill, and its intraday
+    // leg, from the fill to the close. And the rate the excess subtracts,
+    // excess_rate(i). Formed once per call and read by every test of a
+    // batch, where each test used to divide the quotients again in both
+    // passes of the summary and once more at each position event: 2 of the
+    // 3 divisions per bar of a test under a close fill, 4 of the 5 under a
+    // two-leg fill. Each is the same expression on the same operands it
+    // always was, so every return is the same bits. Built before any
+    // parallel region, where an allocation that throws is safe.
+    class BarTerms {
+    public:
+        BarTerms(const double* prices, const double* ref_prices, std::size_t n,
+                 const PerBarFinancing& fin)
+            : buf_((ref_prices == nullptr ? 2 : 3) * n, 0.0)
+        {
+            double* rate = buf_.data();
+            for (std::size_t i = 0; i < n; ++i) rate[i] = fin.excess_rate(i);
+            excess = rate;
+            double* lead = rate + n;
+            if (ref_prices == nullptr) {
+                for (std::size_t i = 1; i < n; ++i) {
+                    const double prev_close = prices[i - 1];
+                    lead[i] = (prev_close != 0.0)
+                        ? (prices[i] - prev_close) / prev_close : 0.0;
+                }
+                first = lead;
+                return;
+            }
+            double* second = lead + n;
+            for (std::size_t i = 1; i < n; ++i) {
+                const double prev_close = prices[i - 1];
+                const double fill       = ref_prices[i];
+                lead[i]   = (prev_close != 0.0) ? (fill - prev_close) / prev_close : 0.0;
+                second[i] = (fill != 0.0) ? (prices[i] - fill) / fill : 0.0;
+            }
+            first    = lead;
+            intraday = second;
+        }
+        BarTerms(const BarTerms&) = delete;
+        BarTerms& operator=(const BarTerms&) = delete;
+
+        bool two_leg() const { return intraday != nullptr; }
+
+        // The bar's return under a close fill, its overnight leg under a
+        // two-leg fill.
+        const double* first    = nullptr;
+        // The intraday leg, under a two-leg fill only.
+        const double* intraday = nullptr;
+        // excess_rate(i) for every bar.
+        const double* excess   = nullptr;
+
+    private:
+        std::vector<double> buf_;
+    };
+
+    // The per-bar helpers below take the fill (kTwoLeg) and whether any
+    // financing accrues (kFinanced) as template arguments, the shared terms
+    // as plain pointers and the position before the bar (prev_exec:
+    // signals[i-2], nothing before bar 1) from the caller, which carries it.
+    // The summary's hot loops then compile with none of those tests in
+    // them. Written generically, MSVC kept every test and the financing's
+    // rate selects on every bar of every test, and spilled the variance
+    // sums to the stack, which cost more than the divisions the shared
+    // quotients had removed.
+
+    // The factor the position held INTO bar i earns before that bar's
+    // change: nothing under a close fill (a change transacts at the previous
+    // close, so the old position is gone before the bar's return), the
+    // overnight leg under a two-leg fill. The same expression
+    // gross_return_at compounds, so the split is the curve's own arithmetic.
+    template <bool kTwoLeg>
+    SQT_FORCEINLINE double held_leg_at(
+        const double* first,
+        double        prev_exec,
+        std::size_t   i)
+    {
+        if constexpr (!kTwoLeg) {
+            (void)first; (void)prev_exec; (void)i;
+            return 1.0;
+        } else {
+            return 1.0 + prev_exec * first[i];
+        }
+    }
+
+    // The gross (pre-cost) strategy return for bar i.
+    template <bool kTwoLeg>
+    SQT_FORCEINLINE double gross_return_at(
+        const double* first,
+        const double* intraday,
+        double        prev_exec,
+        double        exec_i,
+        std::size_t   i)
+    {
+        if constexpr (!kTwoLeg) {
+            (void)intraday; (void)prev_exec;
+            return exec_i * first[i];
+        } else {
+            // Two-leg decomposition -- see run_strategy's ref_prices docs.
+            // The two legs COMPOUND: the account carries yesterday's
+            // position to the fill, then today's position from the fill to
+            // the close, and the second leg is earned on the equity the
+            // first one left. They used to be added, which drops the
+            // product term; over five years of daily bars that put the
+            // equity curve 0.2-0.5 points below the fill-to-fill trade log
+            // at zero cost, with the curve as the approximate side. A
+            // position held through the bar now earns exactly
+            // close[i] / close[i-1] - 1, as it does under the close fill.
+            return (1.0 + prev_exec * first[i]) * (1.0 + exec_i * intraday[i]) - 1.0;
+        }
+    }
+
     // What bar i's cash earned, its leverage cost and its short paid, as a
     // fraction of the equity the bar started with: on the position held at
     // the previous close (signals[i-1] under a close fill, which transacts
     // there; signals[i-2] under a two-leg fill, whose change lands at bar
     // i's open). engine.py's Python path is the same two selects.
-    inline double financing_at(
-        const double* signals,
-        const double* ref_prices,
+    template <bool kTwoLeg>
+    SQT_FORCEINLINE double financing_at(
+        double        prev_exec,
+        double        exec_i,
         std::size_t   i,
         const PerBarFinancing& f)
     {
-        const double held = (ref_prices == nullptr)
-            ? signals[i - 1]
-            : ((i >= 2) ? signals[i - 2] : 0.0);
+        const double held = kTwoLeg ? prev_exec : exec_i;
         const double cash_frac = 1.0 - held;
         const double interest  = (cash_frac > 0.0) ? cash_frac * f.cash_of(i)
                                                    : cash_frac * f.debit_of(i);
         const double borrow    = (held < 0.0) ? (-held) * f.borrow_of(i) : 0.0;
         return interest - borrow;
     }
+
+    // The strategy return of bar i >= 1, net of its trading cost and with
+    // its financing, for exec_i = signals[i-1] after prev_exec. Shared by
+    // run_strategy and both passes of the summary, so they cannot drift:
+    // pass 1 accumulates the mean and pass 2 recomputes the same value for
+    // the variance, and a divergence between them would produce a
+    // self-inconsistent Sharpe rather than an error.
+    template <bool kTwoLeg, bool kFinanced>
+    SQT_FORCEINLINE double strat_ret_at(
+        const double* first,
+        const double* intraday,
+        double        prev_exec,
+        double        exec_i,
+        std::size_t   i,
+        double        cost_per_unit,
+        const PerBarFinancing& fin)
+    {
+        const double tcost = std::abs(exec_i - prev_exec) * cost_per_unit;
+        double r = gross_return_at<kTwoLeg>(first, intraday, prev_exec, exec_i, i) - tcost;
+        if constexpr (kFinanced) r += financing_at<kTwoLeg>(prev_exec, exec_i, i, fin);
+        else (void)fin;
+        return r;
+    }
+
+    // Calls f(two_leg, financed) with each flag as a std::bool_constant, so
+    // f can instantiate its kernel for the call's fill and financing: the
+    // one place the four specializations are chosen.
+    template <class F>
+    decltype(auto) dispatch_fill(bool two_leg, bool financed, F&& f)
+    {
+        using Yes = std::true_type;
+        using No  = std::false_type;
+        if (two_leg) return financed ? f(Yes{}, Yes{}) : f(Yes{}, No{});
+        return financed ? f(No{}, Yes{}) : f(No{}, No{});
+    }
+
+    // Running maximum drawdown: the minimum over bars of
+    // (equity - peak) / peak, peak the running maximum, counted while the
+    // peak is positive. The quotient is formed only at a new trough since
+    // the last peak. With the peak fixed and positive, (equity - peak) /
+    // peak rounds monotonically in equity, so the lowest bar under a peak
+    // gives that peak's deepest drawdown and every other bar's quotient
+    // could not lower it: the same minimum, bit for bit, for one division
+    // per new trough instead of one per bar. A NaN equity compares false
+    // both ways and never moved the minimum before either.
+    struct RunningDrawdown {
+        double peak, trough, mdd = 0.0;
+        explicit RunningDrawdown(double start) : peak(start), trough(start) {}
+        void add(double equity) {
+            if (equity > peak) {
+                peak   = equity;
+                trough = equity;
+            } else if (equity < trough) {
+                trough = equity;
+                if (peak > 0.0) {
+                    const double dd = (equity - peak) / peak;
+                    if (dd < mdd) mdd = dd;
+                }
+            }
+        }
+    };
 
     // Running range of the returns after bar 0, for the one case financing
     // creates that the zero-rate kernel never met: a book that sits in cash
@@ -356,37 +477,34 @@ BacktestResult run_strategy(
     double prev_exec = 0.0;
     r.equity_curve[0] = initial_capital;
 
-    for (std::size_t i = 1; i < n; ++i) {
-        const double exec_i = signals[i - 1];
-        const double pdiff  = exec_i - prev_exec;
-        const double tcost  = std::abs(pdiff) * cost_per_unit;
+    const BarTerms terms(prices, ref_prices, n, fin);
+    dispatch_fill(terms.two_leg(), fin.on, [&](auto two_leg, auto financed) {
+        constexpr bool kTwoLeg   = decltype(two_leg)::value;
+        constexpr bool kFinanced = decltype(financed)::value;
+        for (std::size_t i = 1; i < n; ++i) {
+            const double exec_i = signals[i - 1];
 
-        // gross_return_at, not a second copy of its body. That helper's own
-        // comment says it was factored out "so the two passes cannot drift"
-        // -- but only run_strategy_summary's two passes ever called it, and
-        // this function kept a hand-written duplicate of the same two-leg
-        // decomposition. Two implementations of one formula, one of them
-        // documented as the reason the other exists. They did agree (a
-        // 500-bar differential check across all 11 metrics is bit-identical
-        // with and without ref_prices); nothing was keeping them that way.
-        strat_ret[i] = gross_return_at(prices, signals, ref_prices, i) - tcost;
-        if (fin.on) {
-            strat_ret[i] += financing_at(signals, ref_prices, i, fin);
-            after_bar0.add(strat_ret[i]);
+            // strat_ret_at, the one expression the summary's two passes
+            // also read, not a copy of it. This function once kept a
+            // hand-written duplicate of the two-leg decomposition; the two
+            // agreed, but nothing was keeping them that way.
+            strat_ret[i] = strat_ret_at<kTwoLeg, kFinanced>(
+                terms.first, terms.intraday, prev_exec, exec_i, i, cost_per_unit, fin);
+            if constexpr (kFinanced) after_bar0.add(strat_ret[i]);
+
+            // ── Equity curve: cumprod(1 + strat_ret) ──────────────────────
+            r.equity_curve[i] = r.equity_curve[i - 1] * (1.0 + strat_ret[i]);
+
+            if (exec_i - prev_exec != 0.0) {
+                const auto tc = apply_position_event(
+                    pos, exec_i, prev_exec, r.equity_curve[i - 1], r.equity_curve[i],
+                    held_leg_at<kTwoLeg>(terms.first, prev_exec, i), cost_per_unit);
+                if (tc.completed) trade_rets.push_back(tc.return_pct);
+            }
+
+            prev_exec = exec_i;
         }
-
-        // ── Equity curve: cumprod(1 + strat_ret) ──────────────────────────
-        r.equity_curve[i] = r.equity_curve[i - 1] * (1.0 + strat_ret[i]);
-
-        if (pdiff != 0.0) {
-            const auto tc = apply_position_event(
-                pos, exec_i, prev_exec, r.equity_curve[i - 1], r.equity_curve[i],
-                held_leg_at(prices, signals, ref_prices, i), cost_per_unit);
-            if (tc.completed) trade_rets.push_back(tc.return_pct);
-        }
-
-        prev_exec = exec_i;
-    }
+    });
 
     // Flush a lot still open at the last bar at the final equity (mirrors
     // Python's synthesized final-bar exit -- no real exit event, no cost).
@@ -397,15 +515,9 @@ BacktestResult run_strategy(
     r.total_return = (r.final_equity - initial_capital) / initial_capital;
 
     // ── Max drawdown: min of (equity - running_peak) / running_peak ───────────
-    double peak = r.equity_curve[0];
-    double mdd  = 0.0;
-    for (std::size_t i = 1; i < n; ++i) {
-        if (r.equity_curve[i] > peak) peak = r.equity_curve[i];
-        if (peak > 0.0) {
-            const double dd = (r.equity_curve[i] - peak) / peak;
-            if (dd < mdd) mdd = dd;
-        }
-    }
+    RunningDrawdown drawdown(r.equity_curve[0]);
+    for (std::size_t i = 1; i < n; ++i) drawdown.add(r.equity_curve[i]);
+    const double mdd = drawdown.mdd;
     r.max_drawdown = mdd;  // negative convention
 
     // ── Volatility, Sharpe, Sortino ───────────────────────────────────────────
@@ -438,7 +550,7 @@ BacktestResult run_strategy(
     // financing spec the rate is its benchmark as each bar accrued it.
     double sum_excess = 0.0;
     for (std::size_t i = 0; i < n; ++i)
-        sum_excess += strat_ret[i] - fin.excess_rate(i);
+        sum_excess += strat_ret[i] - terms.excess[i];
     const double mean_excess = sum_excess / n_d;
 
     const double sample_std = (n > 1) ? std::sqrt(sum_sq / (n_d - 1.0)) : 0.0;
@@ -467,7 +579,7 @@ BacktestResult run_strategy(
     {
         double down_sq_sum = 0.0;
         for (std::size_t i = 0; i < n; ++i) {
-            const double d = std::min(strat_ret[i] - fin.excess_rate(i), 0.0);
+            const double d = std::min(strat_ret[i] - terms.excess[i], 0.0);
             down_sq_sum += d * d;
         }
         const double down_dev = std::sqrt(down_sq_sum / n_d) * std::sqrt(periods_per_year);
@@ -533,25 +645,368 @@ BacktestResult run_strategy(
 // ── run_strategy_summary ────────────────────────────────────────────────────
 //
 // Same algorithm as run_strategy() above -- every formula, every op order,
-// is copied verbatim -- just restructured into two allocation-free passes
-// instead of six array-backed passes. strat_ret[i] has no true loop-carried
-// dependency: exec_i = signals[i-1], and the prev_exec pdiff needs equals
-// signals[i-2] for i>=2 (or 0.0 for i==1), both directly index-derivable.
-// Only the trade-log open/close bookkeeping is a genuine sequential state
-// machine, and that's preserved exactly as-is in pass 1.
+// is the same -- just restructured into two allocation-free passes over a
+// test's signals instead of six array-backed passes. strat_ret[i] has no
+// true loop-carried dependency: exec_i = signals[i-1], and the prev_exec
+// pdiff needs equals signals[i-2] for i>=2 (or 0.0 for i==1), both directly
+// index-derivable, so pass 2 recomputes each bar's return (strat_ret_at)
+// carrying only the previous signal. Only the trade-log open/close bookkeeping
+// is a genuine sequential state machine, and that's preserved exactly as-is
+// in pass 1.
 //
 // Bit-identical-by-construction with run_strategy(): pass 1's fused
-// equity/peak/drawdown/mean tracking processes i=1..n-1 in the same order
-// as run_strategy()'s separate equity-curve and max-drawdown loops (the
+// equity/drawdown/mean tracking processes i=1..n-1 in the same order as
+// run_strategy()'s separate equity-curve and max-drawdown loops (the
 // underlying arithmetic per step is unchanged, only where the running
 // equity value lives -- a scalar here instead of equity_curve[i]). Pass 2's
 // sum_sq/down_sq_sum accumulation is seeded with index 0's implicit
 // strat_ret[0]=0.0 contribution ((0-mean_r)^2 = mean_r*mean_r exactly, and
 // min(0-rf,0)^2 for the downside) before looping i=1..n-1 -- 0.0 + x == x
-// exactly in IEEE 754,
-// so this reproduces run_strategy()'s i=0..N-1 accumulation order bit for
-// bit, just starting the running sum from the i=0 term's value directly
-// instead of adding it as a loop iteration.
+// exactly in IEEE 754, so this reproduces run_strategy()'s i=0..N-1
+// accumulation order bit for bit, just starting the running sum from the
+// i=0 term's value directly instead of adding it as a loop iteration.
+//
+// The batch kernels run pass 2 for two tests in one walk over the bars
+// (summary_of_two). Each test's two sums keep their own order, so each
+// test's bits are its own; the four independent add chains overlap in the
+// core where one test's two left it waiting on add latency. With the
+// shared bar terms and the drawdown divided only at a new trough, a batch
+// of 2,000 tests over 252-5,000 bars measured 1.4-1.5x faster on one
+// thread under a close fill and 1.4-1.6x under a two-leg fill, the
+// fused crossover grid 1.25-1.3x (MSVC, one pinned core).
+
+namespace {
+    // What every test of a call reads besides its own signals.
+    struct SummaryInputs {
+        const double*   first;     // BarTerms::first
+        const double*   intraday;  // BarTerms::intraday
+        const double*   excess;    // BarTerms::excess
+        std::size_t     n;
+        double          initial_capital;
+        double          cost_per_unit;
+        double          periods_per_year;
+        PerBarFinancing fin;
+    };
+
+    // What pass 1 leaves for pass 2 and the result.
+    struct SummaryPass1 {
+        double      equity;
+        double      mdd;
+        double      sum_r;
+        double      sum_excess;
+        ReturnRange after_bar0;
+        long long   num_trades;
+        long long   n_wins;
+        double      gross_win, gross_loss, sum_tr;
+    };
+
+    // ── Pass 1: trade-log position accounting + running equity/drawdown/
+    //    sum, fused into one forward loop, zero array allocation. Trade-log
+    //    accounting uses the same shared PositionState/apply_position_event/
+    //    flush_open_lot helpers run_strategy() uses (see their doc comments
+    //    above). ─────────────────────────────────────────────────────────
+    template <bool kTwoLeg, bool kFinanced>
+    SummaryPass1 summary_pass1(const SummaryInputs& in, const double* signals)
+    {
+        // Locals, so the loop holds them in registers across the
+        // position-event call.
+        const double* const   first         = in.first;
+        const double* const   intraday      = in.intraday;
+        const double* const   excess        = in.excess;
+        const PerBarFinancing fin           = in.fin;
+        const double          cost_per_unit = in.cost_per_unit;
+        const std::size_t     n             = in.n;
+
+        PositionState pos;
+        double prev_exec = 0.0;
+
+        // long long (not int): num_trades is bounded by n and accumulated
+        // one increment at a time, so it can't itself exceed n -- kept wide
+        // here and only checked-narrowed to the public
+        // BacktestResult::num_trades (int) field at the end, rather than
+        // risking silent int-overflow during accumulation for a
+        // pathologically trade-dense huge series.
+        long long num_trades = 0;
+        long long n_wins     = 0;
+        double gross_win  = 0.0, gross_loss = 0.0, sum_tr = 0.0;
+
+        double equity = in.initial_capital;
+        RunningDrawdown drawdown(in.initial_capital);
+        double sum_r  = 0.0;
+        // Seeded with bar 0's excess, 0.0 - 0.0, as run_strategy()'s sum
+        // starts.
+        double sum_excess = 0.0 + (0.0 - 0.0);
+        ReturnRange after_bar0;
+
+        auto fold_trade = [&](double tr) {
+            ++num_trades;
+            sum_tr += tr;
+            if (tr > 0.0) { ++n_wins; gross_win += tr; }
+            else gross_loss += std::abs(tr);
+        };
+
+        for (std::size_t i = 1; i < n; ++i) {
+            // Same lot accounting as run_strategy() above, read off the same
+            // running equity. This kernel is what batch_run_strategy / the
+            // parameter grid / walk-forward call, so a trade statistic that
+            // disagreed with run_strategy's here would mis-RANK strategies,
+            // not just mis-report one.
+            const double exec_i = signals[i - 1];
+            const double strat_ret_i = strat_ret_at<kTwoLeg, kFinanced>(
+                first, intraday, prev_exec, exec_i, i, cost_per_unit, fin);
+
+            const double equity_before = equity;
+            equity *= (1.0 + strat_ret_i);
+            drawdown.add(equity);
+
+            sum_r += strat_ret_i;
+            sum_excess += strat_ret_i - excess[i];
+            if constexpr (kFinanced) after_bar0.add(strat_ret_i);
+
+            if (exec_i - prev_exec != 0.0) {
+                const auto tc = apply_position_event(
+                    pos, exec_i, prev_exec, equity_before, equity,
+                    held_leg_at<kTwoLeg>(first, prev_exec, i), cost_per_unit);
+                if (tc.completed) fold_trade(tc.return_pct);
+            }
+
+            prev_exec = exec_i;
+        }
+
+        // Flush a lot still open at the last bar (mirrors run_strategy()).
+        const auto final_tc = flush_open_lot(pos, equity);
+        if (final_tc.completed) fold_trade(final_tc.return_pct);
+
+        return SummaryPass1{equity, drawdown.mdd, sum_r, sum_excess, after_bar0,
+                            num_trades, n_wins, gross_win, gross_loss, sum_tr};
+    }
+
+    // ── Pass 2: strat_ret[i] recomputed on demand (no state carried across
+    //    bars) for the variance and the downside deviation now that mean_r
+    //    is known. Each sum is seeded with index 0's implicit strat_ret[0] =
+    //    0.0 term: (0 - mean_r)^2 = mean_r * mean_r for the variance, and for
+    //    the downside min(excess, 0)^2 of a bar whose excess is identically
+    //    0.0, because nothing accrues over the bar the account opens on (see
+    //    run_strategy()) -- the same expression run_strategy() uses, which is
+    //    0 at every rate. It was min(-rf, 0)^2, a period of the rate charged
+    //    to a bar over which none accrued. ────────────────────────────────
+    struct Dispersion {
+        double sum_sq;
+        double down_sq_sum;
+    };
+
+    inline Dispersion dispersion_seed(double mean_r)
+    {
+        const double bar0_down = std::min(0.0 - 0.0, 0.0);
+        return Dispersion{mean_r * mean_r, bar0_down * bar0_down};
+    }
+
+    template <bool kTwoLeg, bool kFinanced>
+    Dispersion summary_pass2(const SummaryInputs& in, const double* signals,
+                             double mean_r)
+    {
+        const double* const   first         = in.first;
+        const double* const   intraday      = in.intraday;
+        const double* const   excess        = in.excess;
+        const PerBarFinancing fin           = in.fin;
+        const double          cost_per_unit = in.cost_per_unit;
+        const Dispersion seed = dispersion_seed(mean_r);
+        double sum_sq = seed.sum_sq, down_sq_sum = seed.down_sq_sum;
+        double prev_exec = 0.0;
+        for (std::size_t i = 1; i < in.n; ++i) {
+            const double exec_i = signals[i - 1];
+            const double r = strat_ret_at<kTwoLeg, kFinanced>(
+                first, intraday, prev_exec, exec_i, i, cost_per_unit, fin);
+            const double d = r - mean_r;
+            sum_sq += d * d;
+            const double down_d = std::min(r - excess[i], 0.0);
+            down_sq_sum += down_d * down_d;
+            prev_exec = exec_i;
+        }
+        return Dispersion{sum_sq, down_sq_sum};
+    }
+
+    // Pass 2 of two tests in one walk over the bars: four independent add
+    // chains, each in its own test's order, so each test's sums are the
+    // bits summary_pass2 gives it alone.
+    template <bool kTwoLeg, bool kFinanced>
+    void summary_pass2_two(const SummaryInputs& in,
+                           const double* signals_a, double mean_a, Dispersion& out_a,
+                           const double* signals_b, double mean_b, Dispersion& out_b)
+    {
+        const double* const   first         = in.first;
+        const double* const   intraday      = in.intraday;
+        const double* const   excess        = in.excess;
+        const PerBarFinancing fin           = in.fin;
+        const double          cost_per_unit = in.cost_per_unit;
+        const Dispersion seed_a = dispersion_seed(mean_a);
+        const Dispersion seed_b = dispersion_seed(mean_b);
+        double sq_a = seed_a.sum_sq, down_a = seed_a.down_sq_sum;
+        double sq_b = seed_b.sum_sq, down_b = seed_b.down_sq_sum;
+        double prev_a = 0.0, prev_b = 0.0;
+        for (std::size_t i = 1; i < in.n; ++i) {
+            const double exec_a = signals_a[i - 1];
+            const double exec_b = signals_b[i - 1];
+            const double r_a = strat_ret_at<kTwoLeg, kFinanced>(
+                first, intraday, prev_a, exec_a, i, cost_per_unit, fin);
+            const double r_b = strat_ret_at<kTwoLeg, kFinanced>(
+                first, intraday, prev_b, exec_b, i, cost_per_unit, fin);
+            const double d_a = r_a - mean_a;
+            const double d_b = r_b - mean_b;
+            sq_a += d_a * d_a;
+            sq_b += d_b * d_b;
+            const double down_d_a = std::min(r_a - excess[i], 0.0);
+            const double down_d_b = std::min(r_b - excess[i], 0.0);
+            down_a += down_d_a * down_d_a;
+            down_b += down_d_b * down_d_b;
+            prev_a = exec_a;
+            prev_b = exec_b;
+        }
+        out_a = Dispersion{sq_a, down_a};
+        out_b = Dispersion{sq_b, down_b};
+    }
+
+    // The defaults of a summary that computed nothing: undefined until
+    // computed -- the same defaults as run_strategy(), the two trade
+    // averages included.
+    BacktestResult empty_summary(double initial_capital)
+    {
+        BacktestResult r{};
+        r.final_equity         = initial_capital;
+        r.total_return         = 0.0;
+        r.annualized_vol       = 0.0;
+        r.sharpe_ratio         = 0.0;
+        r.sortino_ratio        = kNaN;
+        r.max_drawdown         = 0.0;
+        r.calmar_ratio         = kNaN;
+        r.num_trades           = 0;
+        r.win_rate             = kNaN;
+        r.profit_factor        = kNaN;
+        r.avg_trade_return_pct = kNaN;
+        return r;
+    }
+
+    BacktestResult summary_result(const SummaryInputs& in, const SummaryPass1& p1,
+                                  const Dispersion& disp)
+    {
+        BacktestResult r = empty_summary(in.initial_capital);
+        const double initial_capital  = in.initial_capital;
+        const double periods_per_year = in.periods_per_year;
+        // n (size_t) used directly below rather than narrowed to int -- n
+        // can exceed INT_MAX for a large series.
+        const std::size_t n   = in.n;
+        const double      n_d = static_cast<double>(n);
+        const double      mdd = p1.mdd;
+
+        r.final_equity = p1.equity;
+        r.total_return = (r.final_equity - initial_capital) / initial_capital;
+        r.max_drawdown = mdd;
+
+        // ── Calmar: same formula/placement as run_strategy() ─────────────
+        if (n > 1 && initial_capital > 0.0) {
+            const double abs_mdd = std::abs(mdd);
+            // N level observations span N-1 return INTERVALS, not N. Python
+            // was corrected to (len-1)/periods_per_year; this kernel still
+            // divided by n, so the two backends disagreed about the same
+            // backtest -- measured at 4.01% relative divergence on a 21-bar
+            // series, 1.79% at 63 and 0.51% at 252. Negligible on long
+            // histories, material on the short windows a walk-forward fold
+            // actually uses.
+            const double elapsed_years =
+                static_cast<double>(n - 1) / periods_per_year;
+            double ann_ret;
+            if (r.final_equity <= 0.0) {
+                // A wiped-out position has no real compound growth rate:
+                // (final/initial) <= 0 raised to a fractional power is NaN.
+                // Python reports -1.0 (total loss, -100%/yr) and computes
+                // Calmar from it; this branch used to be skipped entirely,
+                // leaving calmar_ratio at its 0.0 default -- so the same
+                // wiped-out backtest scored 0.0 natively (reads as
+                // "neutral") against -1.0 in Python.
+                ann_ret = -1.0;
+            } else {
+                ann_ret = std::pow(r.final_equity / initial_capital,
+                                   1.0 / elapsed_years) - 1.0;
+            }
+            r.calmar_ratio =
+                (abs_mdd > 0.0) ? ann_ret / abs_mdd : undefined_ratio(ann_ret);
+        }
+
+        const double mean_excess = p1.sum_excess / n_d;
+        const double sample_std =
+            (n > 1) ? std::sqrt(disp.sum_sq / (n_d - 1.0)) : 0.0;
+        r.annualized_vol = sample_std * std::sqrt(periods_per_year);
+        // NaN, NOT 0.0, when there is no dispersion -- matching
+        // metrics/risk_metrics.py::sharpe_ratio, whose comment states the
+        // reason: "zero would read as 'no edge', which is a measurement. It
+        // is undefined." The divergence was not cosmetic. In backtest_grid a
+        // no-trade combination scored 0.0 natively and sorted ABOVE
+        // genuinely losing combinations, where in Python it sorts to the
+        // bottom as NaN -- so the two backends ranked the same grid
+        // differently. The identical bug class was found and fixed for
+        // CALMAR in this file and missed here.
+        r.sharpe_ratio   = (sample_std > 0.0)
+            ? (mean_excess / sample_std) * std::sqrt(periods_per_year) : kNaN;
+        if (in.fin.on && p1.after_bar0.flat(n)) r.sharpe_ratio = kNaN;
+
+        const double down_dev =
+            std::sqrt(disp.down_sq_sum / n_d) * std::sqrt(periods_per_year);
+        r.sortino_ratio = (down_dev > 0.0)
+            ? (mean_excess * periods_per_year) / down_dev
+            : undefined_ratio(mean_excess);
+
+        // ── Trade statistics ─────────────────────────────────────────────
+        r.num_trades = numerics::checked_narrow_to_int(
+            static_cast<std::size_t>(p1.num_trades), "run_strategy_summary: num_trades");
+        if (r.num_trades > 0) {
+            r.win_rate           = static_cast<double>(p1.n_wins) / r.num_trades;
+            // The same expression as run_strategy() -- see profit_factor_of.
+            r.profit_factor      = profit_factor_of(p1.gross_win, p1.gross_loss);
+            r.avg_trade_return_pct = p1.sum_tr / r.num_trades;
+        }
+        return r;
+    }
+
+    BacktestResult summary_of(const SummaryInputs& in, const double* signals)
+    {
+        if (in.n == 0) return empty_summary(in.initial_capital);
+        return dispatch_fill(in.intraday != nullptr, in.fin.on,
+                             [&](auto two_leg, auto financed) {
+            constexpr bool kTwoLeg   = decltype(two_leg)::value;
+            constexpr bool kFinanced = decltype(financed)::value;
+            const SummaryPass1 p1 = summary_pass1<kTwoLeg, kFinanced>(in, signals);
+            const Dispersion disp = summary_pass2<kTwoLeg, kFinanced>(
+                in, signals, p1.sum_r / static_cast<double>(in.n));
+            return summary_result(in, p1, disp);
+        });
+    }
+
+    // Two tests, pass 2 in one walk over the bars: see the note above
+    // run_strategy_summary.
+    void summary_of_two(const SummaryInputs& in, const double* signals_a,
+                        const double* signals_b, BacktestResult& out_a,
+                        BacktestResult& out_b)
+    {
+        if (in.n == 0) {
+            out_a = out_b = empty_summary(in.initial_capital);
+            return;
+        }
+        dispatch_fill(in.intraday != nullptr, in.fin.on,
+                      [&](auto two_leg, auto financed) {
+            constexpr bool kTwoLeg   = decltype(two_leg)::value;
+            constexpr bool kFinanced = decltype(financed)::value;
+            const double n_d = static_cast<double>(in.n);
+            const SummaryPass1 p1_a = summary_pass1<kTwoLeg, kFinanced>(in, signals_a);
+            const SummaryPass1 p1_b = summary_pass1<kTwoLeg, kFinanced>(in, signals_b);
+            Dispersion disp_a, disp_b;
+            summary_pass2_two<kTwoLeg, kFinanced>(in, signals_a, p1_a.sum_r / n_d, disp_a,
+                                                  signals_b, p1_b.sum_r / n_d, disp_b);
+            out_a = summary_result(in, p1_a, disp_a);
+            out_b = summary_result(in, p1_b, disp_b);
+        });
+    }
+}
+
 BacktestResult run_strategy_summary(
     const double* prices,
     const double* signals,
@@ -564,202 +1019,17 @@ BacktestResult run_strategy_summary(
     double risk_free_rate,
     const StrategyFinancing& financing)
 {
-    BacktestResult r{};
-    r.final_equity         = initial_capital;
-    r.total_return         = 0.0;
-    r.annualized_vol       = 0.0;
-    r.sharpe_ratio         = 0.0;
-    // Undefined until computed -- the same defaults as run_strategy(),
-    // the two trade averages included.
-    r.sortino_ratio        = kNaN;
-    r.max_drawdown         = 0.0;
-    r.calmar_ratio         = kNaN;
-    r.num_trades           = 0;
-    r.win_rate             = kNaN;
-    r.profit_factor        = kNaN;
-    r.avg_trade_return_pct = kNaN;
-
-    if (n == 0) return r;
-
-    const double cost_per_unit = commission_pct + slippage_pct;
+    if (n == 0) return empty_summary(initial_capital);
     // Bar 0 accrues no rate -- see run_strategy() -- and every later bar
     // accrues rf_per_period (or the spec's benchmark), so the excess is
     // summed alongside the return.
     const PerBarFinancing fin =
         per_bar_financing(financing, periods_per_year, risk_free_rate);
-    // n (size_t) used directly below rather than narrowed to int -- n can
-    // exceed INT_MAX for a large series.
-    const double n_d = static_cast<double>(n);
-
-    // ── Pass 1: trade-log position accounting + running equity/peak/
-    //    drawdown/sum, fused into one forward loop, zero array allocation.
-    //    Trade-log accounting uses the same shared PositionState/
-    //    apply_position_event/flush_open_lot helpers run_strategy() uses
-    //    (see their doc comments above). ───────────────────────────────
-    PositionState pos;
-    double prev_exec = 0.0;
-
-    // long long (not int): num_trades is bounded by n and accumulated one
-    // increment at a time, so it can't itself exceed n -- kept wide here
-    // and only checked-narrowed to the public BacktestResult::num_trades
-    // (int) field at the end, rather than risking silent int-overflow
-    // during accumulation for a pathologically trade-dense huge series.
-    long long num_trades = 0;
-    long long n_wins     = 0;
-    double gross_win  = 0.0, gross_loss = 0.0, sum_tr = 0.0;
-
-    double equity = initial_capital;
-    double peak   = initial_capital;
-    double mdd    = 0.0;
-    double sum_r  = 0.0;
-    // Seeded with bar 0's excess, 0.0 - 0.0, as run_strategy()'s sum starts.
-    double sum_excess = 0.0 + (0.0 - 0.0);
-    ReturnRange after_bar0;
-
-    auto fold_trade = [&](double tr) {
-        ++num_trades;
-        sum_tr += tr;
-        if (tr > 0.0) { ++n_wins; gross_win += tr; }
-        else gross_loss += std::abs(tr);
-    };
-
-    for (std::size_t i = 1; i < n; ++i) {
-        // Same lot accounting as run_strategy() above, read off the same
-        // running equity. This kernel is what batch_run_strategy / the
-        // parameter grid / walk-forward call, so a trade statistic that
-        // disagreed with run_strategy's here would mis-RANK strategies, not
-        // just mis-report one.
-        const double exec_i = signals[i - 1];
-        const double pdiff  = exec_i - prev_exec;
-        const double tcost  = std::abs(pdiff) * cost_per_unit;
-
-        double strat_ret_i =
-            gross_return_at(prices, signals, ref_prices, i) - tcost;
-        if (fin.on) strat_ret_i += financing_at(signals, ref_prices, i, fin);
-
-        const double equity_before = equity;
-        equity *= (1.0 + strat_ret_i);
-        if (equity > peak) peak = equity;
-        if (peak > 0.0) {
-            const double dd = (equity - peak) / peak;
-            if (dd < mdd) mdd = dd;
-        }
-
-        sum_r += strat_ret_i;
-        sum_excess += strat_ret_i - fin.excess_rate(i);
-        if (fin.on) after_bar0.add(strat_ret_i);
-
-        if (pdiff != 0.0) {
-            const auto tc = apply_position_event(
-                pos, exec_i, prev_exec, equity_before, equity,
-                held_leg_at(prices, signals, ref_prices, i), cost_per_unit);
-            if (tc.completed) fold_trade(tc.return_pct);
-        }
-
-        prev_exec = exec_i;
-    }
-
-    // Flush a lot still open at the last bar (mirrors run_strategy()).
-    const auto final_tc = flush_open_lot(pos, equity);
-    if (final_tc.completed) fold_trade(final_tc.return_pct);
-
-    r.final_equity = equity;
-    r.total_return = (r.final_equity - initial_capital) / initial_capital;
-    r.max_drawdown = mdd;
-
-    const double mean_r = sum_r / n_d;
-
-    // ── Calmar: same formula/placement as run_strategy() ─────────────────────
-    if (n > 1 && initial_capital > 0.0) {
-        const double abs_mdd = std::abs(mdd);
-        // N level observations span N-1 return INTERVALS, not N. Python was
-        // corrected to (len-1)/periods_per_year; this kernel still divided by
-        // n, so the two backends disagreed about the same backtest --
-        // measured at 4.01% relative divergence on a 21-bar series, 1.79% at
-        // 63 and 0.51% at 252. Negligible on long histories, material on the
-        // short windows a walk-forward fold actually uses.
-        const double elapsed_years =
-            static_cast<double>(n - 1) / periods_per_year;
-        double ann_ret;
-        if (r.final_equity <= 0.0) {
-            // A wiped-out position has no real compound growth rate:
-            // (final/initial) <= 0 raised to a fractional power is NaN.
-            // Python reports -1.0 (total loss, -100%/yr) and computes Calmar
-            // from it; this branch used to be skipped entirely, leaving
-            // calmar_ratio at its 0.0 default -- so the same wiped-out
-            // backtest scored 0.0 natively (reads as "neutral") against
-            // -1.0 in Python.
-            ann_ret = -1.0;
-        } else {
-            ann_ret = std::pow(r.final_equity / initial_capital,
-                               1.0 / elapsed_years) - 1.0;
-        }
-        r.calmar_ratio =
-            (abs_mdd > 0.0) ? ann_ret / abs_mdd : undefined_ratio(ann_ret);
-    }
-
-    // ── Pass 2: recompute strat_ret[i] on demand (no state carried across
-    //    iterations -- exec_i/prev_exec are both directly index-derivable)
-    //    to get variance and downside deviation now that mean_r is known.
-    //    Seeded with index 0's implicit strat_ret[0]=0.0 term. ────────────
-    const double mean_excess = sum_excess / n_d;
-
-    double sum_sq = mean_r * mean_r;
-    // Bar 0's strat_ret is identically 0.0, and so is its EXCESS: nothing
-    // accrues over the bar the account opens on (see run_strategy()). The
-    // loop below starts at i=1, so that bar's downside term is seeded here,
-    // as min(excess, 0)^2 -- the same expression run_strategy() uses, which
-    // is 0 at every rate. It was min(-rf, 0)^2, a period of the rate charged
-    // to a bar over which none accrued.
-    const double bar0_down = std::min(0.0 - 0.0, 0.0);
-    double down_sq_sum = bar0_down * bar0_down;
-
-    for (std::size_t i = 1; i < n; ++i) {
-        const double exec_i      = signals[i - 1];
-        const double prev_exec_i = (i >= 2) ? signals[i - 2] : 0.0;
-        const double pdiff       = exec_i - prev_exec_i;
-        const double tcost       = std::abs(pdiff) * cost_per_unit;
-        double strat_ret_i =
-            gross_return_at(prices, signals, ref_prices, i) - tcost;
-        if (fin.on) strat_ret_i += financing_at(signals, ref_prices, i, fin);
-
-        const double d = strat_ret_i - mean_r;
-        sum_sq += d * d;
-
-        const double down_d = std::min(strat_ret_i - fin.excess_rate(i), 0.0);
-        down_sq_sum += down_d * down_d;
-    }
-
-    const double sample_std = (n > 1) ? std::sqrt(sum_sq / (n_d - 1.0)) : 0.0;
-    r.annualized_vol = sample_std * std::sqrt(periods_per_year);
-    // NaN, NOT 0.0, when there is no dispersion -- matching
-    // metrics/risk_metrics.py::sharpe_ratio, whose comment states the
-    // reason: "zero would read as 'no edge', which is a measurement. It is
-    // undefined." The divergence was not cosmetic. In backtest_grid a
-    // no-trade combination scored 0.0 natively and sorted ABOVE genuinely
-    // losing combinations, where in Python it sorts to the bottom as NaN --
-    // so the two backends ranked the same grid differently. The identical
-    // bug class was found and fixed for CALMAR in this file and missed here.
-    r.sharpe_ratio   = (sample_std > 0.0)
-        ? (mean_excess / sample_std) * std::sqrt(periods_per_year) : kNaN;
-    if (fin.on && after_bar0.flat(n)) r.sharpe_ratio = kNaN;
-
-    const double down_dev = std::sqrt(down_sq_sum / n_d) * std::sqrt(periods_per_year);
-    r.sortino_ratio = (down_dev > 0.0)
-        ? (mean_excess * periods_per_year) / down_dev
-        : undefined_ratio(mean_excess);
-
-    // ── Trade statistics ──────────────────────────────────────────────────────
-    r.num_trades = numerics::checked_narrow_to_int(
-        static_cast<std::size_t>(num_trades), "run_strategy_summary: num_trades");
-    if (r.num_trades > 0) {
-        r.win_rate           = static_cast<double>(n_wins) / r.num_trades;
-        // The same expression as run_strategy() -- see profit_factor_of.
-        r.profit_factor      = profit_factor_of(gross_win, gross_loss);
-        r.avg_trade_return_pct = sum_tr / r.num_trades;
-    }
-
-    return r;
+    const BarTerms terms(prices, ref_prices, n, fin);
+    const SummaryInputs in{terms.first, terms.intraday, terms.excess, n,
+                           initial_capital, commission_pct + slippage_pct,
+                           periods_per_year, fin};
+    return summary_of(in, signals);
 }
 
 // ── run_portfolio_simulation ─────────────────────────────────────────────────
@@ -1191,16 +1461,21 @@ std::size_t run_portfolio_simulation(
 
 // ── batch_run_strategy ────────────────────────────────────────────────────────
 //
-// Each test index t is fully independent: run_strategy_summary() is a pure
-// function of its own (prices, signals_flat + t*n, n, ...) slice, with no
-// shared mutable state and no RNG -- unlike simulate_forward_paths_into
+// Each test index t is fully independent: its summary is a pure function of
+// its own (signals_flat + t*n) slice and the bar terms every test
+// shares, which are formed once before the region and only read inside it.
+// No shared mutable state and no RNG -- unlike simulate_forward_paths_into
 // (monte_carlo.cpp), no per-thread setup is needed before the loop, so the
 // simpler combined `#pragma omp parallel for` form is correct here (that
 // file's nested `#pragma omp parallel { ... #pragma omp for ... }` form
 // exists specifically to declare a thread-local RNG once per thread, which
-// this loop has no equivalent need for). `results` must be pre-sized via
-// resize() and written through indexed assignment -- reserve()+push_back()
-// is not thread-safe across concurrent writers.
+// this loop has no equivalent need for). The loop runs over PAIRS of tests,
+// t = 2p and 2p+1, the last one alone when the count is odd: pass 2 of the
+// two runs in one walk (summary_of_two), each test's sums in its own order,
+// so which tests share a walk -- and so the thread count -- never reaches a
+// result. `results` must be pre-sized via resize() and written through
+// indexed assignment -- reserve()+push_back() is not thread-safe across
+// concurrent writers.
 std::vector<BacktestResult> batch_backtest_crossover(
     const double* prices,
     const double* indicators,
@@ -1250,11 +1525,46 @@ std::vector<BacktestResult> batch_backtest_crossover(
         }
     }
 
-    const long long num_combos_ll = static_cast<long long>(num_combos);
+    // The bar terms every combination reads, formed here where an
+    // allocation that throws is still safe.
+    const PerBarFinancing fin =
+        per_bar_financing(financing, periods_per_year, risk_free_rate);
+    const BarTerms terms(prices, ref_prices, n, fin);
+    const SummaryInputs in{terms.first, terms.intraday, terms.excess, n,
+                           initial_capital, commission_pct + slippage_pct,
+                           periods_per_year, fin};
 
-    // Each combination is independent, and each thread needs exactly one
-    // signal buffer for the whole run -- allocated ONCE per thread rather
-    // than per combination.
+    // Combination ti's signal into `signal`.
+    auto build_signal = [&](std::size_t ti, double* signal) {
+        const double* fast =
+            indicators + static_cast<std::size_t>(pair_idx[ti * 2]) * n;
+        const double* slow =
+            indicators + static_cast<std::size_t>(pair_idx[ti * 2 + 1]) * n;
+        for (std::size_t i = 0; i < n; ++i) {
+            // A NaN on either side (warm-up) makes the comparison false,
+            // which is exactly what the pandas `fast > slow` produces.
+            signal[i] = (fast[i] > slow[i]) ? 1.0 : 0.0;
+        }
+    };
+    // Combinations 2p and 2p+1 (2p alone when it is the last), with
+    // `signals` holding room for two.
+    auto run_pair = [&](std::size_t p, double* signals) {
+        const std::size_t ta = 2 * p;
+        build_signal(ta, signals);
+        if (ta + 1 < num_combos) {
+            build_signal(ta + 1, signals + n);
+            summary_of_two(in, signals, signals + n, results[ta], results[ta + 1]);
+        } else {
+            results[ta] = summary_of(in, signals);
+        }
+    };
+
+    const std::size_t num_pairs    = (num_combos + 1) / 2;
+    const long long   num_pairs_ll = static_cast<long long>(num_pairs);
+
+    // Each pair of combinations is independent, and each thread needs
+    // exactly one two-signal buffer for the whole run -- allocated ONCE per
+    // thread rather than per pair.
     //
     // That allocation is still INSIDE the structured block, which the
     // previous comment here claimed to have avoided ("a per-iteration
@@ -1262,61 +1572,37 @@ std::vector<BacktestResult> batch_backtest_crossover(
     // since a std::bad_alloc escaping a structured block is undefined") --
     // moving it from the loop body to the region prologue changed when it
     // happens, not whether an escape is possible. With `n` up to 100,000
-    // bars this is a real ~800 KB allocation per thread, so the flag below
+    // bars this is a real ~1.6 MB allocation per thread, so the flag below
     // makes the guarantee true instead of merely asserted: nothing
     // propagates out of the region, and the failure is rethrown outside it.
     bool region_error = false;
 #ifdef _OPENMP
-    const sqt::omp_policy::parallel_call omp_call(num_combos, n, sqt::omp_policy::cost::batch_backtest_crossover);
+    const sqt::omp_policy::parallel_call omp_call(num_pairs, 2 * n, sqt::omp_policy::cost::batch_backtest_crossover);
 #pragma omp parallel reduction(||: region_error) \
     if(omp_call.parallel()) \
     num_threads(sqt::omp_policy::max_threads() > 0 \
                 ? sqt::omp_policy::max_threads() : omp_get_max_threads())
     {
-        std::vector<double> signal;
+        std::vector<double> signals;
         try {
-            signal.assign(n, 0.0);
+            signals.assign(2 * n, 0.0);
         } catch (...) {
             region_error = true;
         }
 #pragma omp for schedule(guided)
-        for (long long t = 0; t < num_combos_ll; ++t) {
+        for (long long p = 0; p < num_pairs_ll; ++p) {
             if (region_error) continue;  // this thread's buffer never allocated
             try {
-                const std::size_t ti = static_cast<std::size_t>(t);
-                const double* fast =
-                    indicators + static_cast<std::size_t>(pair_idx[ti * 2]) * n;
-                const double* slow =
-                    indicators + static_cast<std::size_t>(pair_idx[ti * 2 + 1]) * n;
-                for (std::size_t i = 0; i < n; ++i) {
-                    // A NaN on either side (warm-up) makes the comparison false,
-                    // which is exactly what the pandas `fast > slow` produces.
-                    signal[i] = (fast[i] > slow[i]) ? 1.0 : 0.0;
-                }
-                results[ti] = run_strategy_summary(
-                    prices, signal.data(), n,
-                    initial_capital, commission_pct, slippage_pct,
-                    periods_per_year, ref_prices, risk_free_rate, financing);
+                run_pair(static_cast<std::size_t>(p), signals.data());
             } catch (...) {
                 region_error = true;
             }
         }
     }
 #else
-    std::vector<double> signal(n, 0.0);
-    for (long long t = 0; t < num_combos_ll; ++t) {
-        const std::size_t ti = static_cast<std::size_t>(t);
-        const double* fast =
-            indicators + static_cast<std::size_t>(pair_idx[ti * 2]) * n;
-        const double* slow =
-            indicators + static_cast<std::size_t>(pair_idx[ti * 2 + 1]) * n;
-        for (std::size_t i = 0; i < n; ++i)
-            signal[i] = (fast[i] > slow[i]) ? 1.0 : 0.0;
-        results[ti] = run_strategy_summary(
-            prices, signal.data(), n,
-            initial_capital, commission_pct, slippage_pct,
-            periods_per_year, ref_prices, risk_free_rate, financing);
-    }
+    std::vector<double> signals(2 * n, 0.0);
+    for (long long p = 0; p < num_pairs_ll; ++p)
+        run_pair(static_cast<std::size_t>(p), signals.data());
 #endif
     if (region_error) {
         throw std::runtime_error(
@@ -1353,32 +1639,40 @@ std::vector<BacktestResult> batch_run_strategy(
     // unreachable rather than merely unlikely.
     (void)numerics::checked_narrow_to_int(n, "batch_run_strategy: bars per test");
 
-    // Signed loop variable: MSVC's OpenMP 2.0 canonical-for-loop form
-    // requires a signed integer induction variable, not std::size_t.
-    const long long num_tests_ll = static_cast<long long>(num_tests);
+    // The bar terms every test reads, formed here for the same
+    // reason: an allocation that throws is safe outside the region.
+    const PerBarFinancing fin =
+        per_bar_financing(financing, periods_per_year, risk_free_rate);
+    const BarTerms terms(prices, ref_prices, n, fin);
+    const SummaryInputs in{terms.first, terms.intraday, terms.excess, n,
+                           initial_capital, commission_pct + slippage_pct,
+                           periods_per_year, fin};
+
+    // Tests 2p and 2p+1, the last alone when the count is odd (see the
+    // note above batch_backtest_crossover). Signed loop variable: MSVC's
+    // OpenMP 2.0 canonical-for-loop form requires a signed integer
+    // induction variable, not std::size_t.
+    const std::size_t num_pairs    = (num_tests + 1) / 2;
+    const long long   num_pairs_ll = static_cast<long long>(num_pairs);
 
 #ifdef _OPENMP
     // Work-based, not count-based: two tiny backtests cost more in thread
     // startup than they save, and this library often runs inside something
     // already parallel. See sqt::omp_policy.
-    const sqt::omp_policy::parallel_call omp_call(num_tests, n, sqt::omp_policy::cost::batch_run_strategy);
+    const sqt::omp_policy::parallel_call omp_call(num_pairs, 2 * n, sqt::omp_policy::cost::batch_run_strategy);
     #pragma omp parallel for schedule(guided) \
         if(omp_call.parallel()) \
         num_threads(sqt::omp_policy::max_threads() > 0 \
                     ? sqt::omp_policy::max_threads() : omp_get_max_threads())
 #endif
-    for (long long t = 0; t < num_tests_ll; ++t) {
-        results[static_cast<std::size_t>(t)] = run_strategy_summary(
-            prices,
-            signals_flat + static_cast<std::size_t>(t) * n,
-            n,
-            initial_capital,
-            commission_pct,
-            slippage_pct,
-            periods_per_year,
-            ref_prices,
-            risk_free_rate,
-            financing);
+    for (long long p = 0; p < num_pairs_ll; ++p) {
+        const std::size_t ta = 2 * static_cast<std::size_t>(p);
+        const double* signals_a = signals_flat + ta * n;
+        if (ta + 1 < num_tests) {
+            summary_of_two(in, signals_a, signals_a + n, results[ta], results[ta + 1]);
+        } else {
+            results[ta] = summary_of(in, signals_a);
+        }
     }
     return results;
 }

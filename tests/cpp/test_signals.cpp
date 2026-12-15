@@ -164,6 +164,50 @@ static void test_vwap_stays_flat_without_sufficient_drop() {
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
+// ── Both machines against the plain if/else reading of their rules ─────────
+//
+// The kernels step the position as k ^ (in_pos & m) from the bar's own
+// compares. This walks the rules the obvious way -- a NaN band or VWAP
+// carries the position, a flat book enters, a long one leaves -- over
+// random bars with NaN warm-ups, NaN holes in the bands and in the close,
+// and exact ties on both bands.
+
+static double lcg_uniform(unsigned long long& state) {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<double>(state >> 11) / 9007199254740992.0;  // [0, 1)
+}
+
+static void test_machines_match_the_if_else_rules() {
+    unsigned long long state = 4321;
+    for (const std::size_t n : {1u, 2u, 3u, 17u, 1000u}) {
+        std::vector<double> close(n), hi(n), lo(n), vwap(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            close[i] = 100.0 + std::floor(lcg_uniform(state) * 8.0);
+            hi[i]    = 100.0 + std::floor(lcg_uniform(state) * 8.0);  // ties with close
+            lo[i]    = 100.0 + std::floor(lcg_uniform(state) * 8.0);
+            vwap[i]  = 100.0 + std::floor(lcg_uniform(state) * 8.0);
+            if (i < 3 || lcg_uniform(state) < 0.05) { hi[i] = kNaN; vwap[i] = kNaN; }
+            if (lcg_uniform(state) < 0.05) lo[i] = kNaN;
+            if (lcg_uniform(state) < 0.03) close[i] = kNaN;
+        }
+        const auto donch = sqt::donchian_state_machine(close.data(), hi.data(), lo.data(), n);
+        const auto vw    = sqt::vwap_reversion_state_machine(close.data(), vwap.data(), 0.01, n);
+        bool long_d = false, long_v = false;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!std::isnan(hi[i]) && !std::isnan(lo[i])) {
+                if (!long_d && close[i] >= hi[i]) long_d = true;
+                else if (long_d && close[i] <= lo[i]) long_d = false;
+            }
+            if (!std::isnan(vwap[i])) {
+                if (!long_v && close[i] <= vwap[i] * (1.0 - 0.01)) long_v = true;
+                else if (long_v && close[i] >= vwap[i]) long_v = false;
+            }
+            CHECK(donch[i] == (long_d ? 1.0 : 0.0));
+            CHECK(vw[i] == (long_v ? 1.0 : 0.0));
+        }
+    }
+}
+
 int main() {
     test_donchian_empty_input();
     test_donchian_enters_long_on_breakout();
@@ -178,6 +222,8 @@ int main() {
     test_vwap_nan_warmup_outputs_zero();
     test_vwap_nan_does_not_update_state();
     test_vwap_stays_flat_without_sufficient_drop();
+
+    test_machines_match_the_if_else_rules();
 
     std::printf("\n%d / %d tests passed.\n",
                 g_tests_run - g_tests_failed, g_tests_run);

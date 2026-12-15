@@ -224,8 +224,9 @@ class TestOpenMpGovernance:
             / "backtest.cpp"
         ).read_text(encoding="utf-8")
         assert "if(num_tests > 1)" not in source
-        # A counted call decides with worth_parallel on (tasks, units, cost).
-        assert "parallel_call omp_call(num_tests, n," in source
+        # A counted call decides with worth_parallel on (tasks, units, cost);
+        # the batch's tasks are pairs of tests, two tests' bars each.
+        assert "parallel_call omp_call(num_pairs, 2 * n," in source
 
     def test_results_are_identical_under_a_single_thread(self, monkeypatch):
         """Whatever the policy decides, the numbers must not depend on it."""

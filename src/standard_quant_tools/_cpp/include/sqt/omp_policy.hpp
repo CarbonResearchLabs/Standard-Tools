@@ -150,8 +150,13 @@ struct serial_cost {
  */
 namespace cost {
 // backtest.cpp. Unit: one bar of one test / one bar of one indicator pair.
-constexpr serial_cost batch_run_strategy{3.8, 0.0};
-constexpr serial_cost batch_backtest_crossover{5.0, 0.0};
+// Were 3.8 and 5.0 until the batch shared its price quotients and ran its
+// tests in pairs: re-measured as the same slope with crossover signals at
+// 252 and 2,000 bars, old and new builds alternating on one pinned core,
+// the new costs were 0.62-0.76x and 0.73-0.78x of the old, which on the
+// machine above puts them at 2.7 and 3.7.
+constexpr serial_cost batch_run_strategy{2.7, 0.0};
+constexpr serial_cost batch_backtest_crossover{3.7, 0.0};
 // cointegration.cpp. Unit: one bar of one pair. 140 ns at 252 bars and
 // 250 ns at 1,260: the automatic lag search grows with the series.
 constexpr serial_cost engle_granger{140.0, 0.0};

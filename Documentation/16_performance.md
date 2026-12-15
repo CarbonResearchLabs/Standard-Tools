@@ -223,9 +223,14 @@ self-compare instead of `std::isnan`. At 200,000 bars they now tie numba
 (Donchian 635 against 609 µs), and the VWAP loop is faster (605 against
 1,097 µs). At 2,500 bars they are still about half numba's speed (6.9
 against 3.6 µs). About 1 µs of that is the binding's argument handling,
-which numba's in-process call does not pay. So the dispatch is unchanged:
-the native kernel serves a cold process, and numba serves a process that
-has already compiled it.
+which numba's in-process call does not pay. The position has since been
+kept as an unsigned stepped by `k ^ (in_pos & m)`, with `k` and `m` taken
+from the bar's own compares, so one AND and one XOR sit on the carried
+chain: the Python call went from 8.2–9.1 to 6.4–6.5 µs (Donchian) and
+7.2–8.4 to 5.1–5.3 µs (VWAP) at 2,500 bars, and 1.2–1.3× faster at
+200,000, against numba's 4.3–4.9 µs on the same core, with the same
+output bits. So the dispatch is unchanged: the native kernel serves a cold
+process, and numba serves a process that has already compiled it.
 
 **The delta-hedge simulation's `exp`.** Each path compounds one
 `math.exp` factor per hedge, and that used to be a Python call per value.
@@ -742,8 +747,8 @@ size at which each goes parallel is 150,000 ns over the cost of one task:
 | `simulate_forward_paths` | one day of one path, plus 730 ns a path | 1.9 | 195 paths at 21 days, 125 at 252 | 50,000 units |
 | `simulate_forward_paths_terminal` | one day of one path, plus 740 ns a path | 1.0 | 198 paths at 21 days, 152 at 252 | 50,000 units |
 | `technical_indicators_panel` | one bar of one ticker for one indicator | the requested indicators' mean: RSI and ATR 6.5, ADX 10, Bollinger 20, stochastic 45 | about 8,500 units for all five (17.6 ns): 7 tickers of 252 bars | 50,000 units |
-| `batch_run_strategy` | one bar of one test | 3.8 | about 39,500 units: 20 tests of 2,000 bars | 50,000 units |
-| `batch_backtest_crossover` | one bar of one pair | 5.0 | 30,000 units: 120 pairs of 252 bars | 50,000 units |
+| `batch_run_strategy` | one bar of one test | 2.7 | about 55,600 units: 28 tests of 2,000 bars | 50,000 units |
+| `batch_backtest_crossover` | one bar of one pair | 3.7 | about 40,500 units: 161 pairs of 252 bars | 50,000 units |
 | `implied_volatility_batch` | 500 a contract | 0.95 | 316 contracts | 100 contracts |
 | `black_scholes_greeks_batch` | 50 a valuation | 1.2 | 2,500 valuations, for a selection of greeks too | 1,000 valuations |
 | `fit_preprocess_stats` | one value (rows × columns) | 13 | about 11,500 values | 50,000 values |
