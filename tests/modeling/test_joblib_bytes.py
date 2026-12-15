@@ -167,12 +167,9 @@ class TestTheNodeRecords:
         forest = _forest(X, y)
         written = _saved(tmp_path, forest, "fit")
         loads = [joblib.load(io.BytesIO(written)) for _ in range(3)]
-        plain = []
-        for loaded in loads:
-            buffer = io.BytesIO()
-            joblib.dump(loaded, buffer)
-            plain.append(buffer.getvalue())
-        assert len(set(plain)) > 1
+        # Whether plain joblib's re-dumps differ depends on what the allocator
+        # left in the padding: they differ under the usual allocators and can
+        # agree under AddressSanitizer's. Only the property below is asserted.
         redumps = [_saved(tmp_path, m, f"load{i}") for i, m in enumerate(loads)]
         assert len(set(redumps)) == 1
         for loaded in loads:
