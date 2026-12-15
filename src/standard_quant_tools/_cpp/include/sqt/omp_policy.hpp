@@ -41,7 +41,7 @@ namespace omp_policy {
  * kMinSerialNs, 150 us.
  *
  * A single unit threshold could not do this: one unit is 1 ns of work in the
- * implied-volatility solve and 140 ns in an Engle-Granger test, so the old
+ * implied-volatility solve and 90 ns in an Engle-Granger test, so the old
  * 50,000-unit default was right for the option kernels and held back the
  * others until they had milliseconds of serial work. From 150 us the
  * parallel path measured 1.4-7x faster than the serial one on back-to-back
@@ -157,9 +157,11 @@ namespace cost {
 // machine above puts them at 2.7 and 3.7.
 constexpr serial_cost batch_run_strategy{2.7, 0.0};
 constexpr serial_cost batch_backtest_crossover{3.7, 0.0};
-// cointegration.cpp. Unit: one bar of one pair. 140 ns at 252 bars and
-// 250 ns at 1,260: the automatic lag search grows with the series.
-constexpr serial_cost engle_granger{140.0, 0.0};
+// cointegration.cpp. Unit: one bar of one pair. 90 ns at 252 bars and
+// about 140 ns at 1,260: the automatic lag search grows with the series.
+// Re-measured 2026-12-15, when the lag search's factorization began summing
+// four columns at a time (it was 140 ns and 250 ns).
+constexpr serial_cost engle_granger{90.0, 0.0};
 // garch_fit.cpp. Unit: one residual of one start's fit, every evaluation
 // that start takes, L-BFGS-B and the Newton polish together. 190-240 ns
 // over 8 series of 100-500 residuals (the evaluations a start takes vary
@@ -167,10 +169,12 @@ constexpr serial_cost engle_granger{140.0, 0.0};
 // Below that, three threads measured no faster on a call made after the
 // workers went idle; from 300 they were 1.4-2.5x.
 constexpr serial_cost garch_fit{190.0, 0.0};
-// hurst.cpp. Unit: one bar of one window. 25-34 ns (DFA) and 34-48 ns
-// (R/S) for windows of 252 and 100 bars.
-constexpr serial_cost hurst_dfa{25.0, 0.0};
-constexpr serial_cost hurst_rs{34.0, 0.0};
+// hurst.cpp. Unit: one bar of one window. 6.5-8.5 ns (DFA) and 9.5-11 ns
+// (R/S) for windows of 100 and 252 bars. Re-measured 2026-12-15, when the
+// per-window set-up moved out of the loop and windows went four to a pass
+// (they were 25-34 ns and 34-48 ns).
+constexpr serial_cost hurst_dfa{6.5, 0.0};
+constexpr serial_cost hurst_rs{9.5, 0.0};
 // indicators.cpp. Unit: one bar of one ticker for one indicator; the panel
 // averages the costs of the indicators a call asks for. The stochastic
 // oscillator was 45 ns with monotonic deques; from block extremes it

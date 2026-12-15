@@ -126,6 +126,13 @@ endif()
 sqt_cpp_test(test_hurst sqt_hurst_impl)
 add_test(NAME cpp_hurst COMMAND test_hurst)
 
+# The same tests against rolling_hurst's plain-double four-window lanes, the
+# path a target without SSE2 compiles, held here to the same bits on x86.
+sqt_kernel_library(sqt_hurst_portable_quad_impl ON hurst.cpp)
+target_compile_definitions(sqt_hurst_portable_quad_impl PRIVATE SQT_PORTABLE_QUAD)
+sqt_cpp_test(test_hurst_portable_quad sqt_hurst_portable_quad_impl)
+add_test(NAME cpp_hurst_portable_quad COMMAND test_hurst_portable_quad)
+
 sqt_cpp_test(test_panel_stats sqt_panel_stats_impl)
 add_test(NAME cpp_panel_stats COMMAND test_panel_stats)
 

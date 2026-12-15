@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -940,6 +941,234 @@ static void test_batch_coint_empty_is_a_noop() {
     CHECK_TRUE(true);  // reaching here without a crash is the assertion
 }
 
+// ── Columns summed four at a time: the same bits as one at a time ───────────
+//
+// lstsq_nested_rss sums four columns per pass over the rows, and lstsq_as
+// sums four pivot candidates per pass. Each sum keeps its own order, so the
+// factorization must be the one the column-at-a-time loops produce, to the
+// bit. The references below are those loops, written out.
+
+static bool same_bits(const double* a, const double* b, std::size_t n) {
+    return n == 0 || std::memcmp(a, b, n * sizeof(double)) == 0;
+}
+
+// lstsq_nested_rss summing one column at a time.
+static void reference_nested_rss(double* A, double* b, int T, int k,
+                                 double* out_rss, unsigned char* out_ok) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (int j = 0; j <= k; ++j) { out_rss[j] = nan; out_ok[j] = 0; }
+    if (k < 1 || T < 1) return;
+    const std::size_t T_sz = static_cast<std::size_t>(T);
+    auto col = [&](int j) { return A + static_cast<std::size_t>(j) * T_sz; };
+    for (int j = 0; j < k; ++j) {
+        double* cj = col(j);
+        double nrm = 0.0;
+        for (int i = 0; i < T; ++i) nrm += cj[i] * cj[i];
+        nrm = std::sqrt(nrm);
+        if (nrm > 0.0 && std::isfinite(nrm)) {
+            const double inv = 1.0 / nrm;
+            for (int i = 0; i < T; ++i) cj[i] *= inv;
+        }
+    }
+    const int kk = (k < T) ? k : T;
+    std::vector<double> v(T_sz);
+    for (int j = 0; j < kk; ++j) {
+        double* cj = col(j);
+        double normx = 0.0;
+        for (int i = j; i < T; ++i) normx += cj[i] * cj[i];
+        normx = std::sqrt(normx);
+        if (!(normx > 0.0)) continue;
+        const double alpha = (cj[j] > 0.0) ? -normx : normx;
+        v[static_cast<std::size_t>(j)] = cj[j] - alpha;
+        for (int i = j + 1; i < T; ++i) v[static_cast<std::size_t>(i)] = cj[i];
+        double vtv = 0.0;
+        for (int i = j; i < T; ++i) vtv += v[static_cast<std::size_t>(i)] * v[static_cast<std::size_t>(i)];
+        if (!(vtv > 0.0)) continue;
+        for (int c = j; c <= k; ++c) {
+            double* x = (c < k) ? col(c) : b;
+            double s = 0.0;
+            for (int i = j; i < T; ++i) s += v[static_cast<std::size_t>(i)] * x[i];
+            s = 2.0 * s / vtv;
+            for (int i = j; i < T; ++i) x[i] -= s * v[static_cast<std::size_t>(i)];
+        }
+    }
+    double rmax = 0.0;
+    for (int j = 0; j < kk; ++j) rmax = std::max(rmax, std::abs(col(j)[j]));
+    const double rtol = 1e-12 * rmax;
+    bool ok = true;
+    out_ok[0] = 1;
+    for (int j = 0; j < kk; ++j) {
+        if (!(std::abs(col(j)[j]) > rtol)) ok = false;
+        out_ok[j + 1] = ok ? 1u : 0u;
+    }
+    double acc = 0.0;
+    for (int i = T - 1; i >= kk; --i) acc += b[i] * b[i];
+    out_rss[kk] = acc;
+    for (int j = kk - 1; j >= 0; --j) { acc += b[j] * b[j]; out_rss[j] = acc; }
+}
+
+// lstsq_colmajor's factorization with its pivot sums one column at a time
+// and the reflector norm summed again after the swap. Leaves A and b as the
+// factorization does; returns the pivot order.
+static std::vector<int> reference_pivoted_qr(double* A, double* b, int T, int k) {
+    const std::size_t T_sz = static_cast<std::size_t>(T);
+    auto at = [&](int i, int j) -> double& { return A[static_cast<std::size_t>(j) * T_sz + static_cast<std::size_t>(i)]; };
+    std::vector<int> perm(static_cast<std::size_t>(k));
+    for (int j = 0; j < k; ++j) perm[static_cast<std::size_t>(j)] = j;
+    for (int j = 0; j < k; ++j) {
+        double nrm = 0.0;
+        for (int i = 0; i < T; ++i) nrm += at(i, j) * at(i, j);
+        nrm = std::sqrt(nrm);
+        if (nrm > 0.0 && std::isfinite(nrm)) {
+            const double inv = 1.0 / nrm;
+            for (int i = 0; i < T; ++i) at(i, j) *= inv;
+        }
+    }
+    std::vector<double> v(T_sz);
+    for (int j = 0; j < k; ++j) {
+        int piv = j;
+        double best = -1.0;
+        for (int c = j; c < k; ++c) {
+            double s = 0.0;
+            for (int i = j; i < T; ++i) s += at(i, c) * at(i, c);
+            if (s > best) { best = s; piv = c; }
+        }
+        if (piv != j) {
+            for (int i = 0; i < T; ++i) std::swap(at(i, j), at(i, piv));
+            std::swap(perm[static_cast<std::size_t>(j)], perm[static_cast<std::size_t>(piv)]);
+        }
+        double normx = 0.0;
+        for (int i = j; i < T; ++i) normx += at(i, j) * at(i, j);
+        normx = std::sqrt(normx);
+        if (!(normx > 0.0)) continue;
+        const double alpha = (at(j, j) > 0.0) ? -normx : normx;
+        v[static_cast<std::size_t>(j)] = at(j, j) - alpha;
+        for (int i = j + 1; i < T; ++i) v[static_cast<std::size_t>(i)] = at(i, j);
+        double vtv = 0.0;
+        for (int i = j; i < T; ++i) vtv += v[static_cast<std::size_t>(i)] * v[static_cast<std::size_t>(i)];
+        if (!(vtv > 0.0)) continue;
+        for (int c = j; c < k; ++c) {
+            double s = 0.0;
+            for (int i = j; i < T; ++i) s += v[static_cast<std::size_t>(i)] * at(i, c);
+            s = 2.0 * s / vtv;
+            for (int i = j; i < T; ++i) at(i, c) -= s * v[static_cast<std::size_t>(i)];
+        }
+        double sb = 0.0;
+        for (int i = j; i < T; ++i) sb += v[static_cast<std::size_t>(i)] * b[i];
+        sb = 2.0 * sb / vtv;
+        for (int i = j; i < T; ++i) b[i] -= sb * v[static_cast<std::size_t>(i)];
+    }
+    return perm;
+}
+
+// A column-major T x k design with the cases that take unusual branches: a
+// scale spread, an all-zero column, a duplicated column, and NaN.
+static void awkward_design(std::uint64_t& state, int T, int k, int variant,
+                           std::vector<double>& A, std::vector<double>& b) {
+    const std::size_t T_sz = static_cast<std::size_t>(T);
+    A.assign(T_sz * static_cast<std::size_t>(k), 0.0);
+    b.assign(T_sz, 0.0);
+    for (int c = 0; c < k; ++c) {
+        const double scale = (c % 3 == 2) ? 1e6 : 1.0;
+        for (int i = 0; i < T; ++i)
+            A[static_cast<std::size_t>(c) * T_sz + static_cast<std::size_t>(i)] =
+                pseudo_random(state) * scale;
+    }
+    for (int i = 0; i < T; ++i) b[static_cast<std::size_t>(i)] = pseudo_random(state);
+    if (variant == 1 && k > 2)  // an exactly-zero column
+        for (int i = 0; i < T; ++i) A[2 * T_sz + static_cast<std::size_t>(i)] = 0.0;
+    if (variant == 2 && k > 5)  // column 5 duplicates column 1
+        for (int i = 0; i < T; ++i)
+            A[5 * T_sz + static_cast<std::size_t>(i)] = A[T_sz + static_cast<std::size_t>(i)];
+    if (variant == 3 && k > 1)  // a NaN in one column
+        A[T_sz + static_cast<std::size_t>(T / 2)] = std::numeric_limits<double>::quiet_NaN();
+}
+
+static void test_nested_rss_four_column_sums_match_one_at_a_time() {
+    std::uint64_t state = 20261215;
+    std::vector<double> scratch;  // reused across sizes, as adf_test does
+    int compared = 0;
+    for (int k = 1; k <= 14; ++k) {
+        for (const int T : {1, 3, 5, 13, 40, 157}) {
+            for (int variant = 0; variant < 4; ++variant) {
+                std::vector<double> A, b;
+                awkward_design(state, T, k, variant, A, b);
+                std::vector<double> A_ref = A, b_ref = b;
+                const std::size_t k1 = static_cast<std::size_t>(k) + 1;
+                std::vector<double> rss(k1), rss_ref(k1);
+                std::vector<unsigned char> ok(k1), ok_ref(k1);
+                sqt::qr::lstsq_nested_rss(A.data(), b.data(), T, k, rss.data(), ok.data(), scratch);
+                reference_nested_rss(A_ref.data(), b_ref.data(), T, k, rss_ref.data(), ok_ref.data());
+                CHECK(same_bits(A.data(), A_ref.data(), A.size()));
+                CHECK(same_bits(b.data(), b_ref.data(), b.size()));
+                CHECK(same_bits(rss.data(), rss_ref.data(), k1));
+                CHECK(ok == ok_ref);
+                ++compared;
+            }
+        }
+    }
+    CHECK(compared == 14 * 6 * 4);
+}
+
+static void test_lstsq_four_pivot_sums_match_one_at_a_time() {
+    std::uint64_t state = 1215;
+    for (int k = 1; k <= 14; ++k) {
+        for (const int T : {14, 31, 120}) {
+            for (int variant = 0; variant < 4; ++variant) {
+                std::vector<double> A, b;
+                awkward_design(state, T, k, variant, A, b);
+                std::vector<double> A_ref = A, b_ref = b;
+                std::vector<int> perm(static_cast<std::size_t>(k));
+                (void)sqt::qr::lstsq_colmajor(A.data(), b.data(), T, k, perm.data());
+                const auto perm_ref = reference_pivoted_qr(A_ref.data(), b_ref.data(), T, k);
+                CHECK(same_bits(A.data(), A_ref.data(), A.size()));
+                CHECK(same_bits(b.data(), b_ref.data(), b.size()));
+                CHECK(perm == perm_ref);
+            }
+        }
+    }
+}
+
+static void test_batch_coint_reused_buffers_match_fresh_calls() {
+    // batch_engle_granger keeps one set of ADF buffers per thread for every
+    // pair it takes. A pair that leaves early (a constant spread, a NaN bar)
+    // and a pair with a long winning lag in between ordinary ones must still
+    // give exactly what a fresh engle_granger call gives.
+    const int n_bars = 420;
+    const int n_tickers = 6;
+    std::vector<double> panel(static_cast<std::size_t>(n_tickers) * n_bars);
+    for (int t = 0; t < n_tickers; ++t) {
+        auto s = random_walk(n_bars, static_cast<unsigned>(301 + t));
+        for (int i = 0; i < n_bars; ++i)
+            panel[static_cast<std::size_t>(t) * n_bars + static_cast<std::size_t>(i)] =
+                s[static_cast<std::size_t>(i)] + 100.0;
+    }
+    // Ticker 1 is ticker 0 doubled: an exactly collinear pair, constant spread.
+    for (int i = 0; i < n_bars; ++i)
+        panel[static_cast<std::size_t>(n_bars) + static_cast<std::size_t>(i)] =
+            2.0 * panel[static_cast<std::size_t>(i)];
+    panel[3 * static_cast<std::size_t>(n_bars) + 50] = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<int> pairs = {0, 2, 1, 0, 2, 3, 4, 5, 3, 4, 5, 0, 0, 1, 2, 5};
+    for (const int max_lag : {-1, 30}) {
+        const std::size_t n_pairs = pairs.size() / 2;
+        std::vector<double> out(n_pairs * static_cast<std::size_t>(sqt::kBatchCointCols));
+        sqt::batch_engle_granger(panel.data(), n_tickers, n_bars, pairs.data(), n_pairs,
+                                 max_lag, true, out.data());
+        for (std::size_t i = 0; i < n_pairs; ++i) {
+            const auto r = sqt::engle_granger(
+                panel.data() + static_cast<std::size_t>(pairs[i * 2]) * n_bars,
+                panel.data() + static_cast<std::size_t>(pairs[i * 2 + 1]) * n_bars,
+                n_bars, max_lag, true);
+            const double want[] = {r.intercept, r.hedge_ratio, r.adf_statistic,
+                                   static_cast<double>(r.optimal_lag), r.p_value,
+                                   r.cv_1pct, r.cv_5pct, r.cv_10pct, r.half_life,
+                                   static_cast<double>(r.n_obs),
+                                   r.cointegrated ? 1.0 : 0.0};
+            CHECK(same_bits(out.data() + i * sqt::kBatchCointCols, want, sqt::kBatchCointCols));
+        }
+    }
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main() {
@@ -972,6 +1201,7 @@ int main() {
     test_batch_coint_respects_pair_order();
     test_batch_coint_rejects_out_of_range_pair();
     test_batch_coint_empty_is_a_noop();
+    test_batch_coint_reused_buffers_match_fresh_calls();
 
     // qr::lstsq row-major vs column-major (the report pass's primitive)
     test_lstsq_layouts_are_bit_identical();
@@ -983,6 +1213,8 @@ int main() {
     test_nested_rss_flags_a_duplicated_column();
     test_nested_rss_handles_prefixes_beyond_T();
     test_nested_rss_scale_invariant();
+    test_nested_rss_four_column_sums_match_one_at_a_time();
+    test_lstsq_four_pivot_sums_match_one_at_a_time();
 
     test_eg_critical_values_ordered();
     test_eg_critical_values_match_mackinnon_2010_exactly();

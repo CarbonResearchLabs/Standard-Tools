@@ -32,6 +32,12 @@
   residual tests, and the rolling GARCH filter asks for that. The feature
   now takes half the time, with the same output: about 13× with the native
   fit.
+- **Rolling Hurst and Engle-Granger, faster with the same bits.**
+  `rolling_hurst` sets up each call's box sizes once and computes four
+  adjacent windows together: 2.8–4.6× on one thread. The Engle-Granger lag
+  search sums four columns per pass and a pair scan reuses its design
+  matrix: 1.5–2× from 1,000 bars. The parallel thresholds for both were
+  re-measured.
 - **Existing kernels reach more callers.**
   - `pairwise_correlation_summary` and the network features use the HRP
     Pearson kernel (100× at 500 assets).

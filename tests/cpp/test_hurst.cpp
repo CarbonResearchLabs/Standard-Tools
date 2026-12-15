@@ -19,7 +19,9 @@
 
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -318,8 +320,9 @@ static void test_rolling_hurst_invalid_method_throws() {
 
 // ── rolling_hurst OpenMP + scratch-buffer path vs. direct hurst_exponent() ──
 //
-// rolling_hurst_into() internally uses a scratch-buffer sibling
-// (hurst_exponent_scratch/dfa_impl) and (when _OPENMP) runs the
+// rolling_hurst_into() internally uses per-window functions over scratch
+// buffers (dfa_window/rs_window, four at a time with step 1) and (when
+// _OPENMP) runs the
 // window loop in parallel -- neither of those internal implementation
 // details is exposed, but their combined effect must produce EXACTLY the
 // values the public, unchanged hurst_exponent() would produce for the same
@@ -331,7 +334,7 @@ static void test_rolling_hurst_invalid_method_throws() {
 
 static void test_rolling_hurst_matches_direct_hurst_exponent_dfa() {
     // Tolerance, not bit-identical: rolling_hurst_into's internal "dfa"
-    // path uses dfa_onepass() (item H's one-pass sufficient-statistics
+    // path uses dfa_window() (item H's one-pass sufficient-statistics
     // reformulation), a genuine floating-point reassociation vs. the
     // public hurst_exponent()'s 3-pass dfa_impl(). Verified across a range
     // of series below, including deliberately ill-conditioned ones.
@@ -355,7 +358,7 @@ static void test_rolling_hurst_matches_direct_hurst_exponent_dfa() {
 }
 
 static void test_dfa_onepass_tolerance_ill_conditioned() {
-    // Item H's hard numerical-stability gate: dfa_onepass's sum-of-squares
+    // Item H's hard numerical-stability gate: dfa_window's sum-of-squares
     // style accumulation (Sy, Syy, S_jy) is, in general, less robust to
     // catastrophic cancellation than dfa_impl's deviation-from-mean style
     // (seg_mean subtracted before squaring). Stress-test with series shaped
@@ -384,7 +387,7 @@ static void test_dfa_onepass_tolerance_ill_conditioned() {
     // Extreme combination: strong trend AND tiny chunk-local variance --
     // as ill-conditioned as practically achievable, stress-testing the
     // negative-SSE guard's boundary (numerics::clamp_near_zero_sumsq in
-    // dfa_onepass) harder than either factor alone.
+    // dfa_window) harder than either factor alone.
     {
         auto noise = white_noise(400, /*seed=*/23);
         std::vector<double> v(400);
@@ -461,10 +464,81 @@ static void test_rolling_hurst_large_step_matches_direct() {
 }
 
 
+// ── Four windows at a time: the same bits as one ─────────────────────────────
+//
+// With step 1, rolling_hurst computes four adjacent windows together, one per
+// lane, and the count%4 windows left over one at a time. Each lane repeats a
+// lone window's arithmetic exactly, so every output must equal, bit for bit,
+// the same window computed alone -- a call whose input is just that window,
+// which has a count of one and so never takes the four-window path. Built
+// with SQT_PORTABLE_QUAD (test_hurst_portable_quad), the same test holds the
+// plain-double lanes to the same bits.
+
+static std::uint64_t bits_of(double x) {
+    std::uint64_t u;
+    std::memcpy(&u, &x, sizeof u);
+    return u;
+}
+
+// White noise with the inputs that take the unusual branches: a NaN, an
+// infinity, a run of exact zeros (no spread: R/S drops the size, DFA's SSE is
+// 0), a large offset, and a near-constant stretch (cancellation, the
+// negative-SSE clamp).
+static std::vector<double> awkward_series(int n, unsigned seed) {
+    auto v = white_noise(n, seed);
+    for (int i = 0; i < n; ++i) v[i] *= 0.01;
+    if (n > 60) v[60] = std::numeric_limits<double>::quiet_NaN();
+    if (n > 150) v[150] = std::numeric_limits<double>::infinity();
+    for (int i = 200; i < 260 && i < n; ++i) v[i] = 0.0;
+    for (int i = 300; i < 380 && i < n; ++i) v[i] += 1e8;
+    for (int i = 420; i < 520 && i < n; ++i) v[i] = 0.5 + 1e-9 * (i % 3);
+    return v;
+}
+
+static void test_rolling_hurst_four_window_lanes_match_single_windows() {
+    for (const char* method : {"dfa", "rs"}) {
+        for (const int window : {64, 101, 200}) {
+            // Window counts 1 to 9 cover every count%4, then a long series
+            // reaching each awkward stretch.
+            for (int count : {1, 2, 3, 4, 5, 6, 7, 8, 9, 600}) {
+                const int n = window - 1 + count;
+                const auto data = awkward_series(n, static_cast<unsigned>(window + count));
+                const auto out = sqt::rolling_hurst(data.data(), data.size(), window, 1, method, 10);
+                int mismatches = 0, finite = 0;
+                for (int i = window - 1; i < n; ++i) {
+                    const auto alone = sqt::rolling_hurst(
+                        data.data() + (i - window + 1), static_cast<std::size_t>(window),
+                        window, 1, method, 10);
+                    if (bits_of(out[i]) != bits_of(alone[window - 1])) ++mismatches;
+                    if (std::isfinite(out[i])) ++finite;
+                }
+                CHECK(mismatches == 0);
+                if (count == 600) CHECK(finite > 0);
+            }
+        }
+    }
+}
+
+static void test_rolling_hurst_rs_step1_matches_hurst_exponent_exactly() {
+    // R/S has no reformulation: rolling and hurst_exponent run the same
+    // arithmetic, so the four-window path must reproduce the public function
+    // exactly, not just the single-window path.
+    const auto data = awkward_series(700, /*seed=*/31);
+    const int window = 120;
+    const auto out = sqt::rolling_hurst(data.data(), data.size(), window, 1, "rs", 10);
+    int mismatches = 0;
+    for (int i = window - 1; i < static_cast<int>(data.size()); ++i) {
+        const auto direct = sqt::hurst_exponent(
+            data.data() + (i - window + 1), static_cast<std::size_t>(window), "rs", 10, -1);
+        if (bits_of(out[i]) != bits_of(direct.hurst)) ++mismatches;
+    }
+    CHECK(mismatches == 0);
+}
+
 // ── Bad input data: all three entry points must agree ────────────────────────
 
 static void test_rolling_hurst_nan_data_returns_nan_not_throws() {
-    // REGRESSION. dfa_onepass's negative-SSE guard treated a non-finite
+    // REGRESSION. The one-pass DFA's negative-SSE guard treated a non-finite
     // residual sum of squares as "indicates a real bug" and set the error
     // flag, which rolling_hurst_into rethrew as std::runtime_error. But a
     // NaN raw_sse is just a NaN bar in `arr` flowing through Syy/Sy/S_jy --
@@ -561,6 +635,8 @@ int main() {
     test_rolling_hurst_matches_direct_hurst_exponent_rs();
     test_rolling_hurst_large_step_matches_direct();
     test_dfa_onepass_tolerance_ill_conditioned();
+    test_rolling_hurst_four_window_lanes_match_single_windows();
+    test_rolling_hurst_rs_step1_matches_hurst_exponent_exactly();
     test_rolling_hurst_nan_data_returns_nan_not_throws();
     test_hurst_exponent_nan_data_is_unknown_regime();
 

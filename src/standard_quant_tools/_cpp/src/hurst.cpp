@@ -10,6 +10,15 @@
 #include <stdexcept>
 #include <unordered_set>
 
+// SSE2 for the four-window lanes below wherever the target has it (every
+// x86-64 CPU). SQT_PORTABLE_QUAD selects the plain-double lanes instead, so
+// the C++ tests can hold that path to the same bits on an x86 machine.
+#if (defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64) || \
+     (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(SQT_PORTABLE_QUAD)
+#define SQT_HURST_SSE2_QUAD 1
+#include <emmintrin.h>
+#endif
+
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -103,13 +112,6 @@ std::pair<double, double> ols_slope_r2(
 
 namespace {
 
-// Per-thread scratch reused across every rolling window that thread
-// processes, instead of a fresh allocation per window. Declared here
-// (ahead of dfa_impl/dfa_onepass) so both can reference it.
-struct RollingHurstScratch {
-    std::vector<double> y;
-};
-
 // Shared implementation behind both the public dfa() and the internal
 // scratch-based rolling_hurst_into() fast path. `y_scratch`, if non-null, is
 // a caller-owned buffer reused across many calls (one per rolling window)
@@ -180,139 +182,6 @@ dfa_impl(const double* arr, std::size_t n, int min_w, int max_w, int n_points,
                 rms += r * r;
             }
             rms_acc += rms / sz;
-        }
-
-        flucts.push_back(std::sqrt(rms_acc / static_cast<double>(n_chunks)));
-        valid_sizes.push_back(static_cast<double>(sz));
-    }
-
-    return {valid_sizes, flucts};
-}
-
-// One-pass reformulation of dfa_impl()'s per-chunk math, used ONLY by
-// hurst_exponent_scratch()'s "dfa" branch (item H) -- the public dfa()/
-// dfa_impl() above stay on the original 3-pass arithmetic permanently, so
-// this genuine reassociation never touches the standalone-tested public
-// function. Two algebraic identities (both exact at the OLS optimum, not
-// approximations) collapse dfa_impl()'s 3 passes over each chunk down to 1:
-//
-//   cross = sum_j (j-x_mean)*(y_j-seg_mean)
-//         = sum_j(j*y_j) - x_mean*sum_j(y_j)      [the seg_mean cross-term
-//                                                    cancels exactly, since
-//                                                    sum_j(j-x_mean) == 0
-//                                                    on the fixed integer
-//                                                    grid 0..sz-1]
-//         = S_jy - x_mean*Sy
-//
-//   SSE = sum_j (y_j - (a+b*j))^2 = Syy - a*Sy - b*S_jy   [standard OLS
-//         sufficient-statistics identity -- holds exactly because (a,b) are
-//         the actual least-squares fit, giving Sum(residual)=0 and
-//         Sum(j*residual)=0 at the optimum]
-//
-// So one pass accumulating Sy, Syy, S_jy per chunk is enough; no second
-// pass for `cross` and no third pass for the residual sum of squares.
-// x_var also replaced with its closed form (sz^2-1)/12 -- population
-// variance of the integers 0..sz-1 -- instead of a per-size loop.
-//
-// This is a genuine floating-point reassociation (sum-of-squares style
-// accumulation is less numerically robust than deviation-from-mean style,
-// in general) -- NOT assumed bit-identical to dfa_impl(); see
-// tests/cpp/test_hurst.cpp's tolerance-gated comparison, including
-// deliberately ill-conditioned inputs, before this is trusted.
-std::pair<std::vector<double>, std::vector<double>>
-dfa_onepass(const double* arr, std::size_t n, int min_w, int max_w, int n_points,
-             RollingHurstScratch& scratch, bool& sse_error)
-{
-    double mean = 0.0;
-    for (std::size_t i = 0; i < n; ++i) mean += arr[i];
-    mean /= static_cast<double>(n);
-
-    std::vector<double>& y = scratch.y;
-    y.resize(n);
-    double cs = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        cs  += arr[i] - mean;
-        y[i] = cs;
-    }
-
-    const auto sizes = log_sizes(min_w, max_w, n_points);
-    std::vector<double> flucts, valid_sizes;
-
-    for (const int sz : sizes) {
-        // See dfa_impl()'s matching comment: n_chunks = n/sz can exceed
-        // INT_MAX for a large series even though sz itself fits in int.
-        const std::size_t sz_sz    = static_cast<std::size_t>(sz);
-        const std::size_t n_chunks = n / sz_sz;
-        if (n_chunks < 2) continue;
-
-        const double x_mean = (sz - 1) * 0.5;
-        // Closed form: mean of squared deviations of 0..sz-1 from x_mean.
-        const double x_var = (static_cast<double>(sz) * sz - 1.0) / 12.0;
-
-        double rms_acc = 0.0;
-        for (std::size_t chunk = 0; chunk < n_chunks; ++chunk) {
-            const double* seg = y.data() + chunk * sz_sz;
-
-            double Sy = 0.0, Syy = 0.0, S_jy = 0.0;
-            for (int j = 0; j < sz; ++j) {
-                const double yj = seg[j];
-                Sy   += yj;
-                Syy  += yj * yj;
-                S_jy += j * yj;
-            }
-            const double seg_mean = Sy / sz;
-
-            const double cross = S_jy - x_mean * Sy;
-            const double b = (x_var > 0.0) ? cross / (sz * x_var) : 0.0;
-            const double a = seg_mean - b * x_mean;
-
-            // sse is mathematically the sum of squared OLS residuals for
-            // this chunk -- guaranteed >= 0 -- but this sum-of-squares
-            // style accumulation (unlike dfa_impl's deviation-from-mean
-            // style) can drift slightly negative under floating-point
-            // cancellation for an ill-conditioned chunk. Clamp to 0 only
-            // when the negative magnitude is negligible relative to Syy
-            // (the dominant raw term feeding the subtraction); otherwise
-            // this is not noise and must surface as a real bug.
-            //
-            // The threshold is now numerics::is_negligible_pivot's shared
-            // pure-ratio convention rather than the local
-            // `1.0e-9 * max(|Syy|, 1.0)` it replaces. numerics.hpp spends a
-            // paragraph on why that max(., 1.0) floor is wrong -- below unit
-            // scale it silently converts a relative test into an absolute
-            // one and clamps away drift far larger than real noise -- and
-            // this was the one site in the codebase still carrying it,
-            // under a comment claiming it used the shared helper.
-            //
-            // NON-FINITE sse is passed through as data, not reported as a
-            // bug: a NaN/Inf bar in `arr` propagates into Syy/Sy/S_jy and
-            // makes raw_sse NaN, which is neither >= 0.0 nor smaller than
-            // any tolerance, so it fell straight through to the error flag.
-            // Measured: rolling_hurst(method="dfa") raised RuntimeError on a
-            // series with one NaN, while hurst_exponent() on the SAME series
-            // returned an honest {hurst: NaN, regime: "unknown"} and
-            // rolling_hurst(method="rs") returned NaN -- three entry points
-            // to one estimator disagreeing about whether bad data is an
-            // error. The NaN now flows into rms_acc and out through the
-            // log-log fit, which already yields NaN.
-            //
-            // Reported through `sse_error` rather than thrown directly:
-            // dfa_onepass runs inside rolling_hurst_into's OpenMP parallel
-            // region, and an exception escaping an OpenMP structured block
-            // is undefined behavior (in practice, process termination). The
-            // flag is checked and converted back into a real exception by
-            // the caller, outside the region.
-            const double raw_sse = Syy - a * Sy - b * S_jy;
-            double sse;
-            if (raw_sse >= 0.0 || !std::isfinite(raw_sse)) {
-                sse = raw_sse;
-            } else if (numerics::is_negligible_pivot(raw_sse, Syy, 1.0e-9)) {
-                sse = 0.0;
-            } else {
-                sse_error = true;
-                sse = 0.0;
-            }
-            rms_acc += sse / sz;
         }
 
         flucts.push_back(std::sqrt(rms_acc / static_cast<double>(n_chunks)));
@@ -476,64 +345,417 @@ HurstResult hurst_exponent(
 
 namespace {
 
-// Mirrors hurst_exponent() exactly, except the "dfa" branch calls
-// dfa_impl(..., &scratch.y) instead of the public dfa() -- reusing the
-// scratch buffer instead of allocating a fresh one per call. The "rs"
-// branch is unchanged (calls rs_analysis() directly, as hurst_exponent()
-// does) -- not worth threading scratch through for its small
-// n_points-bounded vectors. Used only by rolling_hurst_into() below; the
-// public hurst_exponent() is untouched.
-HurstResult hurst_exponent_scratch(
-    const double* arr, std::size_t n, const std::string& method,
-    int min_window, int max_window, RollingHurstScratch& scratch,
-    bool& sse_error)
-{
-    const HurstResult nan_result{kNaN, "unknown", kNaN, method, n};
+// ── Rolling windows ──────────────────────────────────────────────────────────
+//
+// Every window of one rolling_hurst call has the same length, so everything
+// hurst_exponent() decides from (n, min_window) alone is decided once per
+// call here rather than once per window: the auto max window, the box sizes
+// log_sizes yields (an unordered_set, 20 pow calls and a sort -- about 1.9 us,
+// half of a 200-bar DFA window), which of them leave DFA its two chunks, and
+// the log of each size. A window then does only the arithmetic on its data,
+// into per-thread buffers, and returns a double instead of a HurstResult
+// with two strings.
+struct RollingHurstPlan {
+    std::vector<int>    sizes;   // box sizes, ascending
+    std::vector<double> log_s;   // std::log of each, as hurst_exponent takes it
+    bool                all_nan = false;  // no window can produce a fit
+};
 
-    if (min_window <= 0) return nan_result;
-
-    // See hurst_exponent()'s matching comment: computed in size_t space and
-    // checked-narrowed rather than truncating n to int first.
-    const std::size_t max_w_auto_sz = (method == "dfa") ? (n / 4) : (n / 2);
-    const int max_w_auto = numerics::checked_narrow_to_int(
-        max_w_auto_sz, "hurst_exponent_scratch: auto-selected max_window");
-    const int max_w = (max_window <= 0)
-        ? max_w_auto
-        : std::min(max_window, max_w_auto);
-
-    if (n < static_cast<std::size_t>(min_window) * 4 || min_window >= max_w)
-        return nan_result;
-
-    std::vector<double> sizes, values;
-    if (method == "dfa") {
-        auto [s, v] = dfa_onepass(arr, n, min_window, max_w, /*n_points=*/20,
-                                   scratch, sse_error);
-        sizes  = std::move(s);
-        values = std::move(v);
-    } else {
-        auto [s, v] = rs_analysis(arr, n, min_window, max_w);
-        sizes  = std::move(s);
-        values = std::move(v);
+// hurst_exponent()'s guards for a window of `win` bars with max_window auto,
+// in the same order, and its size list.
+RollingHurstPlan make_plan(std::size_t win, bool dfa, int min_window) {
+    RollingHurstPlan plan;
+    // The narrowing was checked by the caller, before the parallel region.
+    const int max_w = static_cast<int>(dfa ? win / 4 : win / 2);
+    if (min_window <= 0 || win < static_cast<std::size_t>(min_window) * 4 ||
+        min_window >= max_w) {
+        plan.all_nan = true;
+        return plan;
     }
+    for (const int sz : log_sizes(min_window, max_w, /*n_points=*/20)) {
+        // DFA needs two chunks of a size; R/S one, which max_w = win/2
+        // always leaves.
+        if (win / static_cast<std::size_t>(sz) >= (dfa ? 2u : 1u))
+            plan.sizes.push_back(sz);
+    }
+    // Fewer than 3 sizes is NaN for every window. R/S can lose a size per
+    // window as well (a chunk with no spread), so it checks again below.
+    if (plan.sizes.size() < 3) {
+        plan.all_nan = true;
+        return plan;
+    }
+    for (const int sz : plan.sizes) plan.log_s.push_back(std::log(static_cast<double>(sz)));
+    return plan;
+}
 
-    if (sizes.size() < 3) return nan_result;
+// Per-thread buffers, reused by every window the thread computes.
+struct RollingHurstScratch {
+    std::vector<double>        y;        // one window's integrated series
+    std::vector<double>        quad_y;   // four windows' integrated series, interleaved
+    std::vector<double>        values;   // fluctuation or R/S value per size, per lane
+    std::vector<unsigned char> has_value;
+    std::vector<double>        log_s, log_v;
+};
 
+// hurst_exponent()'s tail: every value positive, the log-log fit, the clamp.
+// `values` is overwritten with its logs.
+double fit_hurst(const std::vector<double>& log_s, std::vector<double>& values) {
     for (const double v : values)
-        if (v <= 0.0) return nan_result;
+        if (v <= 0.0) return kNaN;
+    for (double& v : values) v = std::log(v);
+    const double h = ols_slope_r2(log_s, values).first;
+    // std::clamp's behaviour is unspecified for NaN; see hurst_exponent.
+    if (std::isnan(h)) return kNaN;
+    return std::clamp(h, 0.0, 1.5);
+}
 
-    std::vector<double> log_s(sizes.size()), log_v(values.size());
-    for (std::size_t i = 0; i < sizes.size(); ++i) {
-        log_s[i] = std::log(sizes[i]);
-        log_v[i] = std::log(values[i]);
+// R/S keeps a size only where some chunk had spread, so its fit runs over
+// the subset of sizes that did, in size order.
+double fit_hurst_subset(const RollingHurstPlan& plan, const double* values,
+                        const unsigned char* has_value, RollingHurstScratch& s) {
+    s.log_s.clear();
+    s.log_v.clear();
+    for (std::size_t i = 0; i < plan.sizes.size(); ++i) {
+        if (has_value[i]) {
+            s.log_s.push_back(plan.log_s[i]);
+            s.log_v.push_back(values[i]);
+        }
+    }
+    if (s.log_s.size() < 3) return kNaN;
+    return fit_hurst(s.log_s, s.log_v);
+}
+
+// The negative-SSE decision for one DFA chunk.
+//
+// sse is mathematically the sum of squared OLS residuals for the chunk --
+// guaranteed >= 0 -- but the sufficient-statistics form below (unlike
+// dfa_impl's deviation-from-mean form) can drift slightly negative under
+// floating-point cancellation for an ill-conditioned chunk. It is clamped to
+// 0 only when the negative magnitude is negligible relative to Syy (the
+// dominant raw term feeding the subtraction), numerics::is_negligible_pivot's
+// pure-ratio convention; otherwise it is not noise and must surface as a real
+// bug. The local `1.0e-9 * max(|Syy|, 1.0)` this replaced silently turned the
+// relative test into an absolute one below unit scale (numerics.hpp explains
+// why that floor is wrong).
+//
+// A NON-FINITE sse is passed through as data, not reported as a bug: a NaN or
+// Inf bar propagates into Syy/Sy/S_jy and makes raw_sse NaN, which is neither
+// >= 0 nor smaller than any tolerance, so it used to fall straight through to
+// the error flag -- rolling_hurst(method="dfa") raised on a series with one
+// NaN while hurst_exponent() on the same series returned
+// {hurst: NaN, regime: "unknown"} and rolling_hurst(method="rs") returned NaN.
+// The NaN now flows into the fit, which yields NaN.
+//
+// Reported through `sse_error` rather than thrown: this runs inside
+// rolling_hurst_into's OpenMP region, where an escaping exception is
+// undefined behaviour. The caller converts the flag back into an exception
+// outside the region.
+inline double checked_sse(double raw_sse, double Syy, bool& sse_error) {
+    if (raw_sse >= 0.0 || !std::isfinite(raw_sse)) return raw_sse;
+    if (numerics::is_negligible_pivot(raw_sse, Syy, 1.0e-9)) return 0.0;
+    sse_error = true;
+    return 0.0;
+}
+
+// One DFA window, in one pass per chunk.
+//
+// The public dfa() keeps the original three passes per chunk (mean, cross
+// term, residuals). Two identities, both exact at the OLS optimum, collapse
+// them to one pass accumulating Sy, Syy and S_jy:
+//
+//   cross = sum_j (j-x_mean)*(y_j-seg_mean) = S_jy - x_mean*Sy
+//           [sum_j (j-x_mean) == 0 on the integer grid 0..sz-1]
+//   SSE   = sum_j (y_j - (a+b*j))^2 = Syy - a*Sy - b*S_jy
+//           [the residuals of a least-squares fit sum to 0 and are
+//            orthogonal to j]
+//
+// and x_var takes its closed form (sz^2-1)/12, the population variance of
+// 0..sz-1. This is a floating-point reassociation of dfa_impl, NOT
+// bit-identical to it; tests/cpp/test_hurst.cpp holds the two together by
+// tolerance, ill-conditioned inputs included.
+double dfa_window(const double* arr, std::size_t n, const RollingHurstPlan& plan,
+                  RollingHurstScratch& s, bool& sse_error)
+{
+    double mean = 0.0;
+    for (std::size_t i = 0; i < n; ++i) mean += arr[i];
+    mean /= static_cast<double>(n);
+
+    std::vector<double>& y = s.y;
+    y.resize(n);
+    double cs = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        cs  += arr[i] - mean;
+        y[i] = cs;
     }
 
-    auto [h, r2] = ols_slope_r2(log_s, log_v);
+    const std::size_t m = plan.sizes.size();
+    s.values.resize(m);
+    for (std::size_t si = 0; si < m; ++si) {
+        const int sz = plan.sizes[si];
+        // n_chunks = n/sz can exceed INT_MAX for a large series even though
+        // sz itself fits in int, so it stays in size_t.
+        const std::size_t sz_sz    = static_cast<std::size_t>(sz);
+        const std::size_t n_chunks = n / sz_sz;
+        const double x_mean = (sz - 1) * 0.5;
+        const double x_var  = (static_cast<double>(sz) * sz - 1.0) / 12.0;
 
-    if (std::isnan(h)) return nan_result;
+        double rms_acc = 0.0;
+        for (std::size_t chunk = 0; chunk < n_chunks; ++chunk) {
+            const double* seg = y.data() + chunk * sz_sz;
+            double Sy = 0.0, Syy = 0.0, S_jy = 0.0;
+            for (int j = 0; j < sz; ++j) {
+                const double yj = seg[j];
+                Sy   += yj;
+                Syy  += yj * yj;
+                S_jy += j * yj;
+            }
+            const double seg_mean = Sy / sz;
+            const double cross = S_jy - x_mean * Sy;
+            const double b = (x_var > 0.0) ? cross / (sz * x_var) : 0.0;
+            const double a = seg_mean - b * x_mean;
+            const double raw_sse = Syy - a * Sy - b * S_jy;
+            rms_acc += checked_sse(raw_sse, Syy, sse_error) / sz;
+        }
+        s.values[si] = std::sqrt(rms_acc / static_cast<double>(n_chunks));
+    }
+    return fit_hurst(plan.log_s, s.values);
+}
 
-    h = std::clamp(h, 0.0, 1.5);
+// One R/S window, rs_analysis's arithmetic.
+double rs_window(const double* arr, std::size_t n, const RollingHurstPlan& plan,
+                 RollingHurstScratch& s)
+{
+    const std::size_t m = plan.sizes.size();
+    s.values.resize(m);
+    s.has_value.resize(m);
+    for (std::size_t si = 0; si < m; ++si) {
+        const int sz = plan.sizes[si];
+        const std::size_t sz_sz    = static_cast<std::size_t>(sz);
+        const std::size_t n_chunks = n / sz_sz;
 
-    return {h, classify(h), r2, method, n};
+        double      rs_acc = 0.0;
+        std::size_t count  = 0;
+        for (std::size_t chunk = 0; chunk < n_chunks; ++chunk) {
+            const double* c    = arr + chunk * sz_sz;
+            double        mean = 0.0;
+            for (int j = 0; j < sz; ++j) mean += c[j];
+            mean /= sz;
+
+            double cs = 0.0;
+            double R_max = -std::numeric_limits<double>::infinity();
+            double R_min =  std::numeric_limits<double>::infinity();
+            double var = 0.0;
+            for (int j = 0; j < sz; ++j) {
+                cs += c[j] - mean;
+                if (cs > R_max) R_max = cs;
+                if (cs < R_min) R_min = cs;
+                const double d = c[j] - mean;
+                var += d * d;
+            }
+            const double R = R_max - R_min;
+            const double S = (sz > 1) ? std::sqrt(var / (sz - 1)) : 0.0;
+            if (S > 0.0) {
+                rs_acc += R / S;
+                ++count;
+            }
+        }
+        s.has_value[si] = count > 0 ? 1u : 0u;
+        s.values[si] = count > 0 ? rs_acc / static_cast<double>(count) : 0.0;
+    }
+    return fit_hurst_subset(plan, s.values.data(), s.has_value.data(), s);
+}
+
+// ── Four adjacent windows at once ────────────────────────────────────────────
+//
+// With step 1, windows s..s+3 start one bar apart, so bar i of all four is
+// four consecutive doubles. Each lane of a Quad below is one window, and runs
+// exactly dfa_window's or rs_window's sequence of operations on it: the same
+// sums in the same order from the same 0.0, the same products, quotients and
+// square roots, each correctly rounded and none contracted. The results are
+// therefore the same doubles a window computed alone would give.
+//
+// What four lanes buy is independence. A single window's Sy/Syy/S_jy (or
+// mean/cs/var) are serial add chains, bound by add latency; four windows
+// side by side are four times the chains in one instruction stream. On x86
+// a Quad is two SSE2 registers, which every x86-64 CPU has; elsewhere it is
+// four plain doubles -- still four independent chains -- computed in the
+// same per-lane order.
+#ifdef SQT_HURST_SSE2_QUAD
+struct Quad { __m128d lo, hi; };
+inline Quad q_set1(double x) { const __m128d v = _mm_set1_pd(x); return {v, v}; }
+inline Quad q_load(const double* p) { return {_mm_loadu_pd(p), _mm_loadu_pd(p + 2)}; }
+inline void q_store(double* p, Quad a) { _mm_storeu_pd(p, a.lo); _mm_storeu_pd(p + 2, a.hi); }
+inline Quad q_add(Quad a, Quad b) { return {_mm_add_pd(a.lo, b.lo), _mm_add_pd(a.hi, b.hi)}; }
+inline Quad q_sub(Quad a, Quad b) { return {_mm_sub_pd(a.lo, b.lo), _mm_sub_pd(a.hi, b.hi)}; }
+inline Quad q_mul(Quad a, Quad b) { return {_mm_mul_pd(a.lo, b.lo), _mm_mul_pd(a.hi, b.hi)}; }
+inline Quad q_div(Quad a, Quad b) { return {_mm_div_pd(a.lo, b.lo), _mm_div_pd(a.hi, b.hi)}; }
+inline Quad q_sqrt(Quad a) { return {_mm_sqrt_pd(a.lo), _mm_sqrt_pd(a.hi)}; }
+// `if (c > r) r = c`. maxpd returns its SECOND operand unless the first is
+// strictly greater -- so for a NaN c, and for c == r (signed zeros too), it
+// keeps r, exactly as the branch does. minpd likewise for `if (c < r) r = c`.
+inline Quad q_raise(Quad c, Quad r) { return {_mm_max_pd(c.lo, r.lo), _mm_max_pd(c.hi, r.hi)}; }
+inline Quad q_lower(Quad c, Quad r) { return {_mm_min_pd(c.lo, r.lo), _mm_min_pd(c.hi, r.hi)}; }
+// `if (S > 0) { acc += R / S; ++count; }` per lane. The quotient is formed
+// in every lane and kept only where S > 0 (a NaN S compares false, as in the
+// branch); bit l of the return is lane l's condition.
+inline int q_add_ratio_where_positive(Quad& acc, Quad R, Quad S) {
+    const __m128d zero = _mm_setzero_pd();
+    const __m128d g_lo = _mm_cmpgt_pd(S.lo, zero), g_hi = _mm_cmpgt_pd(S.hi, zero);
+    const __m128d n_lo = _mm_add_pd(acc.lo, _mm_div_pd(R.lo, S.lo));
+    const __m128d n_hi = _mm_add_pd(acc.hi, _mm_div_pd(R.hi, S.hi));
+    acc.lo = _mm_or_pd(_mm_and_pd(g_lo, n_lo), _mm_andnot_pd(g_lo, acc.lo));
+    acc.hi = _mm_or_pd(_mm_and_pd(g_hi, n_hi), _mm_andnot_pd(g_hi, acc.hi));
+    return _mm_movemask_pd(g_lo) | (_mm_movemask_pd(g_hi) << 2);
+}
+#else
+// Four named doubles rather than an array. Built for x86 with MSVC (the
+// tests do, with SQT_PORTABLE_QUAD), an array member stayed in memory and ran
+// 3.5x SLOWER than one window at a time; named members stay in registers and
+// ran 1.1-2.7x faster than it, against 2.8-4.6x for the SSE2 lanes.
+struct Quad { double a, b, c, d; };
+inline Quad q_set1(double x) { return {x, x, x, x}; }
+inline Quad q_load(const double* p) { return {p[0], p[1], p[2], p[3]}; }
+inline void q_store(double* p, Quad x) { p[0] = x.a; p[1] = x.b; p[2] = x.c; p[3] = x.d; }
+inline Quad q_add(Quad x, Quad y) { return {x.a + y.a, x.b + y.b, x.c + y.c, x.d + y.d}; }
+inline Quad q_sub(Quad x, Quad y) { return {x.a - y.a, x.b - y.b, x.c - y.c, x.d - y.d}; }
+inline Quad q_mul(Quad x, Quad y) { return {x.a * y.a, x.b * y.b, x.c * y.c, x.d * y.d}; }
+inline Quad q_div(Quad x, Quad y) { return {x.a / y.a, x.b / y.b, x.c / y.c, x.d / y.d}; }
+inline Quad q_sqrt(Quad x) {
+    return {std::sqrt(x.a), std::sqrt(x.b), std::sqrt(x.c), std::sqrt(x.d)};
+}
+inline double raise1(double c, double r) { return (c > r) ? c : r; }
+inline double lower1(double c, double r) { return (c < r) ? c : r; }
+inline Quad q_raise(Quad c, Quad r) {
+    return {raise1(c.a, r.a), raise1(c.b, r.b), raise1(c.c, r.c), raise1(c.d, r.d)};
+}
+inline Quad q_lower(Quad c, Quad r) {
+    return {lower1(c.a, r.a), lower1(c.b, r.b), lower1(c.c, r.c), lower1(c.d, r.d)};
+}
+inline int add_ratio1(double& acc, double R, double S, int bit) {
+    if (!(S > 0.0)) return 0;
+    acc += R / S;
+    return bit;
+}
+inline int q_add_ratio_where_positive(Quad& acc, Quad R, Quad S) {
+    return add_ratio1(acc.a, R.a, S.a, 1) | add_ratio1(acc.b, R.b, S.b, 2) |
+           add_ratio1(acc.c, R.c, S.c, 4) | add_ratio1(acc.d, R.d, S.d, 8);
+}
+#endif
+
+// dfa_window for the windows starting at arr, arr+1, arr+2 and arr+3, into
+// out[0..3].
+void dfa_quad(const double* arr, std::size_t n, const RollingHurstPlan& plan,
+              RollingHurstScratch& s, bool& sse_error, double* out)
+{
+    Quad mean = q_set1(0.0);
+    for (std::size_t i = 0; i < n; ++i) mean = q_add(mean, q_load(arr + i));
+    mean = q_div(mean, q_set1(static_cast<double>(n)));
+
+    // Integrated series, interleaved: lane l of bar i at quad_y[4*i + l].
+    s.quad_y.resize(4 * n);
+    double* const y = s.quad_y.data();
+    Quad cs = q_set1(0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+        cs = q_add(cs, q_sub(q_load(arr + i), mean));
+        q_store(y + 4 * i, cs);
+    }
+
+    const std::size_t m = plan.sizes.size();
+    s.values.resize(4 * m);  // lane l's value for size si at [l*m + si]
+    for (std::size_t si = 0; si < m; ++si) {
+        const int sz = plan.sizes[si];
+        const std::size_t sz_sz    = static_cast<std::size_t>(sz);
+        const std::size_t n_chunks = n / sz_sz;
+        const double x_mean_d = (sz - 1) * 0.5;
+        const double x_var    = (static_cast<double>(sz) * sz - 1.0) / 12.0;
+        const Quad x_mean = q_set1(x_mean_d);
+        const Quad sz_q   = q_set1(static_cast<double>(sz));
+        const Quad den    = q_set1(sz * x_var);
+
+        double rms_acc[4] = {0.0, 0.0, 0.0, 0.0};
+        for (std::size_t chunk = 0; chunk < n_chunks; ++chunk) {
+            const double* seg = y + 4 * chunk * sz_sz;
+            Quad Sy = q_set1(0.0), Syy = Sy, S_jy = Sy;
+            for (int j = 0; j < sz; ++j) {
+                const Quad yj = q_load(seg + 4 * static_cast<std::size_t>(j));
+                Sy   = q_add(Sy, yj);
+                Syy  = q_add(Syy, q_mul(yj, yj));
+                S_jy = q_add(S_jy, q_mul(q_set1(static_cast<double>(j)), yj));
+            }
+            const Quad seg_mean = q_div(Sy, sz_q);
+            const Quad cross = q_sub(S_jy, q_mul(x_mean, Sy));
+            const Quad b = (x_var > 0.0) ? q_div(cross, den) : q_set1(0.0);
+            const Quad a = q_sub(seg_mean, q_mul(b, x_mean));
+            const Quad raw = q_sub(q_sub(Syy, q_mul(a, Sy)), q_mul(b, S_jy));
+            double raw_l[4], syy_l[4];
+            q_store(raw_l, raw);
+            q_store(syy_l, Syy);
+            for (int l = 0; l < 4; ++l)
+                rms_acc[l] += checked_sse(raw_l[l], syy_l[l], sse_error) / sz;
+        }
+        for (int l = 0; l < 4; ++l)
+            s.values[static_cast<std::size_t>(l) * m + si] =
+                std::sqrt(rms_acc[l] / static_cast<double>(n_chunks));
+    }
+
+    for (int l = 0; l < 4; ++l) {
+        const double* v = s.values.data() + static_cast<std::size_t>(l) * m;
+        s.log_v.assign(v, v + m);
+        out[l] = fit_hurst(plan.log_s, s.log_v);
+    }
+}
+
+// rs_window for the windows starting at arr, arr+1, arr+2 and arr+3, into
+// out[0..3].
+void rs_quad(const double* arr, std::size_t n, const RollingHurstPlan& plan,
+             RollingHurstScratch& s, double* out)
+{
+    const std::size_t m = plan.sizes.size();
+    s.values.resize(4 * m);  // lane l's value for size si at [l*m + si]
+    s.has_value.resize(4 * m);
+    const Quad zero = q_set1(0.0);
+    const Quad neg_inf = q_set1(-std::numeric_limits<double>::infinity());
+    const Quad pos_inf = q_set1(std::numeric_limits<double>::infinity());
+    for (std::size_t si = 0; si < m; ++si) {
+        const int sz = plan.sizes[si];
+        const std::size_t sz_sz    = static_cast<std::size_t>(sz);
+        const std::size_t n_chunks = n / sz_sz;
+        const Quad sz_q    = q_set1(static_cast<double>(sz));
+        const Quad sz_m1_q = q_set1(static_cast<double>(sz - 1));
+
+        Quad        rs_acc   = zero;
+        std::size_t count[4] = {0, 0, 0, 0};
+        for (std::size_t chunk = 0; chunk < n_chunks; ++chunk) {
+            const double* c = arr + chunk * sz_sz;
+            Quad mean = zero;
+            for (int j = 0; j < sz; ++j) mean = q_add(mean, q_load(c + j));
+            mean = q_div(mean, sz_q);
+
+            Quad cs = zero, R_max = neg_inf, R_min = pos_inf, var = zero;
+            for (int j = 0; j < sz; ++j) {
+                const Quad d = q_sub(q_load(c + j), mean);
+                cs    = q_add(cs, d);
+                R_max = q_raise(cs, R_max);
+                R_min = q_lower(cs, R_min);
+                var   = q_add(var, q_mul(d, d));
+            }
+            const Quad R = q_sub(R_max, R_min);
+            const Quad S = (sz > 1) ? q_sqrt(q_div(var, sz_m1_q)) : zero;
+            const int kept = q_add_ratio_where_positive(rs_acc, R, S);
+            for (int l = 0; l < 4; ++l) count[l] += static_cast<std::size_t>((kept >> l) & 1);
+        }
+        double acc[4];
+        q_store(acc, rs_acc);
+        for (int l = 0; l < 4; ++l) {
+            const std::size_t at = static_cast<std::size_t>(l) * m + si;
+            s.has_value[at] = count[l] > 0 ? 1u : 0u;
+            s.values[at] = count[l] > 0 ? acc[l] / static_cast<double>(count[l]) : 0.0;
+        }
+    }
+    for (int l = 0; l < 4; ++l) {
+        const std::size_t off = static_cast<std::size_t>(l) * m;
+        out[l] = fit_hurst_subset(plan, s.values.data() + off, s.has_value.data() + off, s);
+    }
 }
 
 }  // namespace
@@ -551,19 +773,19 @@ void rolling_hurst_into(
 {
     std::fill(out, out + n, kNaN);
 
-    // Validate eagerly rather than relying on the first hurst_exponent_scratch()
-    // call inside the loop below to catch it -- for a short input (n <
-    // window) that loop runs zero times, so a bad method string would
-    // otherwise silently produce an all-NaN result instead of raising.
+    // Validate eagerly rather than relying on the loop below to catch it --
+    // for a short input (n < window) that loop runs zero times, so a bad
+    // method string would otherwise silently produce an all-NaN result
+    // instead of raising.
     //
     // This is also one of THREE things that together keep any exception from
     // escaping the parallel region below (escaping an OpenMP structured
     // block is undefined behavior -- in practice, process termination):
     //   1. this method check, hoisted here;
-    //   2. the checked_narrow_to_int pre-validation just below, which makes
-    //      hurst_exponent_scratch()'s own inner narrowing unreachable;
-    //   3. dfa_onepass()'s negative-SSE condition, which now sets a per-
-    //      thread flag instead of throwing, rethrown after the region.
+    //   2. the checked_narrow_to_int pre-validation just below, which lets
+    //      make_plan narrow the auto max window without a check of its own;
+    //   3. checked_sse()'s negative-SSE condition, which sets a per-thread
+    //      flag instead of throwing, rethrown after the region.
     // An earlier version of this comment claimed the method check alone was
     // sufficient; it was not -- (2) and (3) were both live throw sites.
     if (method != "dfa" && method != "rs")
@@ -604,13 +826,28 @@ void rolling_hurst_into(
     const long long count = numerics::checked_narrow_to_ll(
         (last_i - (win_sz - 1)) / step_sz + 1, "rolling_hurst: window count");
 
-    // Every call below passes the SAME n (win_sz), so hurst_exponent_scratch's
-    // auto-max-window narrowing is loop-invariant -- performing it once here,
-    // where a throw is safe, makes the copy inside the parallel region
-    // unreachable instead of merely improbable.
+    // Every window has the SAME length (win_sz), so the auto-max-window
+    // narrowing is loop-invariant -- performed once here, where a throw is
+    // safe.
+    const bool dfa = (method == "dfa");
     (void)numerics::checked_narrow_to_int(
-        (method == "dfa") ? (win_sz / 4) : (win_sz / 2),
+        dfa ? (win_sz / 4) : (win_sz / 2),
         "rolling_hurst: auto-selected max_window");
+
+    // Everything a window's fit depends on besides its data, once for the
+    // call. Built here, single-threaded, so an allocation failure throws
+    // normally.
+    const RollingHurstPlan plan = make_plan(win_sz, dfa, min_window);
+    if (plan.all_nan) return;
+
+    // With step 1, windows go four to a task (dfa_quad/rs_quad); the count%4
+    // windows left over, and every window of a larger step, go one to a
+    // task. Which path a window takes never changes its value -- each lane
+    // repeats the single-window arithmetic exactly -- and the split depends
+    // on the count alone, never on the thread count.
+    const long long n_quads   = (step == 1) ? count / 4 : 0;
+    const long long first_one = n_quads * 4;  // first window computed alone
+    const long long n_tasks   = n_quads + (count - first_one);
 
     // One flag per thread, combined after the region -- a plain shared bool
     // written from several threads would be a data race even though every
@@ -619,13 +856,11 @@ void rolling_hurst_into(
     // Same mechanism, for anything else the region can throw. The comment
     // block above lists three things that "together keep any exception from
     // escaping the parallel region", and they do cover every deliberate
-    // throw -- but not std::bad_alloc. hurst_exponent_scratch, dfa_onepass
-    // and rs_analysis each build several std::vectors per window (sizes,
-    // flucts, valid_sizes, log_s, log_v) and a HurstResult holding two
-    // std::strings. Each is small, so this should never fire; "should never
-    // fire" is exactly the standard the other three throw sites were held
-    // to, and undefined behaviour is not an acceptable response to running
-    // out of memory.
+    // throw -- but not std::bad_alloc. The per-thread buffers are sized in
+    // the region prologue and reused, so the loop body should never
+    // allocate; "should never" is exactly the standard the other three throw
+    // sites were held to, and undefined behaviour is not an acceptable
+    // response to running out of memory.
     bool alloc_error = false;
 
 #ifdef _OPENMP
@@ -644,30 +879,42 @@ void rolling_hurst_into(
         // than the loop body, so it needs its own guard: an escape from here
         // is the same undefined behaviour as an escape from the loop.
         try {
+            const std::size_t m = plan.sizes.size();
             scratch.y.reserve(win_sz);
+            if (n_quads > 0) scratch.quad_y.reserve(4 * win_sz);
+            scratch.values.reserve(4 * m);
+            scratch.has_value.reserve(4 * m);
+            scratch.log_s.reserve(m);
+            scratch.log_v.reserve(m);
         } catch (...) {
             alloc_error = true;
         }
 
 #ifdef _OPENMP
-        // guided: per-window cost is genuinely uneven here, because
-        // log_sizes yields a different box count per window. static's equal
-        // split therefore finishes when its unluckiest thread does.
+        // guided: per-task cost is uneven here -- a four-window task costs
+        // about twice a single window, and R/S drops sizes per window -- and
+        // static's equal split finishes when its unluckiest thread does.
         #pragma omp for schedule(guided)
 #endif
-        for (long long idx = 0; idx < count; ++idx) {
+        for (long long task = 0; task < n_tasks; ++task) {
             try {
-                const std::size_t i =
-                    (win_sz - 1) + static_cast<std::size_t>(idx) * step_sz;
-                const auto result = hurst_exponent_scratch(
-                    arr + (i - win_sz + 1),
-                    win_sz,
-                    method,
-                    min_window,
-                    /*max_window=*/-1,   // auto per chunk size
-                    scratch,
-                    sse_error);
-                out[i] = result.hurst;
+                if (task < n_quads) {
+                    // Windows 4*task .. 4*task+3, ending at bars
+                    // win_sz-1+4*task onward (step is 1 here).
+                    const std::size_t first = static_cast<std::size_t>(task) * 4;
+                    double* const dst = out + (win_sz - 1) + first;
+                    if (dfa)
+                        dfa_quad(arr + first, win_sz, plan, scratch, sse_error, dst);
+                    else
+                        rs_quad(arr + first, win_sz, plan, scratch, dst);
+                } else {
+                    const long long idx = first_one + (task - n_quads);
+                    const std::size_t i =
+                        (win_sz - 1) + static_cast<std::size_t>(idx) * step_sz;
+                    const double* const w = arr + (i - win_sz + 1);
+                    out[i] = dfa ? dfa_window(w, win_sz, plan, scratch, sse_error)
+                                 : rs_window(w, win_sz, plan, scratch);
+                }
             } catch (...) {
                 alloc_error = true;
             }
@@ -683,7 +930,7 @@ void rolling_hurst_into(
     // NaN in `arr` as well, because a non-finite raw_sse satisfies neither
     // the >= 0 branch nor the tolerance branch -- so bad input data, which
     // every other kernel answers with NaN, came back here as "indicates a
-    // real bug". dfa_onepass passes non-finite values through as data now
+    // real bug". checked_sse passes non-finite values through as data now
     // (see its own comment), leaving this flag to mean what it says.
     if (alloc_error) {
         throw std::runtime_error(
@@ -695,7 +942,7 @@ void rolling_hurst_into(
     if (sse_error) {
         throw std::runtime_error(
             "rolling_hurst: sum-of-squares went unexpectedly negative in "
-            "hurst::dfa_onepass -- larger than floating-point noise, "
+            "the one-pass DFA -- larger than floating-point noise, "
             "indicates a real bug.");
     }
 }

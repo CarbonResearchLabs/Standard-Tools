@@ -282,6 +282,22 @@ included. Minimum of four interleaved runs on a loaded machine, one thread
   comparison sort is faster (2.2× at 128) and stays. The pooled rank IC's
   threaded sort radix-sorts its runs, but its time is in the merges, so
   only its one-thread figure moves.
+**Rolling Hurst and the Engle-Granger lag search.** `rolling_hurst` used
+to rebuild, for every window, what depends only on the window length: the
+box sizes (`log_sizes`, an unordered set, 20 `pow` calls and a sort, about
+half of a 200-bar DFA window), their logs, and a result struct holding two
+strings. They are now decided once per call. With step 1 it also computes
+four adjacent windows together, one per lane, in SSE2 on x86 and in four
+plain doubles elsewhere; each lane repeats a lone window's operations in
+the same order, so every output is the previous build's to the bit, NaN and
+infinite bars included. On one thread, DFA at 2,520 bars with the
+`statistical.hurst` feature's window of 200 went from 14.1 to 5.1 ms
+(2.8×), and 2.8–4.6× across windows of 100–500 bars; R/S 3.5–4.6×. The
+Engle-Granger lag search's unpivoted QR sums four columns per pass over the
+rows (and the report refit's pivot search four candidates), each sum in its
+own unchanged order, and a pair scan reuses its design matrix instead of
+mapping fresh pages for every pair. `engle_granger` is 1.6–1.8× faster at
+1,000–2,000 bars and 1.5–2× at 5,000–10,000, with the same bits.
 
 Raw C++-only (no Python involved) numbers from `tests/cpp/bench_hurst.cpp` and `tests/cpp/bench_backtest.cpp`, run via `ctest`:
 
@@ -771,7 +787,7 @@ thread, and
 
 The rule used to be a count: tasks × units against `SQT_OMP_MIN_WORK`,
 50,000 by default. A unit is about 1 ns of an implied-volatility solve and
-140 ns of an Engle-Granger test, so one count suited the option kernels and
+90 ns of an Engle-Granger test, so one count suited the option kernels and
 held the rest back until they had milliseconds of serial work.
 
 The costs were measured on the raw bindings with `SQT_NUM_THREADS=1`, as the
@@ -783,8 +799,8 @@ size at which each goes parallel is 150,000 ns over the cost of one task:
 
 | Kernel | Unit | ns per unit | Goes parallel from | Before |
 |---|---|---|---|---|
-| `batch_engle_granger` | one bar of one pair | 140 | about 1,070 units: 5 pairs of 252 bars | 50,000 units |
-| `rolling_hurst`, DFA / R/S | one bar of one window | 25 / 34 | 6,000 / about 4,410 units: 60 / 45 windows of 100 bars | 50,000 units |
+| `batch_engle_granger` | one bar of one pair | 90 | about 1,670 units: 7 pairs of 252 bars | 50,000 units |
+| `rolling_hurst`, DFA / R/S | one bar of one window | 6.5 / 9.5 | about 23,100 / 15,800 units: 231 / 158 windows of 100 bars | 50,000 units |
 | `simulate_forward_paths` | one day of one path, plus 70 ns a path | 1.5 | 1,478 paths at 21 days, 335 at 252 | 50,000 units |
 | `simulate_forward_paths_terminal` | one day of one path, plus 85 ns a path | 1.1 | 1,388 paths at 21 days, 415 at 252 | 50,000 units |
 | `garch11_fit` | one residual of one start's fit | 190 | 264 residuals for the three starts | never parallel |

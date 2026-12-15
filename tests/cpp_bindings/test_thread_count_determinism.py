@@ -91,9 +91,11 @@ def jobs():
     pairs = np.array([[a, b] for a in range(8) for b in range(8) if a != b], np.int32)
     add("batch_backtest_crossover", lambda: c.batch_backtest_crossover(p, ind, pairs))
 
-    # hurst.cpp: one DFA per window
+    # hurst.cpp: four windows per task with step 1, the 581 % 4 left over
+    # one per task
     x = rng.normal(0, 0.01, 700)
     add("rolling_hurst", lambda: c.rolling_hurst(x, 120, 1, "dfa", 10))
+    add("rolling_hurst_rs", lambda: c.rolling_hurst(x, 120, 1, "rs", 10))
 
     # cointegration.cpp: one Engle-Granger per pair
     panel = np.vstack([prices(260, 10 + i) for i in range(8)])

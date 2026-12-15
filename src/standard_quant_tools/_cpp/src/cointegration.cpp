@@ -42,6 +42,34 @@ struct AdfLagFit {
     double t_stat = std::numeric_limits<double>::quiet_NaN();
 };
 
+// Buffers adf_test works in, owned by the caller so a pair scan can reuse
+// them: batch_engle_granger keeps one per thread, and every pair of a scan
+// has the same length, so after the first pair nothing is allocated.
+//
+// The design matrix is what this is for. At 5,000 bars and Schwert's lag it
+// is 1.3 MB, past the size at which the Windows heap maps fresh pages for
+// every allocation, so each pair paid about 330 page faults and a zero fill
+// before writing a single column; reusing it cut adf_test by about 15% at
+// 5,000 bars and 10-14% at 10,000. Below about 3,000 bars the allocation is
+// served from the heap and reuse saves nothing measurable.
+struct AdfScratch {
+    std::vector<double>        dy;         // first differences
+    std::vector<double>        design;     // column-major T x k, selection then refit
+    std::vector<double>        response;   // length T
+    std::vector<double>        reflector;  // the QR's length-T buffer
+    std::vector<int>           perm;
+    std::vector<double>        rss;
+    std::vector<unsigned char> full_rank;
+};
+
+// A buffer of at least `n` elements. Grows, never shrinks, and leaves its
+// contents as they were: every caller writes each element it reads.
+template <class T>
+T* at_least(std::vector<T>& buf, std::size_t n) {
+    if (buf.size() < n) buf.resize(n);
+    return buf.data();
+}
+
 
 // ── MacKinnon (2010) critical values ──────────────────────────────────────────
 // Response surface: cv(T) = c_inf + c1/T + c2/T² + c3/T³
@@ -252,8 +280,10 @@ Ols2Result ols2(const double* y, const double* x, std::size_t n) {
 
 // ── Public: adf_test ─────────────────────────────────────────────────────────
 
-AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
-                   bool include_constant) {
+namespace {
+
+AdfResult adf_test_with(const double* y, std::size_t n, int max_lag, bool use_aic,
+                        bool include_constant, AdfScratch& scratch) {
     AdfResult out{kNaN, 0, kNaN};
     if (n < 4) return out;
 
@@ -293,7 +323,7 @@ AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
 
     // Pre-compute first differences
     const std::size_t nd = n - 1;
-    std::vector<double> dy(nd);
+    double* const dy = at_least(scratch.dy, nd);
     for (std::size_t i = 0; i < nd; ++i) dy[i] = y[i + 1] - y[i];
 
     // Degenerate input: y is (numerically) constant, so every regressor in
@@ -309,8 +339,8 @@ AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
     // empirically here), so match that rather than surfacing NaN.
     {
         bool all_zero_diff = true;
-        for (double d : dy) {
-            if (d != 0.0) { all_zero_diff = false; break; }
+        for (std::size_t i = 0; i < nd; ++i) {
+            if (dy[i] != 0.0) { all_zero_diff = false; break; }
         }
         if (all_zero_diff) {
             out.statistic   = -kInf;
@@ -353,9 +383,9 @@ AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
         const int T = numerics::checked_narrow_to_int(T_sz, "adf_test: regression rows");
         const std::size_t k_sz = static_cast<std::size_t>(k);
 
-        std::vector<double> A(numerics::checked_mul(T_sz, k_sz,
+        double* const A = at_least(scratch.design, numerics::checked_mul(T_sz, k_sz,
             "adf_test: design matrix size"));
-        std::vector<double> b(T_sz);
+        double* const b = at_least(scratch.response, T_sz);
         // COLUMN-major, one contiguous run per column, matching
         // qr::lstsq_colmajor. This block used to write rows -- A[row*k + c] --
         // and call the row-major qr::lstsq, which strides every one of that
@@ -373,16 +403,16 @@ AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
         {
             int c = 0;
             if (include_constant) {
-                double* col = A.data() + static_cast<std::size_t>(c++) * T_sz;
+                double* col = A + static_cast<std::size_t>(c++) * T_sz;
                 for (std::size_t row = 0; row < T_sz; ++row) col[row] = 1.0;
             }
             {
-                double* col = A.data() + static_cast<std::size_t>(c++) * T_sz;
+                double* col = A + static_cast<std::size_t>(c++) * T_sz;
                 for (std::size_t row = 0; row < T_sz; ++row)
                     col[row] = y[start_t + row - 1];
             }
             for (int j = 1; j <= p; ++j) {
-                double* col = A.data() + static_cast<std::size_t>(c++) * T_sz;
+                double* col = A + static_cast<std::size_t>(c++) * T_sz;
                 // Δy_{t-j} = y[t-j] - y[t-j-1] = dy[t-j-1]
                 for (std::size_t row = 0; row < T_sz; ++row)
                     col[row] = dy[start_t + row - 1 - static_cast<std::size_t>(j)];
@@ -395,8 +425,8 @@ AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
         // factorization, which xtx_inv_diag then reads for the standard error
         // -- coefficient and t-statistic come from ONE decomposition instead of
         // two independently-conditioned solves.
-        std::vector<int> perm(k_sz);
-        const auto sol = qr::lstsq_colmajor(A.data(), b.data(), T, k, perm.data());
+        int* const perm = at_least(scratch.perm, k_sz);
+        const auto sol = qr::lstsq_colmajor(A, b, T, k, perm, scratch.reflector);
         if (!sol.full_rank) return f;
 
         f.ok  = true;
@@ -412,7 +442,7 @@ AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
             } else {
                 const double sig2 = sol.rss / static_cast<double>(sol.df());
                 const double xx =
-                    qr::xtx_inv_diag_colmajor(A.data(), sol, perm.data(), lvl_idx);
+                    qr::xtx_inv_diag_colmajor(A, sol, perm, lvl_idx);
                 const double se = std::sqrt(sig2 * xx);
                 f.t_stat = (se > 0.0)
                     ? sol.beta[static_cast<std::size_t>(lvl_idx)] / se : kNaN;
@@ -455,22 +485,22 @@ AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
         // COLUMN-major, matching qr::lstsq_nested_rss -- see its layout note.
         // Building it this way is also the natural direction here: each
         // column is one contiguous run rather than a strided scatter.
-        std::vector<double> A(numerics::checked_mul(T_sz, kf_sz,
+        double* const A = at_least(scratch.design, numerics::checked_mul(T_sz, kf_sz,
             "adf_test: design matrix size"));
-        std::vector<double> b(T_sz);
+        double* const b = at_least(scratch.response, T_sz);
         {
             int c = 0;
             if (include_constant) {
-                double* col = A.data() + static_cast<std::size_t>(c++) * T_sz;
+                double* col = A + static_cast<std::size_t>(c++) * T_sz;
                 for (std::size_t row = 0; row < T_sz; ++row) col[row] = 1.0;
             }
             {
-                double* col = A.data() + static_cast<std::size_t>(c++) * T_sz;
+                double* col = A + static_cast<std::size_t>(c++) * T_sz;
                 for (std::size_t row = 0; row < T_sz; ++row)
                     col[row] = y[sel_start + row - 1];
             }
             for (int j = 1; j <= max_lag; ++j) {
-                double* col = A.data() + static_cast<std::size_t>(c++) * T_sz;
+                double* col = A + static_cast<std::size_t>(c++) * T_sz;
                 // Δy_{t-j} = y[t-j] - y[t-j-1] = dy[t-j-1]
                 for (std::size_t row = 0; row < T_sz; ++row)
                     col[row] = dy[sel_start + row - 1 - static_cast<std::size_t>(j)];
@@ -479,10 +509,9 @@ AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
                 b[row] = dy[sel_start + row - 1];  // Δy_t
         }
 
-        std::vector<double>        rss(kf_sz + 1);
-        std::vector<unsigned char> full_rank(kf_sz + 1);
-        qr::lstsq_nested_rss(A.data(), b.data(), T, k_full,
-                             rss.data(), full_rank.data());
+        double* const        rss       = at_least(scratch.rss, kf_sz + 1);
+        unsigned char* const full_rank = at_least(scratch.full_rank, kf_sz + 1);
+        qr::lstsq_nested_rss(A, b, T, k_full, rss, full_rank, scratch.reflector);
 
         const double T_d = static_cast<double>(T);
         for (int p = 0; p <= max_lag; ++p) {
@@ -527,12 +556,22 @@ AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
     return out;
 }
 
+}  // namespace
+
+AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
+                   bool include_constant) {
+    AdfScratch scratch;
+    return adf_test_with(y, n, max_lag, use_aic, include_constant, scratch);
+}
+
 
 // ── Public: engle_granger ────────────────────────────────────────────────────
 
-CointResult engle_granger(
+namespace {
+
+CointResult engle_granger_with(
     const double* y0, const double* y1, std::size_t n,
-    int max_lag, bool use_aic)
+    int max_lag, bool use_aic, AdfScratch& scratch)
 {
     CointResult r;
     r.intercept     = kNaN;
@@ -564,8 +603,8 @@ CointResult engle_granger(
     // here spent a degree of freedom on a coefficient known to be zero and
     // moved the t-statistic, which is why this path and the statsmodels
     // fallback disagreed on essentially every input.
-    const auto adf = adf_test(ols.residuals.data(), n, max_lag, use_aic,
-                              /*include_constant=*/false);
+    const auto adf = adf_test_with(ols.residuals.data(), n, max_lag, use_aic,
+                                   /*include_constant=*/false, scratch);
     r.adf_statistic = adf.statistic;
     r.optimal_lag   = adf.optimal_lag;
 
@@ -591,6 +630,16 @@ CointResult engle_granger(
     r.half_life = ar1_halflife(ols.residuals.data(), n);
 
     return r;
+}
+
+}  // namespace
+
+CointResult engle_granger(
+    const double* y0, const double* y1, std::size_t n,
+    int max_lag, bool use_aic)
+{
+    AdfScratch scratch;
+    return engle_granger_with(y0, y1, n, max_lag, use_aic, scratch);
 }
 
 // ── Public: batch_engle_granger ──────────────────────────────────────────────
@@ -641,35 +690,45 @@ void batch_engle_granger(
     // P/E cores, a cgroup CPU quota, another process on the box) without
     // assuming anything about the machine.
     const sqt::omp_policy::parallel_call omp_call(n_pairs, n_bars, sqt::omp_policy::cost::engle_granger);
-    #pragma omp parallel for schedule(guided) reduction(||: region_error) \
+    #pragma omp parallel reduction(||: region_error) \
         if(omp_call.parallel()) \
         num_threads(sqt::omp_policy::max_threads() > 0 \
                     ? sqt::omp_policy::max_threads() : omp_get_max_threads())
 #endif
-    for (long long i = 0; i < n_pairs_ll; ++i) {
-        try {
-            const std::size_t ii = static_cast<std::size_t>(i);
-            const double* y0 = prices + static_cast<std::size_t>(pairs[ii * 2]) * n_bars;
-            const double* y1 = prices + static_cast<std::size_t>(pairs[ii * 2 + 1]) * n_bars;
+    {
+        // One set of ADF buffers per thread, reused for every pair it takes.
+        // Empty until the first pair sizes them, inside that pair's try, so an
+        // allocation failure is contained like any other.
+        AdfScratch scratch;
+#ifdef _OPENMP
+        #pragma omp for schedule(guided)
+#endif
+        for (long long i = 0; i < n_pairs_ll; ++i) {
+            try {
+                const std::size_t ii = static_cast<std::size_t>(i);
+                const double* y0 = prices + static_cast<std::size_t>(pairs[ii * 2]) * n_bars;
+                const double* y1 = prices + static_cast<std::size_t>(pairs[ii * 2 + 1]) * n_bars;
 
-            const CointResult r = engle_granger(y0, y1, n_bars, max_lag, use_aic);
+                const CointResult r =
+                    engle_granger_with(y0, y1, n_bars, max_lag, use_aic, scratch);
 
-            double* row = out + ii * static_cast<std::size_t>(kBatchCointCols);
-            row[0]  = r.intercept;
-            row[1]  = r.hedge_ratio;
-            row[2]  = r.adf_statistic;
-            row[3]  = static_cast<double>(r.optimal_lag);
-            row[4]  = r.p_value;
-            row[5]  = r.cv_1pct;
-            row[6]  = r.cv_5pct;
-            row[7]  = r.cv_10pct;
-            row[8]  = r.half_life;
-            row[9]  = static_cast<double>(r.n_obs);
-            row[10] = r.cointegrated ? 1.0 : 0.0;
-        } catch (...) {
-            // Most likely std::bad_alloc on a per-pair design matrix.
-            // Contained here and rethrown outside the region.
-            region_error = true;
+                double* row = out + ii * static_cast<std::size_t>(kBatchCointCols);
+                row[0]  = r.intercept;
+                row[1]  = r.hedge_ratio;
+                row[2]  = r.adf_statistic;
+                row[3]  = static_cast<double>(r.optimal_lag);
+                row[4]  = r.p_value;
+                row[5]  = r.cv_1pct;
+                row[6]  = r.cv_5pct;
+                row[7]  = r.cv_10pct;
+                row[8]  = r.half_life;
+                row[9]  = static_cast<double>(r.n_obs);
+                row[10] = r.cointegrated ? 1.0 : 0.0;
+            } catch (...) {
+                // Most likely std::bad_alloc on a per-pair design matrix.
+                // Contained here and rethrown outside the region.
+                region_error = true;
+            }
         }
     }
 

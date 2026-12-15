@@ -64,10 +64,10 @@ static void set_env(const char* name, const char* value) {
 // ── The time rule ─────────────────────────────────────────────────────────────
 
 static void test_the_threshold_is_serial_time_not_a_unit_count() {
-    // The same 30,000 units: 4.2 ms of Engle-Granger, 28.5 us of implied
+    // The same 30,000 units: 2.7 ms of Engle-Granger, 28.5 us of implied
     // volatility. The first goes parallel, the second does not.
     expect(op::detail::decide(30, 1000, op::cost::engle_granger, 0, -1),
-           "30,000 Engle-Granger units (4.2 ms) go parallel");
+           "30,000 Engle-Granger units (2.7 ms) go parallel");
     expect(!op::detail::decide(60, 500, op::cost::implied_volatility, 0, -1),
            "30,000 implied-volatility units (28.5 us) stay serial");
 }
@@ -77,11 +77,11 @@ static void test_the_boundary_is_150_microseconds() {
     const op::serial_cost five{5.0, 0.0};
     expect(!op::detail::decide(2, 14'999, five, 0, -1), "149,990 ns stays serial");
     expect(op::detail::decide(2, 15'000, five, 0, -1), "150,000 ns goes parallel");
-    // Engle-Granger at 252 bars: 4 pairs are 141 us, 5 are 176 us.
-    expect(!op::detail::decide(4, 252, op::cost::engle_granger, 0, -1),
-           "4 Engle-Granger pairs of 252 bars stay serial");
-    expect(op::detail::decide(5, 252, op::cost::engle_granger, 0, -1),
-           "5 Engle-Granger pairs of 252 bars go parallel");
+    // Engle-Granger at 252 bars: 6 pairs are 136 us, 7 are 159 us.
+    expect(!op::detail::decide(6, 252, op::cost::engle_granger, 0, -1),
+           "6 Engle-Granger pairs of 252 bars stay serial");
+    expect(op::detail::decide(7, 252, op::cost::engle_granger, 0, -1),
+           "7 Engle-Granger pairs of 252 bars go parallel");
     // A 476-contract implied-volatility chain is 226 us: parallel.
     expect(op::detail::decide(476, 500, op::cost::implied_volatility, 0, -1),
            "a 476-contract implied-volatility chain goes parallel");
@@ -203,13 +203,13 @@ static void test_a_counted_call_is_released_on_every_exit() {
 static void test_the_environment_readers() {
     expect_eq(op::thread_cap(), 12, "SQT_NUM_THREADS is read");
     expect_eq(op::min_work_override(), -1, "SQT_OMP_MIN_WORK unset: the time rule");
-    expect(op::worth_parallel(5, 252, op::cost::engle_granger),
+    expect(op::worth_parallel(7, 252, op::cost::engle_granger),
            "worth_parallel applies the time rule");
-    expect(!op::worth_parallel(4, 252, op::cost::engle_granger),
+    expect(!op::worth_parallel(6, 252, op::cost::engle_granger),
            "and its boundary");
     expect(!op::worth_parallel(2, 24'999), "the two-argument form: 50,000 units");
     expect(op::worth_parallel(2, 25'000), "the two-argument form's boundary");
-    const op::parallel_call decided(5, 252, op::cost::engle_granger);
+    const op::parallel_call decided(7, 252, op::cost::engle_granger);
     expect(decided.parallel(), "a call constructed from its work decides it");
     expect_eq(op::active_calls().load(), 1, "and is counted");
 }
