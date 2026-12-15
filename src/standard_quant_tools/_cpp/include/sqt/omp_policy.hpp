@@ -165,12 +165,20 @@ constexpr serial_cost engle_granger{140.0, 0.0};
 constexpr serial_cost hurst_dfa{25.0, 0.0};
 constexpr serial_cost hurst_rs{34.0, 0.0};
 // indicators.cpp. Unit: one bar of one ticker for one indicator; the panel
-// averages the costs of the indicators a call asks for.
+// averages the costs of the indicators a call asks for. The stochastic
+// oscillator was 45 ns with monotonic deques; from block extremes it
+// measured 6.7-13 ns at 252 and 1,000 bars (2026-12-15, same machine).
 constexpr double rsi_bar = 6.5;
 constexpr double adx_bar = 10.0;
 constexpr double atr_bar = 6.5;
 constexpr double bollinger_bar = 20.0;
-constexpr double stochastic_bar = 45.0;
+constexpr double stochastic_bar = 7.0;
+// rolling_regression.cpp. Unit: one value of one window's design (window
+// rows x columns, intercept included). 2.5-7 ns from one to seven factors
+// at windows of 60 and 252 bars, where the fixed-size QR runs; 13-20 ns at
+// nine factors, the general QR, where this figure only makes the parallel
+// path start late (2026-12-15).
+constexpr serial_cost rolling_factor_loadings{3.5, 0.0};
 // monte_carlo.cpp. Unit: one day of one path, plus reseeding a 64-bit
 // Mersenne Twister for every path.
 constexpr serial_cost bootstrap_paths{1.9, 730.0};

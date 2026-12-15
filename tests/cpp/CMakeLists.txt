@@ -83,7 +83,8 @@ sqt_kernel_library(sqt_monte_carlo_impl ON monte_carlo.cpp)
 sqt_kernel_library(sqt_garch_impl OFF garch.cpp)
 sqt_kernel_library(sqt_garch_fit_impl OFF garch_fit.cpp garch.cpp)
 sqt_kernel_library(sqt_signals_impl OFF signal_state_machines.cpp)
-sqt_kernel_library(sqt_rolling_regression_impl OFF
+# rolling_factor_loadings runs each window in parallel.
+sqt_kernel_library(sqt_rolling_regression_impl ON
     rolling_regression.cpp isa_dispatch.cpp rolling_beta_avx2.cpp)
 # The batch-equals-one-contract test exercises the parallel chain path.
 sqt_kernel_library(sqt_options_impl ON options.cpp)

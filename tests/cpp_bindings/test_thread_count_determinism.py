@@ -198,6 +198,19 @@ def jobs():
         factor_returns, factor_market, 252, 231, 202, 185))
     add("rolling_high_52w_proximity",
         lambda: c.rolling_high_52w_proximity(factor_returns, 252, 202))
+
+    # rolling_regression.cpp: one least-squares window per task, at a column
+    # count with the fixed-size solve and one past it, a rank-deficient
+    # stretch and a missing bar included.
+    loadings_factors = rng.normal(0, 0.01, (400, 3))
+    loadings_factors[100:160, 2] = loadings_factors[100:160, 1]
+    loadings_factors[250, 0] = np.nan
+    loadings_y = loadings_factors @ np.array([1.0, 0.5, -0.3]) + rng.normal(0, 0.01, 400)
+    add("rolling_factor_loadings",
+        lambda: c.rolling_factor_loadings(loadings_y, loadings_factors, 60))
+    wide_factors = rng.normal(0, 0.01, (300, 9))
+    add("rolling_factor_loadings.wide",
+        lambda: c.rolling_factor_loadings(loadings_y[:300], wide_factors, 40))
     return todo
 
 

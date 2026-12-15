@@ -1201,6 +1201,138 @@ static void test_stochastic_missing_close_over_a_flat_window_is_nan() {
 }
 
 
+// ── Stochastic Oscillator: block extremes against the monotonic deques ──────
+
+// The monotonic-deque kernel the block extremes replaced, as it was: two
+// deques of indices for the sliding max(high)/min(low), NaN indices never
+// pushed, a count of missing bars per window. Held to the kernel BIT FOR BIT,
+// which a tolerance cannot do: the only way the two can disagree on a value
+// is the sign of a zero extreme, which no tolerance sees.
+static std::vector<double> deque_stochastic(
+    const std::vector<double>& high, const std::vector<double>& low,
+    const std::vector<double>& close, int k_period, int d_period)
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const long long n = static_cast<long long>(close.size());
+    std::vector<double> out(2 * close.size(), nan);
+    if (k_period < 1 || n < k_period || d_period <= 0) return out;
+    auto fin = [](double x) { return std::isfinite(x); };
+    std::vector<double> K(close.size(), nan);
+    std::vector<long long> max_dq, min_dq;  // front at index *_head
+    std::size_t max_head = 0, min_head = 0;
+    long long missing = 0;
+    for (long long i = 0; i < n; ++i) {
+        const long long ws = i - k_period + 1;
+        if (ws >= 1 && (!fin(high[ws - 1]) || !fin(low[ws - 1]))) --missing;
+        const bool hm = !fin(high[i]), lm = !fin(low[i]);
+        if (hm || lm) ++missing;
+        while (max_head < max_dq.size() && max_dq[max_head] < ws) ++max_head;
+        while (min_head < min_dq.size() && min_dq[min_head] < ws) ++min_head;
+        if (!hm) {
+            while (max_dq.size() > max_head && high[max_dq.back()] <= high[i]) max_dq.pop_back();
+            max_dq.push_back(i);
+        }
+        if (!lm) {
+            while (min_dq.size() > min_head && low[min_dq.back()] >= low[i]) min_dq.pop_back();
+            min_dq.push_back(i);
+        }
+        if (i >= k_period - 1 && missing == 0 && fin(close[i])) {
+            const double hi = high[max_dq[max_head]], lo = low[min_dq[min_head]];
+            const double rng = hi - lo;
+            K[i] = (rng > 0.0) ? 100.0 * (close[i] - lo) / rng : 0.0;
+        }
+    }
+    double Sk = 0.0;
+    long long count = 0, nan_k = 0;
+    for (long long i = k_period - 1; i < n; ++i) {
+        const double k_in = K[i];
+        out[i * 2] = k_in;
+        if (!fin(k_in)) ++nan_k; else Sk += k_in;
+        ++count;
+        if (count >= d_period) {
+            out[i * 2 + 1] = (nan_k == 0) ? Sk / d_period : nan;
+            const double k_out = K[i - d_period + 1];
+            if (!fin(k_out)) --nan_k; else Sk -= k_out;
+        }
+    }
+    return out;
+}
+
+static void check_stochastic_bits(const std::vector<double>& high,
+                                  const std::vector<double>& low,
+                                  const std::vector<double>& close,
+                                  int k_period, int d_period)
+{
+    const auto got = sqt::stochastic_oscillator(high.data(), low.data(), close.data(),
+                                                close.size(), k_period, d_period);
+    const auto want = deque_stochastic(high, low, close, k_period, d_period);
+    const bool same = same_bits(got, want);
+    if (!same)
+        std::fprintf(stderr, "  stochastic bits differ: n=%zu k=%d d=%d\n",
+                     close.size(), k_period, d_period);
+    CHECK(same);
+}
+
+static void test_stochastic_block_extremes_match_the_deques_bit_for_bit() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    std::uint64_t state = 20261215;
+    auto next = [&state]() {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return state >> 33;
+    };
+    // Lengths that are and are not multiples of the period, periods of one
+    // bar, of the whole series and either side of a block, and series of
+    // prices, of coarse values full of ties, and of signed zeros.
+    for (int kind = 0; kind < 4; ++kind) {
+        for (const int n : {1, 2, 13, 14, 15, 28, 97, 300}) {
+            std::vector<double> high(n), low(n), close(n);
+            auto prices = pseudo_random(n, static_cast<unsigned>(n * 7 + kind));
+            for (int i = 0; i < n; ++i) {
+                if (kind == 0) {
+                    high[i] = prices[i] + 0.5; low[i] = prices[i] - 0.5; close[i] = prices[i];
+                } else {
+                    // One decimal place, so equal extremes recur; kind 3 is
+                    // mostly +0.0 and -0.0, where only a zero's sign can tell
+                    // two extremes apart.
+                    const double h = static_cast<double>(static_cast<int>(next() % 7) - 3) / 10.0;
+                    const double l = h - static_cast<double>(next() % 4) / 10.0;
+                    high[i] = h; low[i] = l; close[i] = (h + l) / 2.0;
+                    if (kind == 3) {
+                        if (next() % 2) high[i] = (next() % 2) ? 0.0 : -0.0;
+                        if (next() % 2) low[i]  = (next() % 2) ? 0.0 : -0.0;
+                        if (next() % 3 == 0) close[i] = (next() % 2) ? 0.0 : -0.0;
+                    }
+                }
+                if (kind == 2 && next() % 17 == 0) {
+                    const double bad[] = {nan, inf, -inf};
+                    double* series[] = {&high[i], &low[i], &close[i]};
+                    *series[next() % 3] = bad[next() % 3];
+                }
+            }
+            for (const int k : {1, 2, 3, 5, 13, 14, 15, 31, 64, n})
+                for (const int d : {1, 3, 4})
+                    if (k <= n) check_stochastic_bits(high, low, close, k, d);
+        }
+    }
+}
+
+static void test_stochastic_zero_extreme_takes_the_newest_zeros_sign() {
+    // +0.0 and -0.0 tie as extremes. The deques kept the newest, and the
+    // sign reaches %K through close - lo: -0.0 - (+0.0) is -0.0 where
+    // -0.0 - (-0.0) is +0.0. Windows of two bars, every order of the signs.
+    const double z[] = {0.0, -0.0};
+    for (const double a : z)
+        for (const double b : z)
+            for (const double c : z) {
+                const std::vector<double> high{1.0, 1.0, 1.0}, low{a, b, c},
+                                          close{-0.0, -0.0, -0.0};
+                check_stochastic_bits(high, low, close, 2, 1);
+                const std::vector<double> neg_high{a, b, c}, neg_low{-1.0, -1.0, -1.0};
+                check_stochastic_bits(neg_high, neg_low, close, 2, 1);
+            }
+}
+
 // ── Fused technical_indicators() tests ────────────────────────────────────────
 
 static void test_technical_indicators_matches_individual_functions() {
@@ -1470,6 +1602,8 @@ int main() {
     test_wilder_atr_and_adx_skip_a_missing_bar();
     test_stochastic_d_recovers_after_an_infinite_close();
     test_stochastic_missing_close_over_a_flat_window_is_nan();
+    test_stochastic_block_extremes_match_the_deques_bit_for_bit();
+    test_stochastic_zero_extreme_takes_the_newest_zeros_sign();
 
     // Fused technical_indicators()
     test_technical_indicators_matches_individual_functions();

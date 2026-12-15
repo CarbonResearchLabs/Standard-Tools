@@ -13,6 +13,7 @@
 #include "sqt/rolling_regression.hpp"
 
 #include "sqt/isa_dispatch.hpp"
+#include "sqt/qr.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -545,6 +546,113 @@ static void test_rolling_beta_isa_paths_agree_to_twelve_significant_digits() {
     }
 }
 
+// ── The fused fixed-size QR against qr::lstsq, bit for bit ─────────────────
+
+static bool same_doubles(const double* a, const double* b, std::size_t n) {
+    return n == 0 || std::memcmp(a, b, n * sizeof(double)) == 0;
+}
+
+// Designs that reach every branch of the factorization: well conditioned,
+// a duplicated column (rank-deficient), an all-zero column (normx == 0 and an
+// unscaled column), a column at 1e-9 scale beside unit ones, signed zeros,
+// a NaN, and T equal to K (no RSS rows).
+static void fill_design(std::vector<double>& A, std::vector<double>& b, int T, int K,
+                        int kind, std::uint64_t& state) {
+    A.assign(static_cast<std::size_t>(T) * K, 0.0);
+    b.assign(static_cast<std::size_t>(T), 0.0);
+    for (int i = 0; i < T; ++i) {
+        for (int j = 0; j < K; ++j) A[i * K + j] = pseudo_random(state);
+        b[i] = pseudo_random(state);
+    }
+    if (kind == 1 && K > 1) for (int i = 0; i < T; ++i) A[i * K + K - 1] = A[i * K];
+    if (kind == 2) for (int i = 0; i < T; ++i) A[i * K + (K - 1) / 2] = (i % 2) ? 0.0 : -0.0;
+    if (kind == 3) for (int i = 0; i < T; ++i) A[i * K] *= 1e-9;
+    if (kind == 4) A[(T / 2) * K + K / 2] = std::numeric_limits<double>::quiet_NaN();
+    if (kind == 5) b[T - 1] = std::numeric_limits<double>::quiet_NaN();
+}
+
+template <int K>
+static void check_lstsq_small_matches_lstsq() {
+    std::uint64_t state = 7000 + K;
+    for (int kind = 0; kind < 6; ++kind) {
+        for (const int T : {K, K + 1, K + 2, 17, 60, 253}) {
+            if (T < K) continue;
+            std::vector<double> A, b;
+            fill_design(A, b, T, K, kind, state);
+            std::vector<double> A2 = A, b2 = b;
+
+            std::vector<int> perm(K), perm2(K);
+            const auto ref = sqt::qr::lstsq(A.data(), b.data(), T, K, perm.data());
+
+            std::vector<double> v(static_cast<std::size_t>(T));
+            std::vector<double> beta(K, -7.0);
+            const bool full = sqt::qr::lstsq_small<K>(A2.data(), b2.data(), T, perm2.data(),
+                                                      v.data(), beta.data());
+            CHECK(full == ref.full_rank);
+            // Same factorization, same transformed response, same pivots.
+            CHECK(same_doubles(A.data(), A2.data(), A.size()));
+            CHECK(same_doubles(b.data(), b2.data(), b.size()));
+            CHECK(perm == perm2);
+            if (full) CHECK(same_doubles(beta.data(), ref.beta.data(), K));
+            else      for (int j = 0; j < K; ++j) CHECK(beta[j] == -7.0);  // untouched
+        }
+    }
+}
+
+static void test_lstsq_small_matches_lstsq_bit_for_bit() {
+    check_lstsq_small_matches_lstsq<1>();
+    check_lstsq_small_matches_lstsq<2>();
+    check_lstsq_small_matches_lstsq<3>();
+    check_lstsq_small_matches_lstsq<4>();
+    check_lstsq_small_matches_lstsq<5>();
+    check_lstsq_small_matches_lstsq<6>();
+    check_lstsq_small_matches_lstsq<7>();
+    check_lstsq_small_matches_lstsq<8>();
+}
+
+// Every column count the kernel dispatches (intercept + 1..7 factors, the
+// fixed-size solve) and two past it (the general one), against a plain loop
+// over qr::lstsq. Enough windows that the region goes parallel where the
+// build has OpenMP.
+static void test_rolling_factor_loadings_matches_per_window_lstsq() {
+    for (const int k : {1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+        const int p = k + 1, window = 3 * p + 20, n = 900;
+        std::uint64_t state = 31 + k;
+        std::vector<double> y(n), F(static_cast<std::size_t>(n) * k);
+        for (int i = 0; i < n; ++i) {
+            for (int c = 0; c < k; ++c) F[i * k + c] = pseudo_random(state) * 0.01;
+            y[i] = pseudo_random(state) * 0.01;
+        }
+        // A duplicated factor, a zero factor, a NaN and a tiny factor, each in
+        // its own stretch of bars.
+        if (k > 1) for (int i = 100; i < 200; ++i) F[i * k + 1] = F[i * k];
+        for (int i = 300; i < 380; ++i) F[i * k + k - 1] = 0.0;
+        F[500 * k] = std::numeric_limits<double>::quiet_NaN();
+        for (int i = 600; i < 700; ++i) F[i * k] *= 1e-8;
+
+        const auto got = sqt::rolling_factor_loadings(y.data(), F.data(), n, k, window);
+
+        std::vector<double> want(static_cast<std::size_t>(n) * p,
+                                 std::numeric_limits<double>::quiet_NaN());
+        std::vector<double> A(static_cast<std::size_t>(window) * p), b(window);
+        std::vector<int> perm(p);
+        for (int i = window - 1; i < n; ++i) {
+            for (int r = 0; r < window; ++r) {
+                const int t = i - window + 1 + r;
+                A[r * p] = 1.0;
+                for (int c = 0; c < k; ++c) A[r * p + c + 1] = F[t * k + c];
+                b[r] = y[t];
+            }
+            const auto sol = sqt::qr::lstsq(A.data(), b.data(), window, p, perm.data());
+            if (sol.full_rank)
+                for (int j = 0; j < p; ++j) want[i * p + j] = sol.beta[j];
+        }
+        const bool same = same_doubles(got.data(), want.data(), want.size());
+        if (!same) std::fprintf(stderr, "  rolling_factor_loadings bits differ at k=%d\n", k);
+        CHECK(same);
+    }
+}
+
 int main() {
     test_nan_prefix_and_shape();
     test_single_factor_recovers_known_coefficients();
@@ -554,6 +662,8 @@ int main() {
     test_singular_window_at_large_magnitude_produces_nan();
     test_window_larger_than_n_all_nan();
     test_underdetermined_window_all_nan();
+    test_lstsq_small_matches_lstsq_bit_for_bit();
+    test_rolling_factor_loadings_matches_per_window_lstsq();
     test_rolling_beta_recovers_known_slope();
     test_rolling_beta_nan_prefix();
     test_rolling_beta_avx2_matches_scalar_tolerance();

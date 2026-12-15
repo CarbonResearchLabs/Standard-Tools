@@ -3,12 +3,14 @@
 
 #include "sqt/isa_dispatch.hpp"
 #include "sqt/numerics.hpp"
+#include "sqt/omp_policy.hpp"
 #include "sqt/qr.hpp"
 #include "sqt/rolling_beta_avx2.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace sqt {
@@ -80,45 +82,116 @@ void rolling_factor_loadings_into(
     // does is QR update/downdate across the sliding window (which restores
     // O(p^2) per bar without giving back the conditioning or the rank policy).
     // Deliberately not attempted here -- correctness first, then profile.
+    //
+    // The QR times above are the first version's, on one thread. The
+    // fixed-size solve and the parallel windows below have since cut them
+    // 1.6-2.3x on one thread and 10-13x on the default threads (2,520 bars,
+    // three to five factors, windows of 60-252), with the same bits.
     const std::size_t window_sz = static_cast<std::size_t>(window);
     const std::size_t p_sz      = static_cast<std::size_t>(p);
     const int         W         = window;  // rows per solve; == window
+    const std::size_t a_size    = numerics::checked_mul(window_sz, p_sz,
+        "rolling_factor_loadings: design matrix size");
+    const long long   first     = static_cast<long long>(window_sz - 1);
+    const long long   n_ll      = numerics::checked_narrow_to_ll(
+        n, "rolling_factor_loadings: bar count");
 
-    // Allocated once for the whole sweep, refilled per window.
-    std::vector<double> A(numerics::checked_mul(window_sz, p_sz,
-        "rolling_factor_loadings: design matrix size"));
-    std::vector<double> b(window_sz);
-    std::vector<int>    perm(p_sz);
-    std::vector<double> qr_scratch;
-
-    for (std::size_t i = window_sz - 1; i < n; ++i) {
+    // One window: copy its design and response, solve, write the row.
+    //
+    // Up to eight columns (seven factors) the solve is qr::lstsq_small, the
+    // same factorization with its reductions fused at a compile-time column
+    // count: bit for bit lstsq's answer, measured 1.6-2.3x faster on one
+    // thread. Wider designs take qr::lstsq itself.
+    //
+    // Rank-deficient window (duplicated or perfectly collinear factors):
+    // leave the row at NaN. This is the ONE rank policy, shared with the
+    // NumPy fallback in analysis/multi_factor.py, which now checks the
+    // rank lstsq reports and emits NaN too. The backends used to disagree
+    // outright here -- C++ produced NaN while NumPy produced its
+    // minimum-norm solution -- so the same call returned numbers or blanks
+    // depending only on whether the extension had been built. A
+    // minimum-norm coefficient vector is an arbitrary member of an
+    // infinite solution set, not an estimated factor loading, so NaN is
+    // the honest answer and is now the answer both paths give.
+    auto solve_window = [&](std::size_t i, double* A, double* b, double* v,
+                            int* perm, std::vector<double>& qr_scratch) {
         const std::size_t start = i - window_sz + 1;
-
         for (std::size_t r = 0; r < window_sz; ++r) {
             const double* fi = factors + (start + r) * k;
-            double*       rp = A.data() + r * p_sz;
+            double*       rp = A + r * p_sz;
             rp[0] = 1.0;
             for (std::size_t c = 0; c < k; ++c) rp[c + 1] = fi[c];
             b[r] = y[start + r];
         }
+        double* row = out + i * p_sz;
+        switch (p) {
+            case 2: qr::lstsq_small<2>(A, b, W, perm, v, row); return;
+            case 3: qr::lstsq_small<3>(A, b, W, perm, v, row); return;
+            case 4: qr::lstsq_small<4>(A, b, W, perm, v, row); return;
+            case 5: qr::lstsq_small<5>(A, b, W, perm, v, row); return;
+            case 6: qr::lstsq_small<6>(A, b, W, perm, v, row); return;
+            case 7: qr::lstsq_small<7>(A, b, W, perm, v, row); return;
+            case 8: qr::lstsq_small<8>(A, b, W, perm, v, row); return;
+            default: break;
+        }
+        const auto sol = qr::lstsq(A, b, W, p, perm, qr_scratch);
+        if (!sol.full_rank) return;
+        for (std::size_t j = 0; j < p_sz; ++j) row[j] = sol.beta[j];
+    };
 
-        const auto sol = qr::lstsq(A.data(), b.data(), W, p, perm.data(), qr_scratch);
+    // The windows are independent and each writes only its own output row,
+    // so they run in parallel with nothing shared but the inputs; no bit of
+    // the answer depends on the thread count. A thread's buffers are
+    // allocated inside the region, so an allocation failure is caught there
+    // and rethrown after it: an exception escaping an OpenMP structured
+    // block is undefined behaviour.
+    bool alloc_error = false;
+#ifdef _OPENMP
+    // Unit: one value of one window's design (rows x columns), the work a
+    // window's QR scales with at these column counts. See omp_policy.hpp.
+    const sqt::omp_policy::parallel_call omp_call(
+        static_cast<std::size_t>(n_ll - first), a_size,
+        sqt::omp_policy::cost::rolling_factor_loadings);
+    #pragma omp parallel reduction(||: alloc_error) if(omp_call.parallel()) \
+        num_threads(sqt::omp_policy::max_threads() > 0 \
+                    ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+#endif
+    {
+        std::vector<double> A, b, v, qr_scratch;
+        std::vector<int>    perm;
+        bool ready = true;
+        try {
+            A.resize(a_size);
+            b.resize(window_sz);
+            v.resize(window_sz);
+            perm.resize(p_sz);
+        } catch (...) {
+            alloc_error = true;
+            ready = false;
+        }
 
-        // Rank-deficient window (duplicated or perfectly collinear factors):
-        // leave the row at NaN. This is the ONE rank policy, shared with the
-        // NumPy fallback in analysis/multi_factor.py, which now checks the
-        // rank lstsq reports and emits NaN too. The backends used to disagree
-        // outright here -- C++ produced NaN while NumPy produced its
-        // minimum-norm solution -- so the same call returned numbers or blanks
-        // depending only on whether the extension had been built. A
-        // minimum-norm coefficient vector is an arbitrary member of an
-        // infinite solution set, not an estimated factor loading, so NaN is
-        // the honest answer and is now the answer both paths give.
-        if (!sol.full_rank) continue;
+#ifdef _OPENMP
+        // guided, as omp_policy.hpp asks: every window costs the same, but
+        // the threads running them need not.
+        #pragma omp for schedule(guided)
+#endif
+        for (long long i = first; i < n_ll; ++i) {
+            if (!ready) continue;
+            try {
+                solve_window(static_cast<std::size_t>(i), A.data(), b.data(),
+                             v.data(), perm.data(), qr_scratch);
+            } catch (...) {
+                alloc_error = true;
+            }
+        }
+    }
 
-        for (int j = 0; j < p; ++j)
-            out[i * p_sz + static_cast<std::size_t>(j)] =
-                sol.beta[static_cast<std::size_t>(j)];
+    if (alloc_error) {
+        throw std::runtime_error(
+            "rolling_factor_loadings: a worker thread failed (most likely "
+            "std::bad_alloc); rethrown here, outside the parallel region, "
+            "because letting it escape the structured block is undefined "
+            "behaviour.");
     }
 }
 

@@ -41,8 +41,9 @@
 //      special-case precisely because it happens in practice.
 //
 // Sizes here are small (k is the regressor count: <= ~20 for an ADF
-// regression, <= ~10 for factor loadings), so the O(T*k^2) factorization and
-// the O(k^2) triangular solve are not worth specializing further.
+// regression, <= ~10 for factor loadings). The one specialization is
+// lstsq_small below, for the sliding factor-loadings solve: the same
+// arithmetic at a compile-time column count, run once per bar.
 namespace sqt::qr {
 
 struct LstsqResult {
@@ -305,6 +306,191 @@ inline LstsqResult lstsq_colmajor(double* A, double* b, int T, int k, int* perm,
 {
     std::vector<double> scratch;
     return lstsq_as<Layout::ColMajor>(A, b, T, k, perm, scratch, rel_tol);
+}
+
+// ── Fixed column count: the same solve with its reductions fused ────────────
+//
+// lstsq_as above runs every reduction as its own loop: the k equilibration
+// norms, then at step j the pivot norms of the k-j remaining columns, normx,
+// vtv, one dot product per trailing column and v.b. Each is a chain of
+// dependent adds, so a design of a few columns and a few hundred rows is
+// bound by add latency, not by arithmetic -- about 37 chains of ~250 adds
+// a window at k = 4.
+//
+// lstsq_small<K> computes the SAME sums in fewer passes over the rows. Every
+// sum still starts from 0.0, adds the same terms in ascending row order and
+// rounds after each add; it only shares its pass with other sums that do not
+// depend on it, so the chains run side by side and every bit of the answer
+// is lstsq's:
+//
+//   - the k equilibration norms are summed in one pass;
+//   - at step j, vtv, each trailing column's v.a and v.b are summed in one
+//     pass;
+//   - step j+1's pivot norms -- sums of squares over rows >= j+1 of the
+//     columns step j has just updated -- are summed while step j updates
+//     them, from the values it writes, in the same row order;
+//   - normx, which lstsq sums again over the winning column, is that
+//     column's pivot norm: the same sum of the same values.
+//
+// When a step changes nothing (a zero column or vtv of zero, where lstsq
+// `continue`s), the next step's pivot norms are summed afresh, as lstsq does.
+// The column count is a template parameter so every loop over columns has
+// constant bounds and the per-column accumulators stay in registers; with a
+// runtime k the compiler keeps them in memory and the fused passes measured
+// no faster than lstsq. One step is one instantiation of lstsq_small_step.
+//
+// It returns only what a rolling caller reads: whether the design is full
+// rank and, if it is, beta in ORIGINAL column order (left untouched when it
+// is not). No RSS, no column scales, no allocation. Row-major A, T >= K.
+// Any change to lstsq_as's arithmetic has to be made here too;
+// tests/cpp/test_rolling_regression.cpp holds the two to the same bits.
+namespace detail {
+
+template <int K, int J>
+inline void lstsq_small_step(double* A, double* b, int T, int* perm,
+                             double* v, double* colsq, bool have_sq)
+{
+    auto row = [A](int i) -> double* {
+        return A + static_cast<std::size_t>(i) * static_cast<std::size_t>(K);
+    };
+
+    if (!have_sq) {
+        double cs[K];
+        for (int c = J; c < K; ++c) cs[c] = 0.0;
+        for (int i = J; i < T; ++i) {
+            const double* r = row(i);
+            for (int c = J; c < K; ++c) { const double a = r[c]; cs[c] += a * a; }
+        }
+        for (int c = J; c < K; ++c) colsq[c] = cs[c];
+    }
+
+    int    piv  = J;
+    double best = -1.0;
+    for (int c = J; c < K; ++c) {
+        if (colsq[c] > best) { best = colsq[c]; piv = c; }
+    }
+    if (piv != J) {
+        for (int i = 0; i < T; ++i) std::swap(row(i)[J], row(i)[piv]);
+        std::swap(perm[J], perm[piv]);
+        std::swap(colsq[J], colsq[piv]);
+    }
+
+    bool next_sq = false;
+    const double normx = std::sqrt(colsq[J]);
+    if (normx > 0.0) {
+        const double ajj   = row(J)[J];
+        const double alpha = (ajj > 0.0) ? -normx : normx;
+        const double vj    = ajj - alpha;
+
+        // Row J opens every chain: 0.0 + term, as lstsq's `s = 0.0; s += ...`.
+        double dot[K];
+        double vtv = 0.0 + vj * vj;
+        double sb  = 0.0 + vj * b[J];
+        {
+            const double* r = row(J);
+            for (int c = J; c < K; ++c) dot[c] = 0.0 + vj * r[c];
+        }
+        v[J] = vj;
+        for (int i = J + 1; i < T; ++i) {
+            const double* r  = row(i);
+            const double  vi = r[J];
+            v[i] = vi;
+            vtv += vi * vi;
+            for (int c = J; c < K; ++c) dot[c] += vi * r[c];
+            sb += vi * b[i];
+        }
+
+        if (vtv > 0.0) {
+            double f[K];
+            for (int c = J; c < K; ++c) f[c] = 2.0 * dot[c] / vtv;
+            const double fb = 2.0 * sb / vtv;
+
+            double cs[K];
+            for (int c = J + 1; c < K; ++c) cs[c] = 0.0;
+            {
+                double* r = row(J);
+                for (int c = J; c < K; ++c) r[c] -= f[c] * vj;
+                b[J] -= fb * vj;
+            }
+            for (int i = J + 1; i < T; ++i) {
+                double*      r  = row(i);
+                const double vi = v[i];
+                for (int c = J; c < K; ++c) r[c] -= f[c] * vi;
+                for (int c = J + 1; c < K; ++c) { const double a = r[c]; cs[c] += a * a; }
+                b[i] -= fb * vi;
+            }
+            for (int c = J + 1; c < K; ++c) colsq[c] = cs[c];
+            next_sq = true;
+        }
+    }
+
+    if constexpr (J + 1 < K)
+        lstsq_small_step<K, J + 1>(A, b, T, perm, v, colsq, next_sq);
+}
+
+}  // namespace detail
+
+// @param v     Scratch of length T (the reflector).
+// @param beta  Length K; written only when the design is full rank.
+// @return      Whether the design is full rank (lstsq's `full_rank`).
+template <int K>
+inline bool lstsq_small(double* A, double* b, int T, int* perm, double* v,
+                        double* beta, double rel_tol = 1e-12)
+{
+    static_assert(K >= 1, "lstsq_small: at least one column");
+    if (T < K) return false;
+    auto at = [A](int i, int j) -> double& {
+        return A[static_cast<std::size_t>(i) * static_cast<std::size_t>(K) + static_cast<std::size_t>(j)];
+    };
+
+    for (int j = 0; j < K; ++j) perm[j] = j;
+
+    // Equilibration, every column's norm in one pass. A column lstsq leaves
+    // unscaled (norm zero or not finite) is multiplied by 1.0 here, which
+    // returns the same bits for signed zeros, infinities and quiet NaN; only
+    // a signalling NaN is quieted, and lstsq quiets it at its first use in a
+    // sum, so no output differs.
+    double nrm[K], scale[K], inv[K];
+    for (int j = 0; j < K; ++j) nrm[j] = 0.0;
+    for (int i = 0; i < T; ++i) {
+        const double* r = A + static_cast<std::size_t>(i) * static_cast<std::size_t>(K);
+        for (int j = 0; j < K; ++j) { const double a = r[j]; nrm[j] += a * a; }
+    }
+    for (int j = 0; j < K; ++j) {
+        const double s = std::sqrt(nrm[j]);
+        if (s > 0.0 && std::isfinite(s)) { scale[j] = s; inv[j] = 1.0 / s; }
+        else                             { scale[j] = 1.0; inv[j] = 1.0; }
+    }
+    for (int i = 0; i < T; ++i) {
+        double* r = A + static_cast<std::size_t>(i) * static_cast<std::size_t>(K);
+        for (int j = 0; j < K; ++j) r[j] *= inv[j];
+    }
+
+    double colsq[K];
+    detail::lstsq_small_step<K, 0>(A, b, T, perm, v, colsq, false);
+
+    // Rank and back-substitution exactly as lstsq_as.
+    double rmax = 0.0;
+    for (int j = 0; j < K; ++j) rmax = std::max(rmax, std::abs(at(j, j)));
+    const double rtol = rel_tol * rmax;
+    int rank = 0;
+    for (int j = 0; j < K; ++j) {
+        if (std::abs(at(j, j)) > rtol) ++rank;
+        else break;
+    }
+    if (rank != K) return false;
+
+    double x[K];
+    for (int i = K - 1; i >= 0; --i) {
+        double s = b[i];
+        for (int j = i + 1; j < K; ++j) s -= at(i, j) * x[j];
+        x[i] = s / at(i, i);
+    }
+    for (int j = 0; j < K; ++j) {
+        const int orig = perm[j];
+        beta[orig] = x[j] / scale[orig];
+    }
+    return true;
 }
 
 // ── Nested-model RSS from ONE factorization ─────────────────────────────────
