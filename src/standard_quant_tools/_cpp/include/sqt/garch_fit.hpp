@@ -64,7 +64,9 @@ struct Garch11FitResult {
  * log-likelihood of garch11_neg_loglik minimized on the box
  * [lower, upper] from each of `n_starts` starting points (row-major,
  * n_starts x 3). The start with the lowest objective at its end wins, the
- * earliest on a tie.
+ * earliest on a tie. The starts share nothing they write, so when the work
+ * is worth a parallel region (omp_policy) they run on separate threads;
+ * each start's fit, and so the result, is the same at any thread count.
  *
  * From each start the fit runs in two stages.
  *

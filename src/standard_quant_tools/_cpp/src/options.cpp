@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <utility>
 #include <vector>
 
 #ifdef _OPENMP
@@ -730,6 +731,24 @@ inline double np_maximum_tie_second(double a, double b) {
     return (a != a) ? a : larger;
 }
 
+// One American level of `count` nodes: node i from nodes i and i + 1 of
+// the level below, against exercise at the price spot_up_rev[i] * down[i].
+// It reads one buffer and writes another, both front to back, so the loop
+// vectorizes: the in-place form read the up powers backward and was left
+// scalar, a third of the speed. Each node is the same expressions in the
+// same order either way.
+void american_level(const double* SQT_RESTRICT below, double* SQT_RESTRICT level,
+                    const double* SQT_RESTRICT spot_up_rev,
+                    const double* SQT_RESTRICT down_powers, std::size_t count,
+                    double probability, double stay, double discount, double strike,
+                    double sign) {
+    for (std::size_t i = 0; i < count; ++i) {
+        const double held = discount * (probability * below[i] + stay * below[i + 1]);
+        const double price = spot_up_rev[i] * down_powers[i];
+        level[i] = np_maximum_tie_second(held, sign * (price - strike));
+    }
+}
+
 }  // namespace
 
 bool binomial_lattice(const double* up_powers, const double* down_powers,
@@ -737,36 +756,40 @@ bool binomial_lattice(const double* up_powers, const double* down_powers,
                       double probability, double discount, bool american,
                       double* levels) {
     std::vector<double> values;
-    std::vector<double> spot_up;
+    std::vector<double> spare;
+    std::vector<double> spot_up_rev;
     try {
         values.resize(steps + 1);
-        spot_up.resize(steps + 1);
+        if (american) spare.resize(steps + 1);
+        spot_up_rev.resize(steps + 1);
     } catch (const std::bad_alloc&) {
         return false;
     }
     // spot * up_powers[k] is the first product of every node price whose up
     // exponent is k, at every level: formed once, it is the same double.
-    for (std::size_t k = 0; k <= steps; ++k) spot_up[k] = spot * up_powers[k];
+    // Stored in reverse, spot_up_rev[steps - k], so node i of level L, whose
+    // up exponent is L - i, reads spot_up_rev[steps - L + i]: forward in i.
+    for (std::size_t k = 0; k <= steps; ++k) spot_up_rev[steps - k] = spot * up_powers[k];
 
     for (std::size_t i = 0; i <= steps; ++i) {
-        const double price = spot_up[steps - i] * down_powers[i];
+        const double price = spot_up_rev[i] * down_powers[i];
         values[i] = np_maximum_tie_second(sign * (price - strike), 0.0);
     }
 
     // (1.0 - probability) is a Python float the expression forms once.
     const double stay = 1.0 - probability;
     double* v = values.data();
+    double* next = american ? spare.data() : v;
     for (std::size_t level = steps; level-- > 0;) {
-        // In place, front to back: value[i + 1] is read before it is
-        // overwritten on the next iteration, so every read is the level
-        // below's value, as numpy's two slices are.
         if (american) {
-            for (std::size_t i = 0; i <= level; ++i) {
-                const double held = discount * (probability * v[i] + stay * v[i + 1]);
-                const double price = spot_up[level - i] * down_powers[i];
-                v[i] = np_maximum_tie_second(held, sign * (price - strike));
-            }
+            american_level(v, next, spot_up_rev.data() + (steps - level), down_powers,
+                           level + 1, probability, stay, discount, strike, sign);
+            std::swap(v, next);
         } else {
+            // In place, front to back: value[i + 1] is read before it is
+            // overwritten on the next iteration, so every read is the level
+            // below's value, as numpy's two slices are. Two buffers measured
+            // slower here.
             for (std::size_t i = 0; i <= level; ++i)
                 v[i] = discount * (probability * v[i] + stay * v[i + 1]);
         }

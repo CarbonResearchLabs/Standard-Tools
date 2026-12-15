@@ -111,7 +111,23 @@ def jobs():
     add("simulate_forward_paths",
         lambda: c.simulate_forward_paths(returns, 30, 600, 10, 1e4, 7))
     add("simulate_forward_paths_terminal",
-        lambda: c.simulate_forward_paths_terminal(returns, 30, 600, 10, 1e4, 7))
+        lambda: c.simulate_forward_paths_terminal(returns, 30, 603, 10, 1e4, 7))
+
+    # garch_fit.cpp: one start per task, the best chosen in start order. A
+    # tie between two identical starts must still go to the first.
+    garch_e = np.empty(800)
+    garch_s2 = 1.0
+    for t in range(garch_e.size):
+        garch_e[t] = rng.normal() * np.sqrt(garch_s2)
+        garch_s2 = 0.05 + 0.1 * garch_e[t] ** 2 + 0.85 * garch_s2
+    garch_z2 = garch_e**2 / np.mean(garch_e**2)
+    garch_lower = np.array([1e-12, 1e-8, 1e-8])
+    garch_upper = np.array([np.inf, 1 - 1e-8, 1 - 1e-8])
+    garch_starts = np.array([[0.05, 0.05, 0.90], [0.10, 0.10, 0.80], [0.20, 0.20, 0.60]])
+    add("garch11_fit", lambda: c.garch11_fit(
+        garch_z2, garch_starts, garch_lower, garch_upper, 1e-12, 1e-8, 2000))
+    add("garch11_fit.tie", lambda: c.garch11_fit(
+        garch_z2, garch_starts[[1, 1, 0]], garch_lower, garch_upper, 1e-12, 1e-8, 2000))
 
     # panel_stats.cpp: per column, per date, per permutation, per entity, and
     # the pooled rank, whose sort is split into per-thread runs above 50,000

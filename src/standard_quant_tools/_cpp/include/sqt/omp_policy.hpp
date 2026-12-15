@@ -160,6 +160,13 @@ constexpr serial_cost batch_backtest_crossover{3.7, 0.0};
 // cointegration.cpp. Unit: one bar of one pair. 140 ns at 252 bars and
 // 250 ns at 1,260: the automatic lag search grows with the series.
 constexpr serial_cost engle_granger{140.0, 0.0};
+// garch_fit.cpp. Unit: one residual of one start's fit, every evaluation
+// that start takes, L-BFGS-B and the Newton polish together. 190-240 ns
+// over 8 series of 100-500 residuals (the evaluations a start takes vary
+// by series), 2026-12-15: three starts go parallel from 264 residuals.
+// Below that, three threads measured no faster on a call made after the
+// workers went idle; from 300 they were 1.4-2.5x.
+constexpr serial_cost garch_fit{190.0, 0.0};
 // hurst.cpp. Unit: one bar of one window. 25-34 ns (DFA) and 34-48 ns
 // (R/S) for windows of 252 and 100 bars.
 constexpr serial_cost hurst_dfa{25.0, 0.0};
@@ -179,10 +186,13 @@ constexpr double stochastic_bar = 7.0;
 // nine factors, the general QR, where this figure only makes the parallel
 // path start late (2026-12-15).
 constexpr serial_cost rolling_factor_loadings{3.5, 0.0};
-// monte_carlo.cpp. Unit: one day of one path, plus reseeding a 64-bit
-// Mersenne Twister for every path.
-constexpr serial_cost bootstrap_paths{1.9, 730.0};
-constexpr serial_cost bootstrap_terminal{1.0, 740.0};
+// monte_carlo.cpp. Unit: one day of one path, plus seeding a path's 64-bit
+// Mersenne Twister. The generator seeds only the words a path's draws
+// read, four paths at a time, so a path's fixed cost fell from 730-740 ns
+// to 70-85 ns. Re-measured 2026-12-15 beside the old kernel, which took
+// 900-1,090 ns a path in the same runs, and scaled to its 730.
+constexpr serial_cost bootstrap_paths{1.5, 70.0};
+constexpr serial_cost bootstrap_terminal{1.1, 85.0};
 // options.cpp. Units: kImpliedVolWork per contract, kGreeksWork per
 // valuation (about 475 ns per solve and 60 ns per full set of greeks).
 // A selection of one or two greeks costs 13-30 ns a valuation, but the

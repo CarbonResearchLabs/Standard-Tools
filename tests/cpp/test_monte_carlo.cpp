@@ -14,7 +14,10 @@
 
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <random>
 #include <vector>
 
 #ifdef _OPENMP
@@ -211,6 +214,71 @@ static void test_terminal_empty_on_invalid_input() {
               .empty());
 }
 
+// ── The generator is std::mt19937_64 ───────────────────────────────────────
+
+// The kernel as it reads with the standard engine: each path's own seed,
+// a fresh std::mt19937_64 seeded with it, and the same distribution. The
+// kernels seed their own engine as the stream reaches each word and seed
+// several paths at once; neither may change a drawn start.
+static std::vector<double> paths_with_std_engine(const std::vector<double>& values,
+                                                 int horizon, int n_sim, int block,
+                                                 double capital, std::uint64_t seed) {
+    std::vector<double> out(static_cast<std::size_t>(horizon) * n_sim);
+    std::uniform_int_distribution<std::size_t> dist(0, values.size() - block);
+    for (int i = 0; i < n_sim; ++i) {
+        std::uint64_t state =
+            seed ^ (static_cast<std::uint64_t>(i) * 0x9E3779B97F4A7C15ULL + 1);
+        std::uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        std::mt19937_64 gen(z ^ (z >> 31));
+        dist.reset();
+        double equity = capital;
+        double* row = out.data() + static_cast<std::size_t>(i) * horizon;
+        int t = 0;
+        while (t < horizon) {
+            const std::size_t start = dist(gen);
+            for (int k = 0; k < block && t < horizon; ++k, ++t) {
+                equity *= (1.0 + values[start + k]);
+                row[t] = equity;
+            }
+        }
+    }
+    return out;
+}
+
+static void test_the_draws_are_the_standard_engines() {
+    std::vector<double> values(400);
+    for (std::size_t i = 0; i < values.size(); ++i)
+        values[i] = 0.0004 * static_cast<double>((i * 61) % 29) - 0.005;
+    // Blocks of 1 at 312 days and more draw past the first 312 values, into
+    // the engine's second block; 156 draws is where the first block's
+    // twist starts reading words it has already twisted. Path counts
+    // either side of a multiple of the four paths seeded at once.
+    for (int block : {1, 2, 5, 20, 63, 400}) {
+        for (int horizon : {1, 21, 155, 156, 157, 252, 312, 313, 700}) {
+            for (int n_sim : {1, 3, 4, 5, 8, 31}) {
+                const auto want =
+                    paths_with_std_engine(values, horizon, n_sim, block, 1e4, 977);
+                const auto full = sqt::simulate_forward_paths(
+                    values.data(), values.size(), horizon, n_sim, block, 1e4, 977, true);
+                const auto terminal = sqt::simulate_forward_paths_terminal(
+                    values.data(), values.size(), horizon, n_sim, block, 1e4, 977, true);
+                CHECK(full.size() == want.size() &&
+                      std::memcmp(full.data(), want.data(), want.size() * sizeof(double)) == 0);
+                bool same_terminal = terminal.size() == static_cast<std::size_t>(n_sim);
+                for (int i = 0; same_terminal && i < n_sim; ++i) {
+                    const double last =
+                        want[static_cast<std::size_t>(i) * horizon + (horizon - 1)];
+                    same_terminal = std::memcmp(&terminal[static_cast<std::size_t>(i)], &last,
+                                                sizeof(double)) == 0;
+                }
+                CHECK(same_terminal);
+            }
+        }
+    }
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main() {
@@ -226,6 +294,7 @@ int main() {
     test_different_paths_diverge();
     test_terminal_matches_full_matrix_last_column_exactly();
     test_terminal_empty_on_invalid_input();
+    test_the_draws_are_the_standard_engines();
 
     std::printf("\n%d / %d tests passed.\n",
                 g_tests_run - g_tests_failed, g_tests_run);

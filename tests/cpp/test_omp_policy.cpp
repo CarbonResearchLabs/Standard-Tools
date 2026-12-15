@@ -85,15 +85,22 @@ static void test_the_boundary_is_150_microseconds() {
     // A 476-contract implied-volatility chain is 226 us: parallel.
     expect(op::detail::decide(476, 500, op::cost::implied_volatility, 0, -1),
            "a 476-contract implied-volatility chain goes parallel");
+    // The GARCH fit's three starts: 250 residuals are 143 us, serial; the
+    // rolling filter's 504 are 287 us, parallel.
+    expect(!op::detail::decide(3, 250, op::cost::garch_fit, 0, -1),
+           "a 250-residual GARCH fit stays serial");
+    expect(op::detail::decide(3, 504, op::cost::garch_fit, 0, -1),
+           "a 504-residual GARCH fit goes parallel");
 }
 
 static void test_a_per_task_cost_counts_for_every_task() {
-    // A bootstrap path reseeds its generator whatever its horizon: 1,000
-    // paths of 21 days are ~770 us, though only 21,000 units.
-    expect(op::detail::decide(1000, 21, op::cost::bootstrap_paths, 0, -1),
-           "1,000 x 21 bootstrap paths go parallel");
-    expect(!op::detail::decide(100, 21, op::cost::bootstrap_paths, 0, -1),
-           "100 x 21 bootstrap paths (77 us) stay serial");
+    // A bootstrap path seeds its generator whatever its horizon: 2,000
+    // paths of 21 days are ~203 us, of which the seeding is 140 us, though
+    // only 42,000 units.
+    expect(op::detail::decide(2000, 21, op::cost::bootstrap_paths, 0, -1),
+           "2,000 x 21 bootstrap paths go parallel");
+    expect(!op::detail::decide(1000, 21, op::cost::bootstrap_paths, 0, -1),
+           "1,000 x 21 bootstrap paths (102 us) stay serial");
     const op::serial_cost per_task_only{0.0, 75'000.0};
     expect(op::detail::decide(2, 0, per_task_only, 0, -1),
            "two tasks of 75 us each reach the threshold with no units at all");

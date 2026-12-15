@@ -3,12 +3,18 @@
 
 #include "sqt/garch.hpp"
 #include "sqt/numerics.hpp"
+#include "sqt/omp_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <numeric>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace sqt {
 
@@ -1041,6 +1047,61 @@ double garch11_neg_loglik_grad_hess(
     return nll;
 }
 
+namespace {
+
+// One start's fit and the evaluations it took.
+struct StartFit {
+    StartResult result;
+    int         nfev = 0;
+};
+
+StartFit fit_from_start(const double* resid_sq, std::size_t n, const double x0[3],
+                        const Box& box, const double lower[3], const double upper[3],
+                        double ftol, double gtol, int maxiter)
+{
+    // L-BFGS-B from the start, then Newton from where it stopped: the
+    // first takes the path SciPy's takes, so it ends at the optimum
+    // SciPy's ends at; the second converges there to rounding.
+    StartFit out;
+    const LbfgsbResult lb = lbfgsb_from(resid_sq, n, x0, box, ftol, gtol, maxiter);
+    out.nfev += lb.nfev;
+    StartResult& r = out.result;
+    r.nit = lb.nit;
+    for (int i = 0; i < 3; ++i) r.point.x[i] = lb.x[i];
+    if (lb.stop == LbfgsbStop::iteration_limit) {
+        r.point.f = lb.f;
+        for (int i = 0; i < 3; ++i) r.point.g[i] = lb.g[i];
+        r.status = Garch11FitStatus::iteration_limit;
+    } else {
+        ++out.nfev;
+        if (!evaluate(resid_sq, n, r.point)) {
+            // Nothing to polish from: the objective is not finite here.
+            r.status = Garch11FitStatus::line_search;
+        } else {
+            const StartResult polish = newton_from(
+                resid_sq, n, r.point, lower, upper, ftol, gtol, maxiter - lb.nit);
+            out.nfev += polish.nfev;
+            r.point = polish.point;
+            r.nit += polish.nit;
+            if (polish.status == Garch11FitStatus::converged) {
+                r.status = Garch11FitStatus::converged;
+                r.stop   = polish.stop;
+            } else if (lb.stop == LbfgsbStop::gradient ||
+                       lb.stop == LbfgsbStop::rel_reduction) {
+                r.status = Garch11FitStatus::converged;
+                r.stop   = (lb.stop == LbfgsbStop::gradient)
+                               ? Garch11FitStop::gradient
+                               : Garch11FitStop::rel_reduction;
+            } else {
+                r.status = polish.status;
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
 Garch11FitResult garch11_fit(
     const double* resid_sq,
     std::size_t   n,
@@ -1061,47 +1122,32 @@ Garch11FitResult garch11_fit(
         box.nbd[i] = has_l ? (has_u ? 2 : 1) : (has_u ? 3 : 0);
     }
 
+    // The starts share nothing they write -- each reads resid_sq and keeps
+    // its state on its own stack -- so they run concurrently, one start a
+    // task, and the best is chosen afterwards in start order, as a serial
+    // loop would choose it. A start's fit is the same doubles on any
+    // thread. dynamic, 1 rather than guided: there are only as many tasks
+    // as starts, and their lengths differ.
+    std::vector<StartFit> fits(n_starts);
+#ifdef _OPENMP
+    const sqt::omp_policy::parallel_call omp_call(n_starts, n, sqt::omp_policy::cost::garch_fit);
+    const int team = static_cast<int>(std::min<std::size_t>(
+        n_starts, static_cast<std::size_t>(sqt::omp_policy::max_threads() > 0
+                                               ? sqt::omp_policy::max_threads()
+                                               : omp_get_max_threads())));
+    #pragma omp parallel for schedule(dynamic, 1) if(omp_call.parallel()) num_threads(team)
+#endif
+    for (std::ptrdiff_t s = 0; s < static_cast<std::ptrdiff_t>(n_starts); ++s) {
+        const auto k = static_cast<std::size_t>(s);
+        fits[k] = fit_from_start(resid_sq, n, starts + 3 * k, box, lower, upper, ftol,
+                                 gtol, maxiter);
+    }
+
     Garch11FitResult best;
     bool have = false;
     for (std::size_t s = 0; s < n_starts; ++s) {
-        // L-BFGS-B from the start, then Newton from where it stopped: the
-        // first takes the path SciPy's takes, so it ends at the optimum
-        // SciPy's ends at; the second converges there to rounding.
-        const LbfgsbResult lb =
-            lbfgsb_from(resid_sq, n, starts + 3 * s, box, ftol, gtol, maxiter);
-        best.nfev += lb.nfev;
-        StartResult r;
-        r.nit = lb.nit;
-        for (int i = 0; i < 3; ++i) r.point.x[i] = lb.x[i];
-        if (lb.stop == LbfgsbStop::iteration_limit) {
-            r.point.f = lb.f;
-            for (int i = 0; i < 3; ++i) r.point.g[i] = lb.g[i];
-            r.status = Garch11FitStatus::iteration_limit;
-        } else {
-            ++best.nfev;
-            if (!evaluate(resid_sq, n, r.point)) {
-                // Nothing to polish from: the objective is not finite here.
-                r.status = Garch11FitStatus::line_search;
-            } else {
-                const StartResult polish = newton_from(
-                    resid_sq, n, r.point, lower, upper, ftol, gtol, maxiter - lb.nit);
-                best.nfev += polish.nfev;
-                r.point = polish.point;
-                r.nit += polish.nit;
-                if (polish.status == Garch11FitStatus::converged) {
-                    r.status = Garch11FitStatus::converged;
-                    r.stop   = polish.stop;
-                } else if (lb.stop == LbfgsbStop::gradient ||
-                           lb.stop == LbfgsbStop::rel_reduction) {
-                    r.status = Garch11FitStatus::converged;
-                    r.stop   = (lb.stop == LbfgsbStop::gradient)
-                                   ? Garch11FitStop::gradient
-                                   : Garch11FitStop::rel_reduction;
-                } else {
-                    r.status = polish.status;
-                }
-            }
-        }
+        best.nfev += fits[s].nfev;
+        const StartResult& r = fits[s].result;
         // Strictly lower wins, so the earlier start keeps a tie; a start
         // whose objective is not finite never wins over one whose is.
         const bool better = !have || r.point.f < best.fun ||

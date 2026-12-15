@@ -10,9 +10,14 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 static int g_tests_run    = 0;
 static int g_tests_failed = 0;
@@ -181,6 +186,47 @@ static void test_selection_rule() {
     }
 }
 
+static bool same_fit(const sqt::Garch11FitResult& a, const sqt::Garch11FitResult& b) {
+    return std::memcmp(a.x, b.x, sizeof a.x) == 0 &&
+           std::memcmp(&a.fun, &b.fun, sizeof a.fun) == 0 &&
+           std::memcmp(a.grad, b.grad, sizeof a.grad) == 0 && a.status == b.status &&
+           a.stop == b.stop && a.nit == b.nit;
+}
+
+// The starts may run on several threads: the fit is still each start's own
+// fit, the winner chosen in start order, and the evaluations summed over
+// every start, whatever the thread count. 2,520 values put three starts
+// over the parallel threshold.
+static void test_starts_run_together_as_they_run_alone() {
+    const auto z2 = simulate_z2(2520, 2e-6, 0.12, 0.85, 6);
+    const auto all = sqt::garch11_fit(z2.data(), z2.size(), kStarts, 3, kLower, kUpper,
+                                      1e-12, 1e-8, 2000);
+    int nfev = 0;
+    sqt::Garch11FitResult best;
+    for (std::size_t s = 0; s < 3; ++s) {
+        const auto one = sqt::garch11_fit(z2.data(), z2.size(), kStarts + 3 * s, 1, kLower,
+                                          kUpper, 1e-12, 1e-8, 2000);
+        nfev += one.nfev;
+        if (s == 0 || one.fun < best.fun) {
+            best = one;
+            best.start = static_cast<int>(s);
+        }
+    }
+    CHECK(same_fit(all, best));
+    CHECK(all.start == best.start);
+    CHECK(all.nfev == nfev);
+#ifdef _OPENMP
+    const int threads = omp_get_max_threads();
+    for (int t : {1, 2, 3, 8}) {
+        omp_set_num_threads(t);
+        const auto again = sqt::garch11_fit(z2.data(), z2.size(), kStarts, 3, kLower,
+                                            kUpper, 1e-12, 1e-8, 2000);
+        CHECK(same_fit(again, all) && again.start == all.start && again.nfev == all.nfev);
+    }
+    omp_set_num_threads(threads);
+#endif
+}
+
 int main() {
     test_value_and_gradient_match_the_gradient_kernel();
     test_hessian_matches_differenced_gradient();
@@ -188,6 +234,7 @@ int main() {
     test_white_noise_puts_alpha_on_its_bound();
     test_iteration_limit();
     test_selection_rule();
+    test_starts_run_together_as_they_run_alone();
     std::printf("%d checks, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;
 }

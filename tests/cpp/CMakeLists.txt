@@ -81,7 +81,8 @@ sqt_kernel_library(sqt_backtest_impl ON backtest.cpp)
 # simulate_forward_paths runs each path in parallel.
 sqt_kernel_library(sqt_monte_carlo_impl ON monte_carlo.cpp)
 sqt_kernel_library(sqt_garch_impl OFF garch.cpp)
-sqt_kernel_library(sqt_garch_fit_impl OFF garch_fit.cpp garch.cpp)
+# garch11_fit runs each start in parallel.
+sqt_kernel_library(sqt_garch_fit_impl ON garch_fit.cpp garch.cpp)
 sqt_kernel_library(sqt_signals_impl OFF signal_state_machines.cpp)
 # rolling_factor_loadings runs each window in parallel.
 sqt_kernel_library(sqt_rolling_regression_impl ON

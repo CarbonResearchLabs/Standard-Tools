@@ -611,7 +611,9 @@ std::vector<double> lattice(const Crr& c, double spot, double strike, double sig
 // level 0-2 value bit for bit, at the strike (where a put's payoff is -0.0)
 // and either side of it.
 static void test_the_lattice_is_the_level_by_level_loop() {
-    for (std::size_t steps : {3u, 4u, 10u, 200u, 1001u}) {
+    // Step counts either side of every vector width, so each level's
+    // remainder nodes are covered too.
+    for (std::size_t steps : {3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 17u, 200u, 1001u}) {
         for (double strike : {80.0, 100.0, 125.0}) {
             for (double sign : {1.0, -1.0}) {
                 for (bool american : {false, true}) {
@@ -620,6 +622,36 @@ static void test_the_lattice_is_the_level_by_level_loop() {
                     const auto want = lattice_reference(c.up, c.down, 100.0, strike, sign,
                                                         c.p, c.disc, american);
                     for (std::size_t i = 0; i < 6; ++i) CHECK(same(got[i], want[i]));
+                }
+            }
+        }
+    }
+}
+
+// A NaN anywhere in the inputs comes back through every node as the numpy
+// loop carries it: maximum returns the NaN, whichever argument holds it.
+static void test_the_lattice_carries_a_nan_as_the_loop_does() {
+    for (std::size_t steps : {3u, 8u, 61u}) {
+        for (bool american : {false, true}) {
+            for (double sign : {1.0, -1.0}) {
+                Crr c = crr(0.75, 0.35, 0.04, 0.03, steps);
+                const auto strike_nan = lattice(c, 100.0, kNaN, sign, american);
+                const auto strike_ref = lattice_reference(c.up, c.down, 100.0, kNaN, sign,
+                                                          c.p, c.disc, american);
+                Crr holed = c;
+                holed.up[steps / 2] = kNaN;
+                const auto node_nan = lattice(holed, 100.0, 100.0, sign, american);
+                const auto node_ref = lattice_reference(holed.up, holed.down, 100.0, 100.0,
+                                                        sign, holed.p, holed.disc, american);
+                Crr p_nan = c;
+                p_nan.p = kNaN;
+                const auto prob_nan = lattice(p_nan, 100.0, 100.0, sign, american);
+                const auto prob_ref = lattice_reference(p_nan.up, p_nan.down, 100.0, 100.0,
+                                                        sign, p_nan.p, p_nan.disc, american);
+                for (std::size_t i = 0; i < 6; ++i) {
+                    CHECK(same(strike_nan[i], strike_ref[i]));
+                    CHECK(same(node_nan[i], node_ref[i]));
+                    CHECK(same(prob_nan[i], prob_ref[i]));
                 }
             }
         }
@@ -657,6 +689,7 @@ int main() {
     test_zero_and_negative_rates_and_yields_solve();
     test_an_empty_batch_is_a_no_op();
     test_the_lattice_is_the_level_by_level_loop();
+    test_the_lattice_carries_a_nan_as_the_loop_does();
     test_the_lattice_converges_and_prices_early_exercise();
 
     std::printf("%d/%d checks passed\n", g_tests_run - g_tests_failed, g_tests_run);

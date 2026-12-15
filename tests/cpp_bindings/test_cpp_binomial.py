@@ -163,6 +163,35 @@ class TestTheKernelIsTheLoop:
                         want = [price, *v1, *v2]
                         assert all(_same_double(g, w) for g, w in zip(got, want))
 
+    @pytest.mark.parametrize("steps", [3, 4, 5, 6, 7, 8, 9, 17, 64])
+    def test_a_nan_comes_through_every_level_as_numpy_carries_it(self, steps):
+        """A NaN strike, probability or node power, at step counts either
+        side of each vector width: maximum returns the NaN whichever
+        argument holds it, and every level value is compared raw."""
+        up, down, p, disc = _lattice_inputs(0.5, 0.3, 0.04, 0.01, steps)
+        holed = up.copy()
+        holed[steps // 2] = np.nan
+        cases = [
+            (up, 100.0, float("nan"), p),
+            (up, 100.0, 100.0, float("nan")),
+            (holed, 100.0, 100.0, p),
+        ]
+        for powers, spot, strike, prob in cases:
+
+            def nodes(level, powers=powers, spot=spot):
+                return spot * powers[level::-1] * down[: level + 1]
+
+            for sign in (1.0, -1.0):
+                for american in (False, True):
+                    got = _cpp.binomial_lattice(
+                        powers, down, spot, strike, sign, prob, disc, american
+                    )
+                    price, (_, v1), (_, v2) = pricing._binomial_levels(
+                        nodes, steps, strike, sign, prob, disc, american
+                    )
+                    want = [price, *v1, *v2]
+                    assert all(_same_double(g, w) for g, w in zip(got, want))
+
     def test_a_deep_out_of_the_money_option_prices_zero_on_both(self):
         native, python = _price_both(
             spot=100.0,
