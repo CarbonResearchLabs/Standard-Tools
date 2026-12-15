@@ -213,8 +213,18 @@ constexpr serial_cost correlation_gapped_pairs{3.0, 0.0};
 constexpr serial_cost cross_section_spearman{40.0, 0.0};
 constexpr serial_cost standardize_by_date{4.5, 0.0};
 constexpr serial_cost rank_by_date{15.0, 0.0};
-constexpr serial_cost permutation_null{6.0, 0.0};
-constexpr serial_cost label_uniqueness{28.0, 0.0};
+// 6 ns before a draw stopped dividing for every index it shuffles and
+// stopped re-deriving the target's half of each correlation: re-measured at
+// 0.4-0.6x the previous kernel's slope across 10-1,000 rows a date.
+constexpr serial_cost permutation_null{3.0, 0.0};
+// 28 ns while two binary searches a row over the entity's dates were the
+// cost. Without them a row costs 0.15-0.45x what it did, and what is left
+// is reading an entity's rows n_entities apart, whose neighbours the other
+// threads write: on panels of 2 to 8 entities the parallel path was
+// 1.35-2.6x slower than one thread from 20,000 to 50,000 rows, while 64 and
+// 500 entities gained 1.15-1.5x. The cost is set so it switches where the
+// old unit rule did, at 50,000 rows.
+constexpr serial_cost label_uniqueness{3.0, 0.0};
 }  // namespace cost
 
 /** SQT_OMP_MIN_WORK when it is set to a count of units; -1 otherwise. */

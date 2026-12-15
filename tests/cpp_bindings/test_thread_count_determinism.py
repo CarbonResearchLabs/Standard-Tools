@@ -141,10 +141,24 @@ def jobs():
         lambda: c.permutation_null_ic(y_true, y_pred, codes, n_dates, 40, 11, True))
     add("permutation_null_ic.many",
         lambda: c.permutation_null_ic(y_true, y_pred, codes, n_dates, 997, 3, False))
+    # Cross-sections of 300 names, past the length from which ranking
+    # switches to a radix sort.
+    wide_codes = np.repeat(np.arange(6, dtype=np.int64), 300)
+    wide_panel = np.round(rng.normal(0, 1, (wide_codes.size, 2)), 1)
+    add("rank_by_date.wide", lambda: c.rank_by_date(wide_panel, wide_codes, 6))
+    wide_true, wide_pred = wide_panel[:, 0].copy(), wide_panel[:, 1].copy()
+    add("cross_sectional_correlation.wide", lambda: c.cross_sectional_correlation(
+        wide_true, wide_pred, wide_codes, 6, True))
+    add("permutation_null_ic.wide", lambda: c.permutation_null_ic(
+        wide_true, wide_pred, wide_codes, 6, 64, 5, True))
     dates = np.tile(np.arange(n_dates, dtype=np.int64), n_entities) * 86_400_000_000_000
     entity = np.repeat(np.arange(n_entities, dtype=np.int64), n_dates)
     add("label_uniqueness", lambda: c.label_uniqueness(
         dates, dates + 5 * 86_400_000_000_000, entity, n_entities))
+    # Ends that rise and fall, as first-touch barriers give.
+    touch = dates + rng.integers(0, 30, dates.size) * 86_400_000_000_000
+    add("label_uniqueness.barrier", lambda: c.label_uniqueness(
+        dates, touch, entity, n_entities))
 
     # options.cpp: one contract per task, and a spot x contract grid
     n = 476

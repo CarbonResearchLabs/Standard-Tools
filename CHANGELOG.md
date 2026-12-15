@@ -42,6 +42,19 @@
     block bootstrap, the futures hedge backtest, the audit hashing fast
     paths and the data-quality checks.
   - Hashes are byte-identical wherever the arithmetic is.
+- **Three panel kernels skip work that never changed the answer.** Every
+  output is the previous build's to the bit.
+  - `label_uniqueness` finds each label's last bar by stepping forward
+    from the previous label's, not by two binary searches of the whole
+    date axis: 4.4× on one thread at 2,520 dates × 500 names.
+  - `permutation_null_ic` computes the rejection threshold only for a draw
+    it could reject, and the target's half of each correlation once per
+    date rather than once per draw: 2× at 252 × 500 with 200 draws.
+  - The rankings radix-sort a cross-section of 256 values or more:
+    `rank_by_date` and the Spearman IC 1.9–2.7× on one thread, and a
+    pooled rank IC of 2,000,000 rows 3.3× on one thread.
+  - `label_uniqueness` and `permutation_null_ic` now go parallel from
+    50,000 rows (and row-draws), where they went at about 5,400 and 25,000.
 - **The Donchian and VWAP state machines are branch-free.** They no longer
   call into the C runtime per bar. At 200,000 bars they tie numba, and the
   VWAP loop beats it. At grid sizes they are still half numba's speed, so

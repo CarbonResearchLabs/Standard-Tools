@@ -244,6 +244,45 @@ at 5,000 paths × 252 hedges (319 → 129 ms), 2.2× at the tool's maximum of
 5,000 × 2,000 (2.6 → 1.2 s) and 1.5× at its default of 500 × 21
 (2.9 → 1.9 ms). Every output is the previous code's to the bit.
 
+**The panel kernels' inner loops.** Three of the panel kernels spent most
+of their time on work that did not change the answer, and each now gives
+the previous build's bits on every input tried, NaN, ties and both zeros
+included. Minimum of four interleaved runs on a loaded machine, one thread
+/ all threads:
+
+| Call | Size | Before → after, one thread | All threads |
+|---|---|---|---|
+| `label_uniqueness` | 2,520 dates × 500 names, 21-day labels | 161 → 37 ms (**4.4×**) | 40 → 25 ms |
+| `label_uniqueness`, first-touch ends | same | 167 → 82 ms (2.0×) | 44 → 31 ms |
+| `permutation_null_ic`, Pearson / Spearman | 252 × 500, 200 draws | 233 → 115 / 228 → 116 ms (**2.0×**) | 48 → 25 / 66 → 39 ms |
+| `rank_by_date`, 3 columns | 2,520 × 500 / 2,500 × 1,000 / 504 × 5,000 | 190 → 101 / 536 → 205 / 681 → 290 ms (**1.9–2.6×**) | 45 → 30 / 95 → 64 / 117 → 76 ms |
+| `cross_sectional_correlation`, Spearman | same three shapes | 136 → 67 / 380 → 140 / 421 → 179 ms (**2.0–2.7×**) | 32 → 26 / 71 → 49 / 81 → 60 ms |
+| Pooled rank IC | 2,000,000 rows | 981 → 298 ms (**3.3×**) | 422 → 434 ms, unchanged |
+
+- `label_uniqueness` searched the whole of an entity's date axis twice for
+  every label's last bar, a binary search whose branches mispredict about
+  half the time. Label ends rise with the dates, so it now steps forward
+  from the previous label's answer, falls back to a binary search of the
+  rest after 16 steps, and keeps each position for the weights. Copying
+  each entity's rows into a contiguous run first, so they are not read
+  4 KB apart, was tried and dropped: no faster on one thread at 500 names
+  and up to 2.6× slower on small panels, where the copies' fresh pages cost
+  more than the strided reads.
+- `permutation_null_ic` made two 64-bit divisions per shuffled index. The
+  rejection threshold is below the bound, so a draw at or above the bound
+  is accepted without computing it: the same draws, one division fewer.
+  The target's deviations from its mean, its sum of squares and whether
+  each side varies are computed once per date instead of once per draw. A
+  multiply-based remainder in place of the second division was measured
+  and not kept: no faster inside the kernel.
+- The rankings sort a segment of 256 values or more by an LSD radix sort,
+  one byte a pass, on the values' bits mapped to an order-preserving
+  integer. A tie's rank is the mean of its ordinals in any order, and -0.0
+  and +0.0 land next to each other, so the ranks are the same. Below 256 the
+  comparison sort is faster (2.2× at 128) and stays. The pooled rank IC's
+  threaded sort radix-sorts its runs, but its time is in the merges, so
+  only its one-thread figure moves.
+
 Raw C++-only (no Python involved) numbers from `tests/cpp/bench_hurst.cpp` and `tests/cpp/bench_backtest.cpp`, run via `ctest`:
 
 | Operation | Time |
@@ -763,14 +802,21 @@ size at which each goes parallel is 150,000 ns over the cost of one task:
 | `pearson_correlation`, pairs with a gap | one row of one pair | 3.0 | 50,000 row-pairs: 252 rows × 20 columns | 50,000 row-pairs |
 | `standardize_by_date` | one value (rows × columns) | 4.5 | about 33,300 values | 50,000 values |
 | `rank_by_date` | one value (rows × columns) | 15 | 10,000 values | 50,000 values |
-| `permutation_null_ic` | one row of one permutation | 6.0 | 25,000 units | 50,000 units |
-| `label_uniqueness` | one row of one entity | 28 | about 5,360 rows | 50,000 rows |
+| `permutation_null_ic` | one row of one permutation | 3.0 | 50,000 units | 50,000 units |
+| `label_uniqueness` | one row of one entity | 3.0 | 50,000 rows | 50,000 rows |
 
-Two costs are set rather than measured. Pearson's per-date loop barely
+Three costs are set rather than measured. Pearson's per-date loop barely
 scales: it measured 8 ns a row, but at the 18,750 rows that would put at the
 threshold its parallel path was 0.74–0.81× on a call made after the workers
 went idle, and only 1.07–1.19× warm at 37,500 rows, so its cost is set to
-switch where the unit rule did, at 50,000 rows. And a selection of greeks
+switch where the unit rule did, at 50,000 rows. `label_uniqueness` is set
+the same way since its search stopped being the cost (it was 28 ns a row):
+what is left is reading each entity's rows n_entities apart, next to rows
+the other threads write, and on panels of 2 to 8 entities the parallel
+path was 1.35–2.6× slower than one thread from 20,000 to 50,000 rows,
+while 64 and 500 entities gained 1.15–1.5×. `permutation_null_ic` was
+re-measured after its draws got cheaper, at 0.4–0.6× its previous slope.
+And a selection of greeks
 costs 13–30 ns a valuation, but the region still paid at the full set's
 threshold (a gamma-only grid of 4,000 valuations took 32 µs on the threads
 against 53 µs on one), so a selection keeps the full set's cost.

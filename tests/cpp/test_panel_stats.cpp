@@ -25,6 +25,7 @@
 #include "sqt/panel_stats.hpp"
 
 #include "sqt/numerics.hpp"
+#include "sqt/numpy_sum.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -33,6 +34,8 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <random>
+#include <utility>
 #include <vector>
 
 // ── Tiny assertion helpers ────────────────────────────────────────────────────
@@ -461,6 +464,108 @@ static void test_rank_empty_panel_is_a_no_op() {
     expect_near(out[0], 7.0, 0.0, "nothing was written");
 }
 
+// Mean ordinals by a comparison sort: the reference the ranking must match
+// bit for bit, whichever sort it uses for a segment of this size.
+static std::vector<double> reference_ranks(const std::vector<double>& v) {
+    const std::size_t n = v.size();
+    std::vector<std::size_t> idx(n);
+    for (std::size_t i = 0; i < n; ++i) idx[i] = i;
+    std::stable_sort(idx.begin(), idx.end(),
+                     [&](std::size_t a, std::size_t b) { return v[a] < v[b]; });
+    std::vector<double> out(n);
+    std::size_t i = 0;
+    while (i < n) {
+        std::size_t j = i + 1;
+        while (j < n && v[idx[j]] == v[idx[i]]) ++j;
+        const double mean_rank =
+            (static_cast<double>(i) + static_cast<double>(j) + 1.0) * 0.5;
+        for (std::size_t k = i; k < j; ++k) out[idx[k]] = mean_rank;
+        i = j;
+    }
+    return out;
+}
+
+static bool same_bits(const std::vector<double>& a, const std::vector<double>& b) {
+    return a.size() == b.size() &&
+           (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
+}
+
+// Segments either side of the length from which the ranking switches from a
+// comparison sort to a radix sort on the values' bits, with ties, both
+// zeros, both infinities, negatives and subnormals, and NaN gaps.
+static void test_rank_matches_a_comparison_sort_across_segment_sizes() {
+    std::printf("test_rank_matches_a_comparison_sort_across_segment_sizes\n");
+    std::mt19937_64 gen(17);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    for (std::size_t n : {2u, 3u, 255u, 256u, 257u, 300u, 1000u, 4099u, 70001u}) {
+        for (int variant = 0; variant < 3; ++variant) {
+            std::vector<double> values(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                double x = normal(gen);
+                if (variant >= 1) x = std::round(x * 4.0) / 4.0;  // many ties
+                values[i] = x;
+            }
+            if (variant == 2 && n >= 8) {
+                values[0] = -0.0;
+                values[1] = 0.0;
+                values[2] = kInf;
+                values[3] = -kInf;
+                values[4] = std::numeric_limits<double>::denorm_min();
+                values[5] = -std::numeric_limits<double>::denorm_min();
+                values[6] = -0.0;
+                values[7] = kNaN;
+                for (std::size_t i = 11; i < n; i += 13) values[i] = kNaN;
+            }
+            const std::vector<long long> codes(n, 0);
+            std::vector<double> got(n, -1.0);
+            expect(sqt::rank_by_date(values.data(), n, 1, codes.data(), 1, got.data()),
+                   "rank_by_date success");
+            std::vector<double> present;
+            for (double x : values)
+                if (!std::isnan(x)) present.push_back(x);
+            const std::vector<double> ranked = reference_ranks(present);
+            std::vector<double> want(n);
+            for (std::size_t i = 0, k = 0; i < n; ++i)
+                want[i] = std::isnan(values[i]) ? kNaN : ranked[k++];
+            bool ok = true;
+            for (std::size_t i = 0; i < n; ++i) {
+                const bool both_nan = std::isnan(got[i]) && std::isnan(want[i]);
+                if (!both_nan && std::memcmp(&got[i], &want[i], sizeof(double)) != 0) ok = false;
+            }
+            expect(ok, "ranks match the comparison sort's to the bit");
+        }
+    }
+}
+
+// The Spearman correlation is the Pearson correlation of the ranks, for a
+// cross-section long enough to be radix sorted and for the pooled segment,
+// whose sort is split into runs that are merged.
+static void test_spearman_is_pearson_of_the_reference_ranks() {
+    std::printf("test_spearman_is_pearson_of_the_reference_ranks\n");
+    std::mt19937_64 gen(5);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    for (std::size_t n : {300u, 60000u}) {
+        std::vector<double> x(n), y(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            x[i] = std::round(normal(gen) * 20.0) / 20.0;
+            y[i] = 0.4 * x[i] + normal(gen);
+        }
+        x[0] = -0.0;
+        x[1] = 0.0;
+        const std::vector<long long> codes(n, 0);
+        double spearman = 0.0, pearson = 0.0;
+        expect(sqt::cross_sectional_correlation(x.data(), y.data(), codes.data(), n, 1,
+                                                true, &spearman),
+               "spearman success");
+        const std::vector<double> rx = reference_ranks(x), ry = reference_ranks(y);
+        expect(sqt::cross_sectional_correlation(rx.data(), ry.data(), codes.data(), n, 1,
+                                                false, &pearson),
+               "pearson success");
+        expect(std::memcmp(&spearman, &pearson, sizeof(double)) == 0,
+               "spearman is the pearson correlation of the ranks, to the bit");
+    }
+}
+
 // -- rows whose date code is outside [0, n_dates) ------------------------------
 
 static void test_out_of_range_codes_come_back_nan() {
@@ -577,6 +682,140 @@ static void test_permutation_zero_draws_is_a_no_op() {
     expect_near(out[0], 5.0, 0.0, "nothing was written");
 }
 
+// The permutation null as it was first written: the rejection threshold
+// computed for every index, and both sides of every correlation recomputed
+// for every draw. The kernel must draw the same permutations and reach the
+// same correlations, so its output must match this to the bit.
+namespace reference_permutation {
+
+std::uint64_t splitmix64(std::uint64_t& state) {
+    std::uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+std::uint64_t bounded(std::uint64_t& state, std::uint64_t bound) {
+    if (bound <= 1) return 0;
+    const std::uint64_t threshold = (~bound + 1ULL) % bound;
+    std::uint64_t r;
+    do {
+        r = splitmix64(state);
+    } while (r < threshold);
+    return r % bound;
+}
+
+double correlation(const double* x, const double* y, std::size_t n) {
+    if (n < 2) return 0.0;
+    bool x_varies = false, y_varies = false;
+    for (std::size_t i = 1; i < n; ++i) {
+        x_varies |= x[i] != x[0];
+        y_varies |= y[i] != y[0];
+    }
+    if (!(x_varies & y_varies)) return 0.0;
+    using sqt::numpy_sum::pairwise;
+    const double inv_n = 1.0 / static_cast<double>(n);
+    const double mx = pairwise([x](std::size_t i) { return x[i]; }, 0, n) * inv_n;
+    const double my = pairwise([y](std::size_t i) { return y[i]; }, 0, n) * inv_n;
+    const double cov = pairwise([&](std::size_t i) { return (x[i] - mx) * (y[i] - my); }, 0, n);
+    const double vx = pairwise([&](std::size_t i) { const double d = x[i] - mx; return d * d; }, 0, n);
+    const double vy = pairwise([&](std::size_t i) { const double d = y[i] - my; return d * d; }, 0, n);
+    const double denom = std::sqrt(vx * vy);
+    if (!(denom > 0.0)) return 0.0;
+    const double r = cov / denom;
+    return std::isfinite(r) ? r : 0.0;
+}
+
+std::vector<double> null_ic(const std::vector<double>& target,
+                            const std::vector<double>& values,
+                            const std::vector<long long>& codes, std::size_t n_dates,
+                            std::size_t n_permutations, std::uint64_t seed, bool spearman) {
+    std::vector<std::vector<double>> tgt(n_dates), val(n_dates);
+    std::vector<std::size_t> count(n_dates, 0);
+    for (std::size_t i = 0; i < codes.size(); ++i) {
+        const auto d = static_cast<std::size_t>(codes[i]);
+        ++count[d];
+        if (std::isfinite(target[i]) && std::isfinite(values[i])) {
+            tgt[d].push_back(target[i]);
+            val[d].push_back(values[i]);
+        }
+    }
+    if (spearman) {
+        for (std::size_t d = 0; d < n_dates; ++d) {
+            if (count[d] < 2 || tgt[d].size() < 2) continue;
+            tgt[d] = reference_ranks(tgt[d]);
+            val[d] = reference_ranks(val[d]);
+        }
+    }
+    std::vector<double> out(n_permutations);
+    for (std::size_t p = 0; p < n_permutations; ++p) {
+        std::uint64_t state = seed ^ (0x9E3779B97F4A7C15ULL * (static_cast<std::uint64_t>(p) + 1));
+        double total = 0.0;
+        std::size_t emitted = 0;
+        for (std::size_t d = 0; d < n_dates; ++d) {
+            if (count[d] < 2) continue;
+            const std::size_t m = val[d].size();
+            double ic = 0.0;
+            if (m >= 2) {
+                std::vector<double> shuffled = val[d];
+                for (std::size_t i = m - 1; i > 0; --i) {
+                    const std::uint64_t j = bounded(state, static_cast<std::uint64_t>(i) + 1);
+                    std::swap(shuffled[i], shuffled[static_cast<std::size_t>(j)]);
+                }
+                ic = correlation(tgt[d].data(), shuffled.data(), m);
+            }
+            if (std::isfinite(ic)) {
+                total += ic;
+                ++emitted;
+            }
+        }
+        out[p] = emitted ? total / static_cast<double>(emitted) : kNaN;
+    }
+    return out;
+}
+
+}  // namespace reference_permutation
+
+// Dates of one row, of two, of a few and of several hundred (radix-ranked
+// under spearman), a constant target date, a constant value date, a date
+// whose only varying rows are dropped as non-finite, and gaps.
+static void test_permutation_matches_the_reference_draws() {
+    std::printf("test_permutation_matches_the_reference_draws\n");
+    std::mt19937_64 gen(23);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    const std::size_t sizes[] = {1, 2, 7, 300, 40, 40, 5, 257};
+    const std::size_t n_dates = sizeof(sizes) / sizeof(sizes[0]);
+    std::vector<double> target, values;
+    std::vector<long long> codes;
+    for (std::size_t d = 0; d < n_dates; ++d) {
+        for (std::size_t i = 0; i < sizes[d]; ++i) {
+            double t = std::round(normal(gen) * 8.0) / 8.0;
+            double v = normal(gen);
+            if (d == 4) t = 1.25;                    // constant target
+            if (d == 5) v = -3.0;                    // constant values
+            if (d == 6) v = (i == 0) ? kNaN : 2.0;   // varies only through a gap
+            if (d == 3 && i % 17 == 0) t = kNaN;
+            if (d == 7 && i % 29 == 0) v = kInf;
+            target.push_back(t);
+            values.push_back(v);
+            codes.push_back(static_cast<long long>(d));
+        }
+    }
+    for (bool spearman : {false, true}) {
+        for (std::uint64_t seed : {0ULL, 1ULL, 0xFFFFFFFFFFFFFFFFULL}) {
+            const std::size_t n_perm = 23;
+            std::vector<double> got(n_perm);
+            expect(sqt::permutation_null_ic(target.data(), values.data(), codes.data(),
+                                            codes.size(), n_dates, n_perm, seed, spearman,
+                                            got.data()),
+                   "permutation success");
+            const std::vector<double> want = reference_permutation::null_ic(
+                target, values, codes, n_dates, n_perm, seed, spearman);
+            expect(same_bits(got, want), "the same draws and the same correlations");
+        }
+    }
+}
+
 // -- label_uniqueness ---------------------------------------------------------
 
 // Rows of one entity on the same date take their places on its date axis in
@@ -655,6 +894,111 @@ static void test_label_uniqueness_ties_keep_row_order() {
     expect(tied_rows_differ, "tied rows weigh differently, so their order shows");
 }
 
+// Weights by a binary search of the whole axis for every label end, after a
+// stable sort of each entity's rows by date: what the kernel computed before
+// it searched forward from the previous end. Normalized as the kernel does.
+static std::vector<double> reference_label_uniqueness(const std::vector<long long>& dates,
+                                                      const std::vector<long long>& ends,
+                                                      const std::vector<long long>& entity,
+                                                      std::size_t n_entities) {
+    const long long nat = std::numeric_limits<long long>::min();
+    const std::size_t n = dates.size();
+    std::vector<double> want(n, 1.0);
+    for (std::size_t e = 0; e < n_entities; ++e) {
+        std::vector<std::size_t> rows;
+        for (std::size_t k = 0; k < n; ++k)
+            if (entity[k] == static_cast<long long>(e)) rows.push_back(k);
+        std::stable_sort(rows.begin(), rows.end(),
+                         [&](std::size_t a, std::size_t b) { return dates[a] < dates[b]; });
+        const std::size_t m = rows.size();
+        std::vector<long long> axis(m);
+        for (std::size_t i = 0; i < m; ++i) axis[i] = dates[rows[i]];
+        std::vector<std::size_t> end_pos(m);
+        std::vector<double> delta(m + 1, 0.0);
+        for (std::size_t i = 0; i < m; ++i) {
+            std::size_t p = i;
+            if (ends[rows[i]] != nat) {
+                const auto up = std::upper_bound(axis.begin(), axis.end(), ends[rows[i]]);
+                const auto dist = up - axis.begin();
+                if (dist > 0 && static_cast<std::size_t>(dist - 1) > p)
+                    p = static_cast<std::size_t>(dist - 1);
+            }
+            end_pos[i] = p;
+            delta[i] += 1.0;
+            delta[p + 1] -= 1.0;
+        }
+        std::vector<double> cumulative(m + 1, 0.0);
+        double running = 0.0;
+        for (std::size_t i = 0; i < m; ++i) {
+            running += delta[i];
+            cumulative[i + 1] = cumulative[i] + 1.0 / std::max(running, 1.0);
+        }
+        for (std::size_t i = 0; i < m; ++i)
+            want[rows[i]] = (cumulative[end_pos[i] + 1] - cumulative[i]) /
+                            static_cast<double>(end_pos[i] - i + 1);
+    }
+    const double* w = want.data();
+    const double mean =
+        sqt::numpy_sum::pairwise([w](std::size_t i) { return w[i]; }, 0, n) /
+        static_cast<double>(n);
+    if (mean > 0.0)
+        for (double& x : want) x /= mean;
+    return want;
+}
+
+// Label ends that rise by one bar, that rise and fall (first-touch
+// barriers), that leap far past the forward steps and back, that fall
+// before their own date or past the last one, NaT among them, repeated
+// dates, and rows in scrambled order: the forward search must land on the
+// position the binary search of the whole axis finds, every time.
+static void test_label_uniqueness_search_matches_a_full_binary_search() {
+    std::printf("test_label_uniqueness_search_matches_a_full_binary_search\n");
+    const long long nat = std::numeric_limits<long long>::min();
+    std::mt19937_64 gen(31);
+    for (int kind = 0; kind < 5; ++kind) {
+        for (std::size_t n_entities : {1u, 3u, 8u}) {
+            const std::size_t n_dates = 200;
+            const std::size_t n = n_dates * n_entities;
+            std::vector<long long> dates(n), ends(n), entity(n);
+            for (std::size_t k = 0; k < n; ++k) {
+                const auto day = static_cast<long long>(k / n_entities);
+                dates[k] = kind == 3 ? (day / 3) * 10 : day * 10;
+                entity[k] = static_cast<long long>(k % n_entities);
+                long long ahead = 0;
+                switch (kind) {
+                    case 0: ahead = 5; break;
+                    case 1: ahead = static_cast<long long>(gen() % 21); break;
+                    case 2: ahead = static_cast<long long>(gen() % 400) - 30; break;
+                    case 3: ahead = 1 + static_cast<long long>(gen() % 40); break;
+                    default: ahead = (gen() % 2) ? 60 : 1; break;
+                }
+                ends[k] = dates[k] + ahead * 10 + static_cast<long long>(gen() % 3) - 1;
+                if (gen() % 11 == 0 || day >= static_cast<long long>(n_dates) - 3) ends[k] = nat;
+            }
+            if (kind == 3) {  // scrambled row order
+                std::vector<std::size_t> perm(n);
+                for (std::size_t i = 0; i < n; ++i) perm[i] = i;
+                std::shuffle(perm.begin(), perm.end(), gen);
+                std::vector<long long> d2(n), e2(n), c2(n);
+                for (std::size_t i = 0; i < n; ++i) {
+                    d2[i] = dates[perm[i]];
+                    e2[i] = ends[perm[i]];
+                    c2[i] = entity[perm[i]];
+                }
+                dates.swap(d2);
+                ends.swap(e2);
+                entity.swap(c2);
+            }
+            std::vector<double> got(n);
+            expect(sqt::label_uniqueness(dates.data(), ends.data(), entity.data(), n,
+                                         n_entities, got.data()),
+                   "label_uniqueness success");
+            expect(same_bits(got, reference_label_uniqueness(dates, ends, entity, n_entities)),
+                   "weights match the full binary search's to the bit");
+        }
+    }
+}
+
 int main() {
     std::printf("=== sqt panel_stats tests ===\n");
     test_quantile_is_linearly_interpolated();
@@ -682,12 +1026,16 @@ int main() {
     test_rank_empty_panel_is_a_no_op();
     test_out_of_range_codes_come_back_nan();
     test_in_range_codes_leave_no_nan();
+    test_rank_matches_a_comparison_sort_across_segment_sizes();
+    test_spearman_is_pearson_of_the_reference_ranks();
     test_permutation_is_reproducible_from_its_seed();
     test_permutation_seeds_differ();
     test_permutation_stays_in_range();
     test_permutation_skips_single_row_dates();
     test_permutation_zero_draws_is_a_no_op();
+    test_permutation_matches_the_reference_draws();
     test_label_uniqueness_ties_keep_row_order();
+    test_label_uniqueness_search_matches_a_full_binary_search();
 
     std::printf("\n%d assertion(s), %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <utility>
@@ -338,6 +339,100 @@ void fill_rows_outside_dates(const long long* date_codes,
 }
 
 /**
+ * A double's bits as an unsigned key in the same order as the value: flip
+ * every bit of a negative, set the sign bit of anything else. -0.0 and +0.0
+ * get two adjacent keys with nothing between them, so they still meet as one
+ * tie group where the ranking compares the values themselves. NaN has no
+ * place in the order and never reaches a ranking: every caller drops it.
+ */
+inline std::uint64_t order_key(double x) noexcept {
+    std::uint64_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    return (bits >> 63) ? ~bits : (bits | 0x8000000000000000ULL);
+}
+
+struct KeyedIndex {
+    std::uint64_t key;
+    std::size_t index;
+};
+
+/** Buffers one thread reuses across the segments it ranks. */
+struct RankScratch {
+    std::vector<std::size_t> order;
+    std::vector<KeyedIndex> keyed, spare;
+};
+
+/**
+ * Below this many values a comparison sort is faster than the radix sort,
+ * whose eight 256-bucket histograms cost the same whatever the segment's
+ * size (measured: 2.2x slower at 128 values, even at 192, 1.25x faster at
+ * 224 and 2x at 500).
+ */
+constexpr std::size_t kRadixSortMin = 256;
+
+/**
+ * Sort `idx[0, count)` by values[idx[i]], ascending.
+ *
+ * From kRadixSortMin values on, an LSD radix sort over the order keys, one
+ * byte a pass, skipping a pass whose byte is the same for every value: no
+ * comparisons and nothing to mispredict, against the comparison sort's
+ * n log n branches that go either way on unordered data -- 2x on 500 values
+ * and 2.7x on 5,000, measured. A byte a pass rather than 11 bits: a
+ * histogram of 2,048 buckets cost more to clear and scan than the passes it
+ * saved, 1.3-1.9x slower at 192-500 values. Which of two equal values comes
+ * first is all the two sorts can disagree on, and a tie group's rank is the
+ * mean of its ordinals whatever its order inside, so the ranks are the same.
+ *
+ * The comparison sort stays below the cutoff, for a segment too long for
+ * the 32-bit bucket counts, and if the key buffers cannot be had.
+ */
+void sort_by_value(const double* values, std::size_t* idx, std::size_t count,
+                   std::vector<KeyedIndex>& keyed, std::vector<KeyedIndex>& spare) {
+    const auto by_value = [values](std::size_t a, std::size_t b) {
+        return values[a] < values[b];
+    };
+    if (count < kRadixSortMin ||
+        count > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
+        std::sort(idx, idx + count, by_value);
+        return;
+    }
+    try {
+        keyed.resize(count);
+        spare.resize(count);
+    } catch (const std::bad_alloc&) {
+        std::sort(idx, idx + count, by_value);
+        return;
+    }
+
+    constexpr int kPasses = 8;
+    constexpr std::size_t kBuckets = 256;
+    std::uint32_t histogram[kPasses][kBuckets] = {};
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint64_t key = order_key(values[idx[i]]);
+        keyed[i] = {key, idx[i]};
+        for (int p = 0; p < kPasses; ++p) ++histogram[p][(key >> (8 * p)) & 0xFF];
+    }
+    KeyedIndex* src = keyed.data();
+    KeyedIndex* dst = spare.data();
+    for (int p = 0; p < kPasses; ++p) {
+        std::uint32_t* bucket = histogram[p];
+        const int shift = 8 * p;
+        if (bucket[(src[0].key >> shift) & 0xFF] == count) continue;
+        std::uint32_t running = 0;
+        for (std::size_t b = 0; b < kBuckets; ++b) {
+            const std::uint32_t c = bucket[b];
+            bucket[b] = running;
+            running += c;
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            dst[bucket[(src[i].key >> shift) & 0xFF]++] = src[i];
+        }
+        std::swap(src, dst);
+    }
+    for (std::size_t i = 0; i < count; ++i) idx[i] = src[i].index;
+}
+
+/**
  * Average ranks over one contiguous block, matching Series.rank()'s default.
  *
  * Ties take the MEAN of the ordinals they span. Getting this wrong does not
@@ -345,19 +440,17 @@ void fill_rows_outside_dates(const long long* date_codes,
  * different from pandas' -- which is why it is factored out and tested
  * directly rather than inlined twice.
  *
- * `scratch` is the caller's per-thread index buffer, reused across dates so
- * a 2,000-date panel does not allocate 2,000 times.
+ * `rank_scratch` is the caller's per-thread buffers, reused across dates
+ * so a 2,000-date panel does not allocate 2,000 times.
  */
 void average_ranks(const double* values,
                    std::size_t n,
-                   std::vector<std::size_t>& scratch,
+                   RankScratch& rank_scratch,
                    double* out,
                    bool allow_parallel_sort = false) {
+    std::vector<std::size_t>& scratch = rank_scratch.order;
     scratch.resize(n);
     for (std::size_t i = 0; i < n; ++i) scratch[i] = i;
-    const auto by_value = [values](std::size_t a, std::size_t b) {
-        return values[a] < values[b];
-    };
 
     // The POOLED correlation is one enormous segment, so the per-date
     // parallelism that carries the cross-sectional case does nothing for it
@@ -389,12 +482,15 @@ void average_ranks(const double* values,
         #pragma omp parallel for schedule(static) num_threads(usable)
         for (std::ptrdiff_t c = 0; c < static_cast<std::ptrdiff_t>(chunks); ++c) {
             const auto i = static_cast<std::size_t>(c);
-            std::sort(scratch.begin() + static_cast<std::ptrdiff_t>(bounds[i]),
-                      scratch.begin() + static_cast<std::ptrdiff_t>(bounds[i + 1]),
-                      by_value);
+            std::vector<KeyedIndex> keyed, spare;
+            sort_by_value(values, scratch.data() + bounds[i], bounds[i + 1] - bounds[i],
+                          keyed, spare);
         }
         // Pairwise merge, halving the run count each round. The rounds are
         // sequential but each round's merges are independent.
+        const auto by_value = [values](std::size_t a, std::size_t b) {
+            return values[a] < values[b];
+        };
         for (std::size_t width = 1; width < chunks; width *= 2) {
             const std::size_t stride = width * 2;
             const auto pairs =
@@ -413,11 +509,11 @@ void average_ranks(const double* values,
             }
         }
     } else {
-        std::sort(scratch.begin(), scratch.end(), by_value);
+        sort_by_value(values, scratch.data(), n, rank_scratch.keyed, rank_scratch.spare);
     }
 #else
     (void)allow_parallel_sort;
-    std::sort(scratch.begin(), scratch.end(), by_value);
+    sort_by_value(values, scratch.data(), n, rank_scratch.keyed, rank_scratch.spare);
 #endif
     std::size_t i = 0;
     while (i < n) {
@@ -429,6 +525,22 @@ void average_ranks(const double* values,
         for (std::size_t k = i; k < j; ++k) out[scratch[k]] = mean_rank;
         i = j;
     }
+}
+
+/** Whether any value in the block differs from the first. */
+bool block_varies(const double* x, std::size_t n) {
+    for (std::size_t i = 1; i < n; ++i) {
+        if (x[i] != x[0]) return true;
+    }
+    return false;
+}
+
+/** cov / sqrt(var_x * var_y), with an undefined or non-finite answer as 0.0. */
+double finish_correlation(double cov, double var_x, double var_y) {
+    const double denom = std::sqrt(var_x * var_y);
+    if (!(denom > 0.0)) return 0.0;  // constant cross-section: undefined -> 0.0
+    const double r = cov / denom;
+    return std::isfinite(r) ? r : 0.0;
 }
 
 /**
@@ -445,13 +557,7 @@ double centered_correlation(const double* x, const double* y, std::size_t n) {
     // the mean of a constant block is not exactly that constant when 1/n is
     // inexact (n = 49, 107, ...), which left a variance near 1e-33 and a
     // correlation of rounding residue where the contract is 0.0.
-    bool x_varies = false;
-    bool y_varies = false;
-    for (std::size_t i = 1; i < n; ++i) {
-        x_varies |= x[i] != x[0];
-        y_varies |= y[i] != y[0];
-    }
-    if (!(x_varies & y_varies)) return 0.0;
+    if (!(block_varies(x, n) && block_varies(y, n))) return 0.0;
     const double inv_n = 1.0 / static_cast<double>(n);
     const double mean_x = numpy_sum::pairwise([x](std::size_t i) { return x[i]; }, 0, n) * inv_n;
     const double mean_y = numpy_sum::pairwise([y](std::size_t i) { return y[i]; }, 0, n) * inv_n;
@@ -462,11 +568,24 @@ double centered_correlation(const double* x, const double* y, std::size_t n) {
         [&](std::size_t i) { const double d = x[i] - mean_x; return d * d; }, 0, n);
     const double var_y = numpy_sum::pairwise(
         [&](std::size_t i) { const double d = y[i] - mean_y; return d * d; }, 0, n);
+    return finish_correlation(cov, var_x, var_y);
+}
 
-    const double denom = std::sqrt(var_x * var_y);
-    if (!(denom > 0.0)) return 0.0;  // constant cross-section: undefined -> 0.0
-    const double r = cov / denom;
-    return std::isfinite(r) ? r : 0.0;
+/**
+ * centered_correlation with the x side's work already done: `dx` holds
+ * x[i] - mean_x, the same subtraction centered_correlation makes, and
+ * `var_x` its pairwise sum of squares. The caller has checked that both
+ * sides vary. The same operations in the same order, so the same bits.
+ */
+double correlation_with_centered(const double* dx, double var_x, const double* y,
+                                 std::size_t n) {
+    const double inv_n = 1.0 / static_cast<double>(n);
+    const double mean_y = numpy_sum::pairwise([y](std::size_t i) { return y[i]; }, 0, n) * inv_n;
+    const double cov = numpy_sum::pairwise(
+        [&](std::size_t i) { return dx[i] * (y[i] - mean_y); }, 0, n);
+    const double var_y = numpy_sum::pairwise(
+        [&](std::size_t i) { const double d = y[i] - mean_y; return d * d; }, 0, n);
+    return finish_correlation(cov, var_x, var_y);
 }
 
 }  // namespace
@@ -522,7 +641,7 @@ bool cross_sectional_correlation(const double* y_true,
         // Thread-local buffers, declared inside the loop body so each thread
         // owns its own, and reused across the dates that thread handles.
         std::vector<double> xs, ys;
-        std::vector<std::size_t> rank_scratch;
+        RankScratch rank_scratch;
         try {
             xs.resize(n);
             ys.resize(n);
@@ -710,7 +829,8 @@ bool rank_by_date(const double* values,
         const std::size_t base = offsets[d];
 
         std::vector<double> column, ranks;
-        std::vector<std::size_t> rows, scratch;
+        std::vector<std::size_t> rows;
+        RankScratch scratch;
         try {
             column.resize(n);
             ranks.resize(n);
@@ -776,11 +896,15 @@ inline std::uint64_t splitmix64(std::uint64_t& state) {
  */
 inline std::uint64_t bounded(std::uint64_t& state, std::uint64_t bound) {
     if (bound <= 1) return 0;
-    const std::uint64_t threshold = (~bound + 1ULL) % bound;  // 2^64 mod bound
-    std::uint64_t r;
-    do {
-        r = splitmix64(state);
-    } while (r < threshold);
+    std::uint64_t r = splitmix64(state);
+    // The threshold, 2^64 mod bound, is below bound, so an r of at least
+    // bound is accepted without it: the same outputs accepted from the same
+    // states, and the threshold's 64-bit division is made only on the rare
+    // draw below bound (about bound in 2^64).
+    if (r < bound) {
+        const std::uint64_t threshold = (~bound + 1ULL) % bound;
+        while (r < threshold) r = splitmix64(state);
+    }
     return r % bound;
 }
 
@@ -811,17 +935,25 @@ bool permutation_null_ic(const double* target,
 
     // Per-date blocks, built ONCE: the target side never changes, and the
     // value side is only ever permuted, so for spearman both are ranked
-    // here and never again.
-    std::vector<std::vector<double>> date_target, date_value;
+    // here and never again. The target's half of each correlation is done
+    // here too -- its deviations from its mean and their sum of squares --
+    // as is the check that both sides vary, which a permutation cannot
+    // change; a draw then sums three passes over its shuffled block instead
+    // of five and a scan.
+    std::vector<std::vector<double>> date_centered, date_value;
+    std::vector<double> date_var;
+    std::vector<char> date_varies;
     try {
-        date_target.reserve(n_dates);
+        date_centered.reserve(n_dates);
         date_value.reserve(n_dates);
+        date_var.assign(n_dates, 0.0);
+        date_varies.assign(n_dates, 0);
     } catch (const std::bad_alloc&) {
         return false;
     }
 
     std::vector<double> xs, ys, rx, ry;
-    std::vector<std::size_t> scratch;
+    RankScratch scratch;
     for (std::size_t d = 0; d < n_dates; ++d) {
         const std::size_t n = counts[d];
         const std::size_t base = offsets[d];
@@ -845,8 +977,8 @@ bool permutation_null_ic(const double* target,
                     val.push_back(b);
                 }
             }
-            if (spearman && tgt.size() >= 2) {
-                const std::size_t m = tgt.size();
+            const std::size_t m = tgt.size();
+            if (spearman && m >= 2) {
                 rx.assign(m, 0.0);
                 ry.assign(m, 0.0);
                 average_ranks(tgt.data(), m, scratch, rx.data(), false);
@@ -854,9 +986,19 @@ bool permutation_null_ic(const double* target,
                 tgt.assign(rx.begin(), rx.end());
                 val.assign(ry.begin(), ry.end());
             }
+            if (m >= 2 && block_varies(tgt.data(), m) && block_varies(val.data(), m)) {
+                date_varies[d] = 1;
+                const double* x = tgt.data();
+                const double mean_x =
+                    numpy_sum::pairwise([x](std::size_t i) { return x[i]; }, 0, m) *
+                    (1.0 / static_cast<double>(m));
+                for (std::size_t i = 0; i < m; ++i) tgt[i] = tgt[i] - mean_x;
+                date_var[d] = numpy_sum::pairwise(
+                    [x](std::size_t i) { return x[i] * x[i]; }, 0, m);
+            }
         }
         try {
-            date_target.push_back(std::move(tgt));
+            date_centered.push_back(std::move(tgt));
             date_value.push_back(std::move(val));
         } catch (const std::bad_alloc&) {
             return false;
@@ -885,7 +1027,6 @@ bool permutation_null_ic(const double* target,
         std::size_t emitted = 0;
         for (std::size_t d = 0; d < n_dates; ++d) {
             if (counts[d] < 2) continue;
-            const std::vector<double>& tgt = date_target[d];
             const std::vector<double>& val = date_value[d];
             const std::size_t m = val.size();
             double ic = 0.0;
@@ -900,7 +1041,13 @@ bool permutation_null_ic(const double* target,
                     const std::uint64_t j = bounded(state, static_cast<std::uint64_t>(i) + 1);
                     std::swap(shuffled[i], shuffled[static_cast<std::size_t>(j)]);
                 }
-                ic = centered_correlation(tgt.data(), shuffled.data(), m);
+                // A side that does not vary gives 0.0, as centered_correlation
+                // does -- after the shuffle, which the later dates' draws
+                // depend on.
+                if (date_varies[d]) {
+                    ic = correlation_with_centered(date_centered[d].data(), date_var[d],
+                                                   shuffled.data(), m);
+                }
             }
             if (std::isfinite(ic)) {
                 total += ic;
@@ -952,11 +1099,13 @@ bool label_uniqueness(const long long* dates,
         std::vector<std::size_t> rows;
         std::vector<long long> axis;
         std::vector<std::pair<long long, std::size_t>> keyed;
+        std::vector<std::size_t> end_positions;
         std::vector<double> delta, cumulative;
         try {
             rows.assign(order.begin() + static_cast<std::ptrdiff_t>(base),
                         order.begin() + static_cast<std::ptrdiff_t>(base + n));
             axis.resize(n);
+            end_positions.resize(n);
             keyed.resize(n);
             delta.assign(n + 1, 0.0);
             cumulative.resize(n + 1);
@@ -996,6 +1145,23 @@ bool label_uniqueness(const long long* dates,
         // Concurrency by difference array: +1 where a label starts, -1 just
         // past where it ends, then a running sum. O(n) for what would
         // otherwise be an O(n * horizon) sweep over every label's span.
+        //
+        // A label's last bar is the last axis position at or before its end:
+        // upper_bound on the axis, less one. upper_bound is monotone in its
+        // key, and label ends rise with the dates in nearly every panel, so
+        // the answer is searched for forward from the previous label's: a
+        // few steps along the axis, then a binary search of the rest only if
+        // the steps did not reach it. An end below the previous one searches
+        // the part of the axis before the previous answer. Either way it is
+        // the same position the search of the whole axis finds, so the same
+        // weights; two binary searches a row over the whole axis, which
+        // mispredict about half their branches, were nearly all of this
+        // kernel's time (4.4x faster on one thread at 2,520 dates x 500
+        // entities, measured). Each position is kept for the weights below,
+        // which need it again.
+        constexpr std::size_t kForwardSteps = 16;
+        std::size_t previous_upper = 0;
+        long long previous_end = std::numeric_limits<long long>::min();
         for (std::size_t i = 0; i < n; ++i) {
             const long long end = label_end[rows[i]];
             std::size_t end_pos = i;
@@ -1003,14 +1169,30 @@ bool label_uniqueness(const long long* dates,
             // rows). numpy stores it as INT64_MIN; such a row spans only
             // itself rather than being dropped, matching the Python.
             if (end != std::numeric_limits<long long>::min()) {
-                const auto upper =
-                    std::upper_bound(axis.begin(), axis.end(), end);
-                const auto distance = upper - axis.begin();
-                if (distance > 0) {
-                    const auto candidate = static_cast<std::size_t>(distance - 1);
-                    if (candidate > end_pos) end_pos = candidate;
+                std::size_t upper;
+                if (end >= previous_end) {
+                    upper = previous_upper;
+                    const std::size_t stop = std::min(n, upper + kForwardSteps);
+                    while (upper < stop && axis[upper] <= end) ++upper;
+                    if (upper == stop && upper < n && axis[upper] <= end) {
+                        upper = static_cast<std::size_t>(
+                            std::upper_bound(axis.begin() + static_cast<std::ptrdiff_t>(upper),
+                                             axis.end(), end) -
+                            axis.begin());
+                    }
+                } else {
+                    upper = static_cast<std::size_t>(
+                        std::upper_bound(axis.begin(),
+                                         axis.begin() +
+                                             static_cast<std::ptrdiff_t>(previous_upper),
+                                         end) -
+                        axis.begin());
                 }
+                previous_upper = upper;
+                previous_end = end;
+                if (upper > 0 && upper - 1 > end_pos) end_pos = upper - 1;
             }
+            end_positions[i] = end_pos;
             delta[i] += 1.0;
             delta[end_pos + 1] -= 1.0;
         }
@@ -1025,17 +1207,7 @@ bool label_uniqueness(const long long* dates,
         }
 
         for (std::size_t i = 0; i < n; ++i) {
-            const long long end = label_end[rows[i]];
-            std::size_t end_pos = i;
-            if (end != std::numeric_limits<long long>::min()) {
-                const auto upper =
-                    std::upper_bound(axis.begin(), axis.end(), end);
-                const auto distance = upper - axis.begin();
-                if (distance > 0) {
-                    const auto candidate = static_cast<std::size_t>(distance - 1);
-                    if (candidate > end_pos) end_pos = candidate;
-                }
-            }
+            const std::size_t end_pos = end_positions[i];
             const double span = static_cast<double>(end_pos - i + 1);
             out_weights[rows[i]] =
                 (cumulative[end_pos + 1] - cumulative[i]) / span;
