@@ -2110,4 +2110,4 @@ DCF value of forecast free cash flows with a Gordon or exit-multiple terminal va
 
 ---
 
-<sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0</sub>
+<sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0 + No Claude</sub>

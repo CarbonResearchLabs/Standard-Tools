@@ -965,4 +965,4 @@ Confirmed benchmarks on a 2 000-bar series (Python 3.12, NumPy 2.4):
 
 ---
 
-<sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0</sub>
+<sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0 + No Claude</sub>

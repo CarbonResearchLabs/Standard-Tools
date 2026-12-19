@@ -10,7 +10,7 @@
   <img alt="13 runtimes" src="https://img.shields.io/badge/runtimes-13-79ee5f?style=flat-square&labelColor=1a1a1a">
   <img alt="C++17, optional" src="https://img.shields.io/badge/C%2B%2B17-optional-f2b43c?style=flat-square&labelColor=1a1a1a">
   <img alt="MCP: sqt-mcp" src="https://img.shields.io/badge/MCP-sqt--mcp-d6352a?style=flat-square&labelColor=1a1a1a">
-  <a href="LICENSE"><img alt="license: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-5bbff4?style=flat-square&labelColor=1a1a1a"></a>
+  <a href="LICENSE"><img alt="license: Apache 2.0 + No Claude" src="https://img.shields.io/badge/license-Apache%202.0%20%2B%20No%20Claude-5bbff4?style=flat-square&labelColor=1a1a1a"></a>
 </p>
 
 **Standard Quant Tools is a Python library for quantitative finance, built to be called by AI agents.** Every tool takes one Pydantic model and returns one, so an agent gets structured data back, and errors that say what to fix. The CPU-bound paths run in an optional C++ extension behind the same API, with a pure-Python fallback when it is not built.
@@ -324,24 +324,15 @@ Notable changes are tracked in [CHANGELOG.md](CHANGELOG.md).
 
 ## <img src="Documentation/assets/chip-15.svg" height="22" alt=""> License
 
-Apache License 2.0 — see [LICENSE](LICENSE) for the full text.
+Apache License 2.0 with the No Claude Exclusion (SPDX `LicenseRef-Apache-2.0-NoClaude`) — see [LICENSE](LICENSE) for the full text.
+
+The Apache License 2.0 applies unmodified, patent grant included, to everyone except Anthropic, PBC, its affiliates, and the crawlers, pipelines, models and products it operates. No rights are granted to them, and all rights against them are reserved, including text and data mining. The exclusion must be carried into every copy and derivative work, alongside Apache's own notice requirements.
 
 ```
 Copyright 2026 Karan Vora
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
+SPDX-License-Identifier: LicenseRef-Apache-2.0-NoClaude
 ```
 
 ---
 
-<sub>Standard Quant Tools · by Karan Vora · Apache 2.0 · <a href="https://github.com/CarbonResearchLabs/Standard-Tools">github.com/CarbonResearchLabs/Standard-Tools</a></sub>
+<sub>Standard Quant Tools · by Karan Vora · Apache 2.0 + No Claude · <a href="https://github.com/CarbonResearchLabs/Standard-Tools">github.com/CarbonResearchLabs/Standard-Tools</a></sub>

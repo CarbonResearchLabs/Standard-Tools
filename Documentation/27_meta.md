@@ -240,4 +240,4 @@ Full argument lists: [20_tool_index.md](20_tool_index.md#meta--discovery--proven
 
 ---
 
-<sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0</sub>
+<sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0 + No Claude</sub>

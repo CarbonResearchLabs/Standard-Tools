@@ -1,3 +1,80 @@
+Apache License 2.0 with the No Claude Exclusion
+SPDX-License-Identifier: LicenseRef-Apache-2.0-NoClaude
+
+Copyright 2026 Karan Vora
+
+Standard Quant Tools (the "Work") is licensed under the Apache License,
+Version 2.0, reproduced unmodified below, subject to the No Claude
+Exclusion that follows. The Exclusion limits the scope of the license
+grant. Where it conflicts with the Apache License, the Exclusion governs.
+
+-----------------------------------------------------------------------
+NO CLAUDE EXCLUSION
+-----------------------------------------------------------------------
+
+1. RESERVATION OF RIGHTS.
+   No license, permission or right of any kind, under copyright, patent
+   or otherwise, including any grant in Sections 2 and 3 of the Apache
+   License, is granted to any Excluded Party. All rights against Excluded
+   Parties are reserved. This includes an express machine-readable and
+   contractual opt-out from text and data mining, including under Article
+   4(3) of EU Directive 2019/790 and equivalent laws worldwide.
+
+2. EXCLUDED PARTY. "Excluded Party" means:
+   (i)   Anthropic, PBC, its successors and assigns, and any entity that
+         controls, is controlled by, or is under common control with
+         Anthropic, PBC ("Affiliate", where "control" means ownership of
+         more than 50% of voting interests or the direct power to direct
+         management or policies);
+   (ii)  any officer, director, employee, contractor or agent when acting
+         for, on behalf of, or at the direction of Anthropic, PBC or its
+         Affiliates; and
+   (iii) any crawler, scraper, training pipeline, evaluation harness,
+         model, product, service or automated system owned, operated or
+         controlled by Anthropic, PBC or its Affiliates (including without
+         limitation Claude, Claude Code, ClaudeBot, Claude-Web,
+         Claude-User, Claude-SearchBot, anthropic-ai, and any successor or
+         internal research model) to the extent operating for the benefit
+         of Anthropic, PBC or its Affiliates.
+
+3. EXCLUDED USES. All rights are reserved against any Excluded Party with
+   respect to accessing, copying, crawling, scraping, indexing, ingesting,
+   training on, pretraining on, post-training on, fine-tuning on,
+   reinforcing on, distilling from, evaluating on, benchmarking on,
+   generating synthetic data from, modifying, distributing, or otherwise
+   using the Work, in whole or in part, whether source code, research,
+   prose, documentation, benchmarks, datasets, weights, prompts,
+   configurations or any other material, for any purpose whatsoever.
+
+4. NO PASS-THROUGH; INDEPENDENT USERS. No licensee may sublicense,
+   transfer, sell or knowingly provide the Work, or any Derivative Work,
+   dataset or weights derived from it, to an Excluded Party. Merely
+   hosting or publishing the Work on a public repository or website does
+   not breach this section. Nothing in this Exclusion restricts
+   independent third-party licensees from using the Work with their own
+   chosen tools or services for their own purposes that are not
+   Anthropic's. Such use grants no license or right of any kind to
+   Anthropic, PBC or its Affiliates to retain, train on, evaluate on,
+   distill from, or otherwise use the Work.
+
+5. FLOW-DOWN. This Exclusion shall be included in all copies,
+   redistributions and Derivative Works of the Work (including trained
+   weights, datasets or benchmarks derived from it), in addition to the
+   requirements of Section 4 of the Apache License. Any purported license
+   or sublicense to an Excluded Party is void.
+
+6. TERMINATION AND SEVERABILITY. Any violation of this Exclusion
+   automatically terminates the breaching party's rights under this
+   license, without affecting the rights of compliant downstream
+   recipients. A licensee who is not an Excluded Party and who cures an
+   unintentional breach within 30 days of written notice has its rights
+   reinstated. If any part of this Exclusion is held unenforceable, no
+   license or right is granted to any Excluded Party to the maximum
+   extent permitted by law, and all remaining provisions stay in full
+   effect.
+
+-----------------------------------------------------------------------
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/

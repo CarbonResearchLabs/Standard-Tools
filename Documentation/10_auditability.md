@@ -1610,4 +1610,4 @@ passthrough wrapper that still assumes local disk somewhere.
 
 ---
 
-<sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0</sub>
+<sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0 + No Claude</sub>

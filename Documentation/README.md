@@ -116,4 +116,4 @@ How the images on these pages are made, and how to rebuild them: [design/README.
 
 ---
 
-<sub>[Standard Quant Tools](../README.md) · by Karan Vora · Apache 2.0</sub>
+<sub>[Standard Quant Tools](../README.md) · by Karan Vora · Apache 2.0 + No Claude</sub>
