@@ -272,7 +272,7 @@ def banner(p, dark, *, meta, lines):
 
     layer_band(c, 80, 496, W - 160, 46)
     for txt, x, an, wt in (
-        (f"{NAME}  ·  by Karan Vora  ·  Apache 2.0 + No Claude", 80, "start", 400),
+        (f"{NAME}  ·  by Karan Vora  ·  Apache 2.0", 80, "start", 400),
         (SOURCE, W - 80, "end", 600),
     ):
         c.plate(x, 590, txt, 15, "Plex", wt, anchor=an)
@@ -450,12 +450,12 @@ def main():
     for p, dark, suffix in ((LIGHT, False, "light"), (DARK, True, "dark")):
         images = {
             "banner": (
-                banner(p, dark, meta=("OPEN SOURCE  ·  APACHE 2.0 + NO CLAUDE", "PYTHON  ·  C++17  ·  MCP"),
+                banner(p, dark, meta=("OPEN SOURCE  ·  APACHE 2.0", "PYTHON  ·  C++17  ·  MCP"),
                        lines=README_LINES),
                 README_LABEL,
             ),
             "docs-banner": (
-                banner(p, dark, meta=("OPEN SOURCE  ·  APACHE 2.0 + NO CLAUDE", "DOCUMENTATION"),
+                banner(p, dark, meta=("OPEN SOURCE  ·  APACHE 2.0", "DOCUMENTATION"),
                        lines=DOCS_LINES),
                 DOCS_LABEL,
             ),

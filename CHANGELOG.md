@@ -1,19 +1,5 @@
 # Changelog
 
-## The license adds a No Claude Exclusion to Apache 2.0
-
-- **The project stays under the Apache License 2.0, unmodified, with a No
-  Claude Exclusion that comes before it** (SPDX
-  `LicenseRef-Apache-2.0-NoClaude`). No rights are granted to Anthropic, PBC,
-  its affiliates, or the crawlers, pipelines, models and products it
-  operates, and all rights against them are reserved, including text and data
-  mining. The exclusion carries into every copy and derivative work.
-  Everyone else keeps Apache 2.0's terms, patent grant included. `LICENSE`,
-  `NOTICE`, the README, the contributing guide, the documentation footers,
-  the banners and the package metadata now say so. The OSI Apache classifier
-  is gone from `pyproject.toml`, since the combined license is not
-  OSI-approved. Releases made before this change stay under plain Apache 2.0.
-
 ## A second profiled pass over the native kernels: rolling factor loadings 10–13×, Monte Carlo paths 3×, rolling Hurst 3–5×, panel transforms 2–7×, every output unchanged to the bit
 
 Each change below gives the previous build's output to the bit, checked old

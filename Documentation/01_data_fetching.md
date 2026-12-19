@@ -1130,4 +1130,4 @@ trustworthiness work in [04_backtesting.md](04_backtesting.md).
 
 ---
 
-<sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0 + No Claude</sub>
+<sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0</sub>
