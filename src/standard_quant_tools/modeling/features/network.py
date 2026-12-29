@@ -127,8 +127,13 @@ def _avg_correlation_at(window_slice: pd.DataFrame):
     # The diagonal is 1 by construction and would drag every entity's mean
     # toward its own self-correlation, which says nothing about anything.
     np.fill_diagonal(values, np.nan)
+    # A constant or warming-up name may have no peers. Its mean is NaN.
+    # Reuse the private matrix for the same zero-filled sum as nanmean.
+    missing = np.isnan(values)
+    counts = values.shape[1] - missing.sum(axis=1)
+    values[missing] = 0.0
     with np.errstate(invalid="ignore"):
-        means = np.nanmean(values, axis=1)
+        means = values.sum(axis=1) / counts
     return pd.Series(means, index=columns)
 
 

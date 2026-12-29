@@ -28,6 +28,7 @@ import os
 import sys
 import tempfile
 import time
+import zlib
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
@@ -78,8 +79,8 @@ MIXED_FEATURES = [
 
 
 def _ohlcv(symbol: str, n: int) -> pd.DataFrame:
-    # Seeded from the symbol so a rerun measures the same data.
-    seed = abs(hash(symbol)) % 100_000
+    # Python salts hash(str) per process. Keep each symbol stable across runs.
+    seed = zlib.crc32(symbol.encode("utf-8"))
     rng = np.random.default_rng(seed)
     index = pd.date_range("2015-01-02", periods=n, freq="B")
     close = 100 * np.exp(np.cumsum(rng.normal(0.0003, 0.014, n)))

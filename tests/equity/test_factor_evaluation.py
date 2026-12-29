@@ -33,6 +33,30 @@ def _planted_scores(returns, rho, seed):
     return rho * nxt + math.sqrt(1 - rho**2) * noise
 
 
+@pytest.mark.parametrize("horizon", [6, 1000])
+def test_no_forward_window_fits(horizon):
+    returns = _returns(7, n_dates=6, n_names=10)
+    result = evaluate_factor(returns, returns, horizon=horizon)
+    assert result["n_dates"] == 0
+    assert result["ic_series"].empty
+    assert result["beats_null"] is None
+
+
+@pytest.mark.parametrize("horizon, expected", [(1, None), (2, 1.0)])
+def test_turnover_measures_distance_in_return_bars(horizon, expected):
+    returns = _returns(7, n_dates=6, n_names=10)
+    scores = pd.DataFrame(
+        [np.arange(10), np.arange(10)[::-1]],
+        index=returns.index[[0, 2]],
+        columns=returns.columns,
+    )
+    sparse = evaluate_factor(scores, returns, horizon=horizon)
+    padded = evaluate_factor(scores.reindex(returns.index), returns, horizon=horizon)
+    assert sparse["n_dates"] == 2
+    assert sparse["top_quantile_turnover"] == expected
+    assert padded["top_quantile_turnover"] == expected
+
+
 def test_planted_ic_is_recovered_and_beats_null():
     returns = _returns(1)
     rho = 0.1

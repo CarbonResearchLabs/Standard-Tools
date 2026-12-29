@@ -102,6 +102,14 @@ class TestMSTDegreeFindsTopology:
 
 
 class TestAverageCorrelation:
+    @pytest.mark.filterwarnings("error:Mean of empty slice:RuntimeWarning")
+    def test_no_usable_peer_leaves_a_quiet_nan(self) -> None:
+        x = np.arange(2 * MIN_WINDOW, dtype=float)
+        panel = pd.DataFrame({"A": x, "B": -x, "FLAT": 1.0})
+        values = _avg_correlation_at(panel)
+        assert np.isnan(values["FLAT"])
+        assert values["A"] == values["B"] == pytest.approx(-1.0)
+
     def test_the_diagonal_is_excluded(self) -> None:
         """
         Including the self-correlation of 1.0 pulls every entity toward it.

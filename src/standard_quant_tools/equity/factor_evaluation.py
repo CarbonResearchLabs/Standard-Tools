@@ -156,11 +156,12 @@ def _forward_returns(returns: pd.DataFrame, horizon: int) -> pd.DataFrame:
     NaN when any bar is missing or the window runs past the end."""
     values = returns.to_numpy()
     n = values.shape[0]
+    if horizon >= n:
+        return pd.DataFrame(np.nan, index=returns.index, columns=returns.columns)
     growth = np.ones_like(values)
     for k in range(1, horizon + 1):
         shifted = np.full_like(values, np.nan)
-        if k < n:
-            shifted[: n - k] = values[k:]
+        shifted[: n - k] = values[k:]
         growth = growth * (1.0 + shifted)
     return pd.DataFrame(growth - 1.0, index=returns.index, columns=returns.columns)
 
@@ -457,7 +458,8 @@ def evaluate_factor(
     )
 
     # top-quantile turnover between evaluated dates `horizon` bars apart
-    positions = np.flatnonzero(evaluated)
+    # Missing score dates still count as bars in the forward return.
+    positions = returns.index.get_indexer(ic_series.index)
     top = quantile == n_quantiles
     row_of = {int(p): i for i, p in enumerate(positions)}
     replaced = []

@@ -34,8 +34,8 @@ the ordering rather than a conversion between scales. The weights are
 reported normalized to sum to one.
 
 WHAT IT SAYS WHEN THERE IS NOTHING TO LEARN. Fitting weights always
-succeeds; whether they mean anything is a separate question. Each refit
-records every base model's mean daily rank correlation with the target over
+succeeds. To judge the final refit, the stacker reports every base
+model's mean daily rank correlation with the target over
 its training rows and the t-statistic of that mean, deflated for
 overlapping labels (divided by the square root of the label's length in
 sessions). When no base model clears |t| >= 2 at the last refit the result
@@ -101,12 +101,13 @@ def _daily_correlations(x: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
     """Per-date Pearson correlation of each rank column with the rank target
     -- a Spearman correlation of the underlying values."""
     frame = x.copy()
-    frame["__y"] = y
+    target_key = object()  # A model may itself be named "__y".
+    frame[target_key] = y
     dates = frame.index.get_level_values(0)
 
     def one(group: pd.DataFrame) -> pd.Series:
-        target = group["__y"]
-        return group.drop(columns="__y").apply(lambda column: column.corr(target))
+        target = group[target_key]
+        return group.drop(columns=target_key).apply(lambda column: column.corr(target))
 
     return frame.groupby(dates, sort=True).apply(one)
 
@@ -171,7 +172,7 @@ def stack_walk_forward(
     models = [str(c) for c in base.columns]
     pieces: List[pd.Series] = []
     fits: List[Dict[str, Any]] = []
-    evidence: Dict[str, Dict[str, float]] = {}
+    last_train = None
     position = 0
     while position < len(axis):
         start = axis[position]
@@ -190,7 +191,7 @@ def stack_walk_forward(
         weights = weights / weights.sum()
         block = usable & (dates >= start) & (dates <= block_end)
         pieces.append(pd.Series(x.to_numpy()[block] @ weights, index=base.index[block]))
-        evidence = _training_evidence(x[train], y[train], overlap)
+        last_train = train
         fits.append(
             {
                 "fit_date": pd.Timestamp(start),
@@ -203,7 +204,7 @@ def stack_walk_forward(
         )
         position += refit_every
 
-    if not fits:
+    if last_train is None:
         raise ValidationError(
             f"no date has {min_history_dates} dates of matured labels before "
             f"it: the base models' common out-of-sample rows span "
@@ -212,6 +213,9 @@ def stack_walk_forward(
             "window."
         )
 
+    # Only the final fit's evidence is reported. Keep its exact maturity
+    # mask so labels ending during the prediction block stay excluded.
+    evidence = _training_evidence(x[last_train], y[last_train], overlap)
     stacked = pd.concat(pieces).rename("prediction")
     weight_table = np.array([[f["weights"][m] for m in models] for f in fits])
     turnover = (

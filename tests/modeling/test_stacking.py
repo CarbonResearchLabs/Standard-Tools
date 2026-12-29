@@ -59,6 +59,16 @@ def _ic(prediction: pd.Series, target: pd.Series) -> float:
 
 
 class TestWhatItLearns:
+    def test_model_name_cannot_collide_with_evidence_target(self):
+        base, target, ends = _panel()
+        expected = stack_walk_forward(base, target, ends, refit_every=300)
+        named = base.rename(columns={"m0": "__y"})
+        result = stack_walk_forward(named, target, ends, refit_every=300)
+        assert result["training_evidence"]["__y"] == expected["training_evidence"]["m0"]
+        pd.testing.assert_series_equal(
+            result["predictions"], expected["predictions"], check_exact=True
+        )
+
     def test_the_skilled_model_gets_the_weight(self):
         base, target, ends = _panel()
         out = stack_walk_forward(base, target, ends, min_history_dates=40)
@@ -84,6 +94,24 @@ class TestWhatItLearns:
 
 
 class TestTiming:
+    def test_evidence_uses_only_the_final_fits_matured_rows(self, monkeypatch):
+        from standard_quant_tools.modeling import stacking
+
+        base, target, ends = _panel()
+        calls = []
+        original = stacking._training_evidence
+
+        def observed(x, y, overlap):
+            calls.append(x.index)
+            return original(x, y, overlap)
+
+        monkeypatch.setattr(stacking, "_training_evidence", observed)
+        result = stack_walk_forward(base, target, ends, refit_every=50)
+        assert len(result["fits"]) > 1
+        assert len(calls) == 1
+        last = result["fits"][-1]
+        pd.testing.assert_index_equal(calls[0], base.index[ends < last["fit_date"]])
+
     def test_an_outcome_not_yet_known_cannot_move_the_weights(self):
         """Every label ending ON or after a block's first date is scrambled;
         that block's predictions must not change. A fit on `<=` reads the
