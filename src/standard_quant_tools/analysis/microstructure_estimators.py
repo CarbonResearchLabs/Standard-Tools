@@ -830,7 +830,7 @@ def _kyle_data_from_trades(
     signed by Lee-Ready (quotes) or the tick rule (no quotes), summed per
     `freq` bucket beside the bucket's last price.
     """
-    from standard_quant_tools.analysis.microstructure import signs_positional
+    from standard_quant_tools.analysis.microstructure import _positional_signs
 
     tape = trades.set_index("timestamp") if "timestamp" in trades.columns else trades
     book = (
@@ -849,8 +849,10 @@ def _kyle_data_from_trades(
     # order itself. A tape out of time order was once signed in sorted
     # order and lined up against unsorted rows, which moved this lambda
     # six-fold on two pulls concatenated the wrong way round. See the
-    # CHANGELOG entry of 2026-09-27.
-    signs = signs_positional(tape, book)
+    # CHANGELOG entry of 2026-09-27. The quoted spread the signs are read
+    # against is kept for the midpoints below.
+    memo: Dict[str, pd.DataFrame] = {}
+    signs = _positional_signs(tape, book, memo)
     keep = np.isfinite(signs) & (signs != 0)
     size = tape["size"].astype(float).to_numpy()
     price = tape["price"].astype(float).to_numpy()
@@ -862,9 +864,8 @@ def _kyle_data_from_trades(
     # trade's side, which is also in the signed volume -- a spurious
     # positive lambda on a market with no impact at all.
     if book is not None:
-        from standard_quant_tools.analysis.microstructure import quoted_spread
-
-        mids = quoted_spread(book)["mid"]
+        # Stored by the signing pass, which read the same quotes.
+        mids = memo["quoted"]["mid"]
         last = mids.resample(freq).last().ffill()
     else:
         last = pd.Series(price, index=tape.index).resample(freq).last().ffill()

@@ -201,12 +201,22 @@ def signs_positional(
     one print with another's side: a coin flip on half of a concatenated
     tape. See the CHANGELOG entry of 2026-09-27.
     """
+    return _positional_signs(trades, quotes)
+
+
+def _positional_signs(
+    trades: pd.DataFrame,
+    quotes: Optional[pd.DataFrame],
+    memo: Optional[Dict[str, pd.DataFrame]] = None,
+) -> np.ndarray:
+    """`signs_positional`, sharing `quoted_spread(quotes)` with the caller
+    through `memo` (see `_sign_series`)."""
     _check_frame(trades, _TRADE_COLUMNS, "trades")
     if trades.index.is_monotonic_increasing:
         # Already in time order: row order and time order are the same.
-        return _sign_series(trades, quotes).to_numpy(dtype=float)
+        return _sign_series(trades, quotes, memo).to_numpy(dtype=float)
     order = _time_order(trades.index)
-    in_time = _sign_series(trades.iloc[order], quotes).to_numpy(dtype=float)
+    in_time = _sign_series(trades.iloc[order], quotes, memo).to_numpy(dtype=float)
     signs = np.empty(len(trades), dtype=float)
     signs[order] = in_time
     return signs
@@ -218,12 +228,16 @@ _signs_positional = signs_positional
 
 
 def _sign_series(
-    trades: pd.DataFrame, quotes: Optional[pd.DataFrame] = None
+    trades: pd.DataFrame,
+    quotes: Optional[pd.DataFrame] = None,
+    memo: Optional[Dict[str, pd.DataFrame]] = None,
 ) -> pd.Series:
     """The full-length sign series behind `sign_trades`, one entry per
     trade row IN TIME ORDER (the order `_require_frame` returns), undecided
     trades left as NaN. `signs_positional` maps it back to the caller's
-    rows."""
+    rows. With `memo`, `quoted_spread(quotes)` is read from its "quoted"
+    entry if the caller already has it, and stored there otherwise, at the
+    point the quotes are validated."""
     trades = _require_frame(trades, _TRADE_COLUMNS, "trades")
     price = trades["price"].astype(float)
 
@@ -237,16 +251,23 @@ def _sign_series(
     if quotes is None:
         return pd.Series(tick_sign.to_numpy(), index=price.index, dtype="float64")
 
-    q = quoted_spread(quotes)
+    if memo is None:
+        q = quoted_spread(quotes)
+    elif "quoted" in memo:
+        q = memo["quoted"]
+    else:
+        q = memo["quoted"] = quoted_spread(quotes)
     if q.empty:
         return pd.Series(tick_sign.to_numpy(), index=price.index, dtype="float64")
 
     # The prevailing mid per trade, matched BY POSITION: the trades are
     # sorted stably with their row number carried along, matched to the
     # last quote strictly before them, and the mids scattered back by row
-    # number. A repeated timestamp is then just two rows.
+    # number. A repeated timestamp is then just two rows. The index sorts
+    # its own integer stamps; converting a zone-aware one to an array
+    # would build a Timestamp object per trade to sort the same values.
     n = len(price)
-    order = np.argsort(price.index.to_numpy(), kind="stable")
+    order = _time_order(price.index)
     left = pd.DataFrame({"_pos": np.arange(n)[order]}, index=price.index[order])
     matched = pd.merge_asof(
         left,
@@ -296,7 +317,17 @@ def effective_spread(
     switching venue will not.
     """
     trades = _require_frame(trades, _TRADE_COLUMNS, "trades")
-    q = quoted_spread(quotes)
+    return _effective_spread(trades, quotes, quoted_spread(quotes), realized_horizon)
+
+
+def _effective_spread(
+    trades: pd.DataFrame,
+    quotes: pd.DataFrame,
+    q: pd.DataFrame,
+    realized_horizon: Optional[pd.Timedelta],
+) -> pd.DataFrame:
+    """`effective_spread` on trades already in time order, with
+    `q = quoted_spread(quotes)` computed once by the caller."""
     if q.empty:
         raise ValidationError(
             "no usable quotes: every row had a non-positive or crossed "
@@ -305,7 +336,7 @@ def effective_spread(
 
     # By position, not by label: `.loc[side.index]` raised on any tape
     # with a repeated timestamp (findings D7).
-    signs = signs_positional(trades, quotes)
+    signs = _positional_signs(trades, quotes, {"quoted": q})
     keep = np.isfinite(signs) & (signs != 0)
     frame = pd.DataFrame(
         {
@@ -413,7 +444,7 @@ def microstructure_summary(
     if "imbalance" in q.columns:
         summary["quote_imbalance_mean"] = float(q["imbalance"].mean())
 
-    per_trade = effective_spread(trades, quotes, realized_horizon)
+    per_trade = _effective_spread(trades, quotes, q, realized_horizon)
     weights = per_trade["size"]
     summary["n_signed"] = int(len(per_trade))
     summary["buy_volume_fraction"] = (
