@@ -184,6 +184,21 @@ def _pairs():
     )
     yield "b has gaps", pd.Series(a, index=idx), pd.Series(b, index=idx).drop(idx[5:40])
     yield "a starts later", pd.Series(a, index=idx).iloc[3:], pd.Series(b, index=idx)
+    yield "both have gaps", pd.Series(a, index=idx).drop(idx[10:30]), pd.Series(
+        b, index=idx
+    ).drop(idx[20:60:3])
+    yield "both UTC with gaps", pd.Series(a, index=utc).drop(utc[::4]), pd.Series(
+        b, index=utc
+    ).drop(utc[1::5])
+    yield "seconds against nanoseconds", pd.Series(a, index=idx.as_unit("s")).drop(
+        idx[5:9].as_unit("s")
+    ), pd.Series(b, index=idx)
+    yield "a NaT date", pd.Series(
+        a, index=idx[:-1].append(pd.DatetimeIndex([pd.NaT]))
+    ), (pd.Series(b, index=idx).drop(idx[50:55]))
+    yield "b ends earlier, a has gaps", pd.Series(a, index=idx).drop(
+        idx[100:120]
+    ), pd.Series(b, index=idx).iloc[:-30]
     yield "b reversed", pd.Series(a, index=idx), pd.Series(b, index=idx)[::-1]
     yield "both shuffled", pd.Series(a, index=idx).sample(
         frac=1.0, random_state=4
@@ -447,6 +462,42 @@ def test_a_screen_flags_what_the_predicate_flags_pair_by_pair():
     ]
     got = [_outcome(lambda p=p: co._degenerate_pairs(doubled, [p])[0]) for p in pairs]
     assert got == expected
+
+
+def test_a_screen_of_nearly_affine_pairs_flags_what_the_predicate_flags():
+    """Pairs a hair from affine, at every scale, beside plain walks: the
+    screen passes over the pairs it can tell are far from degenerate and
+    still agrees with the predicate on every one."""
+    rng = np.random.default_rng(8)
+    n = 250
+    base = _walk(rng, n)
+    columns = {"BASE": base, "WALK": _walk(rng, n), "FLAT": np.full(n, 3.0)}
+    for power in range(2, 17, 2):
+        noise = rng.normal(size=n) * 10.0**-power
+        columns[f"NEAR{power}"] = -1.7 * base + 4.0 + noise * base.std()
+        columns[f"TINY{power}"] = (base + noise) * 1e-200
+        columns[f"HUGE{power}"] = (base + noise) * 1e200
+    columns["SIGNED"] = np.where(np.arange(n) % 2 == 0, 0.0, -0.0)
+    frame = pd.DataFrame(columns)
+    names = list(frame.columns)
+    pairs = [(a, b) for a in names for b in names if a != b]
+    expected = [
+        co._degenerate_pair_reason(
+            frame[a].to_numpy(dtype=float), frame[b].to_numpy(dtype=float)
+        )
+        is not None
+        for a, b in pairs
+    ]
+    assert co._degenerate_pairs(frame, pairs) == expected
+    assert any(expected) and not all(expected)
+    one_row = frame.iloc[:1]
+    assert co._degenerate_pairs(one_row, pairs[:5]) == [
+        co._degenerate_pair_reason(
+            one_row[a].to_numpy(dtype=float), one_row[b].to_numpy(dtype=float)
+        )
+        is not None
+        for a, b in pairs[:5]
+    ]
 
 
 @pytest.mark.skipif(not co.HAS_CPP, reason="the native batch Engle-Granger test")

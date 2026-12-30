@@ -377,3 +377,52 @@ class TestPowerIterationMethod:
             result = pca_returns(one_factor_data, n_components=1, method=method)
             pc1 = result["loadings"]["PC1"]
             assert pc1[pc1.abs().idxmax()] > 0
+
+
+# ── factor_contributions against one regression per asset and step ──────────
+
+
+def _contributions_one_by_one(returns_df, pca_result, n_components):
+    """Each asset's column looked up by name and each step's design built
+    on the spot."""
+    factor_rets = pca_result["factor_returns"]
+    data = returns_df.dropna()
+    aligned = data.loc[data.index.intersection(factor_rets.index)]
+    F = factor_rets.loc[aligned.index].to_numpy(dtype=float)
+    rows = {}
+    for ticker in aligned.columns:
+        y = aligned[ticker].to_numpy(dtype=float)
+        ss_tot = np.sum((y - y.mean()) ** 2)
+        r2_prev, contribs = 0.0, []
+        for k in range(n_components):
+            X = np.column_stack([np.ones(len(y)), F[:, : k + 1]])
+            beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+            r2 = 1.0 - np.sum((y - X @ beta) ** 2) / ss_tot if ss_tot > 0 else 0.0
+            contribs.append(r2 - r2_prev)
+            r2_prev = r2
+        rows[ticker] = contribs
+    return pd.DataFrame(rows, index=list(factor_rets.columns)).T
+
+
+@pytest.mark.parametrize("n_components", [1, 3])
+def test_contributions_are_the_per_asset_regressions_to_the_bit(
+    two_factor_data, n_components
+):
+    returns = two_factor_data.copy()
+    returns.iloc[::7, 2] = np.nan  # rows dropped before the regressions
+    returns["FLAT"] = 0.0  # no variance: every contribution is 0
+    result = pca_returns(returns.dropna(), n_components=n_components)
+    got = factor_contributions(returns, n_components=n_components, pca_result=result)
+    pd.testing.assert_frame_equal(
+        got,
+        _contributions_one_by_one(returns, result, n_components),
+        check_exact=True,
+    )
+
+
+def test_duplicate_names_are_still_listed_together():
+    """With a repeated name the error lists every repeated name once, sorted."""
+    rng = np.random.default_rng(3)
+    returns = pd.DataFrame(rng.normal(size=(60, 5)), columns=["B", "A", "B", "C", "A"])
+    with pytest.raises(Exception, match=r"duplicate column name\(s\) \['A', 'B'\]"):
+        pca_returns(returns, n_components=2)

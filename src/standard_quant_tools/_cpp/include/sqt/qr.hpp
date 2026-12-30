@@ -576,6 +576,47 @@ inline bool lstsq_small(double* A, double* b, int T, int* perm, double* v,
 // any other column. The reflector's own v'v rides in the first pass. The
 // result is bit-identical to one column at a time; measured on adf_test's
 // design (T about 1,973, k = 27) the factorization ran 1.6-1.9x faster.
+//
+// The rank and RSS of every prefix, read off a factorization whose first kk
+// reflections have run: diag(j) is R_jj and resp(i) row i of the reflected
+// response, so a caller holding the factor in another layout -- four
+// designs interleaved, as batch_engle_granger's lanes are -- reads the same
+// numbers in the same order. Writes out_full_rank[0..kk] and out_rss[0..kk].
+template <class Diag, class Resp>
+inline void nested_rss_from_factor(const Diag& diag, const Resp& resp, int T, int kk,
+                                   double* out_rss, unsigned char* out_full_rank,
+                                   double rel_tol)
+{
+    // ── Rank, per prefix ────────────────────────────────────────────────
+    // Unpivoted, so |R_ii| is NOT ordered and lstsq's "break at the first
+    // small entry" shortcut does not apply. Prefix j is full rank iff EVERY
+    // |R_ii| with i < j clears the tolerance, which is a running conjunction.
+    double rmax = 0.0;
+    for (int j = 0; j < kk; ++j) rmax = std::max(rmax, std::abs(diag(j)));
+    const double rtol = rel_tol * rmax;
+    bool prefix_ok = true;
+    out_full_rank[0] = 1;  // the empty model is trivially full rank
+    for (int j = 0; j < kk; ++j) {
+        if (!(std::abs(diag(j)) > rtol)) prefix_ok = false;
+        out_full_rank[j + 1] = prefix_ok ? 1u : 0u;
+    }
+
+    // ── RSS, per prefix ─────────────────────────────────────────────────
+    // Accumulated from the tail forward so every value is a sum of squares
+    // of a suffix: non-negative by construction, no cancellation.
+    double acc = 0.0;
+    for (int i = T - 1; i >= kk; --i) {
+        const double bi = resp(i);
+        acc += bi * bi;
+    }
+    out_rss[kk] = acc;
+    for (int j = kk - 1; j >= 0; --j) {
+        const double bj = resp(j);
+        acc += bj * bj;
+        out_rss[j] = acc;
+    }
+}
+
 inline void lstsq_nested_rss(double* A, double* b, int T, int k,
                              double* out_rss, unsigned char* out_full_rank,
                              std::vector<double>& scratch, double rel_tol = 1e-12)
@@ -722,34 +763,9 @@ inline void lstsq_nested_rss(double* A, double* b, int T, int k,
         }
     }
 
-    // ── Rank, per prefix ────────────────────────────────────────────────
-    // Unpivoted, so |R_ii| is NOT ordered and lstsq's "break at the first
-    // small entry" shortcut does not apply. Prefix j is full rank iff EVERY
-    // |R_ii| with i < j clears the tolerance, which is a running conjunction.
-    double rmax = 0.0;
-    for (int j = 0; j < kk; ++j) rmax = std::max(rmax, std::abs(at(j, j)));
-    const double rtol = rel_tol * rmax;
-    bool prefix_ok = true;
-    out_full_rank[0] = 1;  // the empty model is trivially full rank
-    for (int j = 0; j < kk; ++j) {
-        if (!(std::abs(at(j, j)) > rtol)) prefix_ok = false;
-        out_full_rank[j + 1] = prefix_ok ? 1u : 0u;
-    }
-
-    // ── RSS, per prefix ─────────────────────────────────────────────────
-    // Accumulated from the tail forward so every value is a sum of squares
-    // of a suffix: non-negative by construction, no cancellation.
-    double acc = 0.0;
-    for (int i = T - 1; i >= kk; --i) {
-        const double bi = b[static_cast<std::size_t>(i)];
-        acc += bi * bi;
-    }
-    out_rss[kk] = acc;
-    for (int j = kk - 1; j >= 0; --j) {
-        const double bj = b[static_cast<std::size_t>(j)];
-        acc += bj * bj;
-        out_rss[j] = acc;
-    }
+    nested_rss_from_factor([&at](int j) { return at(j, j); },
+                           [b](int i) { return b[static_cast<std::size_t>(i)]; },
+                           T, kk, out_rss, out_full_rank, rel_tol);
 }
 
 // Allocating convenience form, for a one-shot factorization.

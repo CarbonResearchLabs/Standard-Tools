@@ -1,8 +1,10 @@
 #include "sqt/fp_contract.hpp"  // first: no contraction in this unit
 #include "sqt/cointegration.hpp"
 
+#include "sqt/isa_dispatch.hpp"
 #include "sqt/numerics.hpp"
 #include "sqt/omp_policy.hpp"
+#include "sqt/panel_avx2.hpp"
 #include "sqt/qr.hpp"
 
 #include <algorithm>
@@ -282,10 +284,21 @@ Ols2Result ols2(const double* y, const double* x, std::size_t n) {
 
 namespace {
 
-AdfResult adf_test_with(const double* y, std::size_t n, int max_lag, bool use_aic,
-                        bool include_constant, AdfScratch& scratch) {
-    AdfResult out{kNaN, 0, kNaN};
-    if (n < 4) return out;
+// What adf_test_with settles before its selection sweep: the lag cap, the
+// first differences (into scratch.dy) and every early answer. `done` means
+// `result` is the answer and there is no sweep to run.
+struct AdfPlan {
+    AdfResult result{kNaN, 0, kNaN};
+    bool      done    = true;
+    int       max_lag = 0;
+    int       ntrend  = 0;
+};
+
+AdfPlan adf_plan(const double* y, std::size_t n, int max_lag, bool include_constant,
+                 AdfScratch& scratch) {
+    AdfPlan plan;
+    AdfResult& out = plan.result;
+    if (n < 4) return plan;
 
     // Deterministic regressor count: 1 for the constant, 0 without it. This is
     // statsmodels' `ntrend` for regression="c" / "n", and it enters the max-lag
@@ -318,7 +331,7 @@ AdfResult adf_test_with(const double* y, std::size_t n, int max_lag, bool use_ai
             numerics::checked_narrow_to_ll(n / 2, "adf_test: max-lag cap");
         const long long cap = half - ntrend - 1;
         max_lag = static_cast<int>(std::min<long long>(max_lag, cap));
-        if (max_lag < 0) return out;
+        if (max_lag < 0) return plan;
     }
 
     // Pre-compute first differences
@@ -346,9 +359,91 @@ AdfResult adf_test_with(const double* y, std::size_t n, int max_lag, bool use_ai
             out.statistic   = -kInf;
             out.optimal_lag = 0;
             out.ic_min      = -kInf;
-            return out;
+            return plan;
         }
     }
+
+    // Selection holds back max_lag observations; with none left, no lag
+    // solves, and the answer is the NaN one.
+    if (static_cast<std::size_t>(max_lag) + 1 >= n) return plan;
+    plan.done    = false;
+    plan.max_lag = max_lag;
+    plan.ntrend  = ntrend;
+    return plan;
+}
+
+// The selection sweep's shape: T rows (every candidate holds back max_lag
+// observations) and k_full columns.
+void adf_selection_shape(std::size_t n, const AdfPlan& plan, int& T, int& k_full) {
+    const std::size_t sel_start = static_cast<std::size_t>(plan.max_lag) + 1;
+    T      = numerics::checked_narrow_to_int(n - sel_start, "adf_test: regression rows");
+    k_full = plan.ntrend + 1 + plan.max_lag;
+}
+
+// The selection sweep's design and response: element (row, c) at
+// A[(c * T + row) * stride] and row `row` of the response at b[row * stride].
+// A stride of 1 is the column-major layout qr::lstsq_nested_rss takes; 4,
+// from a lane's offset, one lane of the interleaved designs
+// nested_rss_quad_avx2 takes. The values are the same either way.
+void fill_selection_design(const double* y, const double* dy, const AdfPlan& plan,
+                           bool include_constant, int T, double* A, double* b,
+                           std::size_t stride) {
+    const int max_lag = plan.max_lag;
+    const std::size_t sel_start = static_cast<std::size_t>(max_lag) + 1;
+    const std::size_t T_sz = static_cast<std::size_t>(T);
+    int c = 0;
+    const auto column = [&](int col) { return A + static_cast<std::size_t>(col) * T_sz * stride; };
+    if (include_constant) {
+        double* col = column(c++);
+        for (std::size_t row = 0; row < T_sz; ++row) col[row * stride] = 1.0;
+    }
+    {
+        double* col = column(c++);
+        for (std::size_t row = 0; row < T_sz; ++row) col[row * stride] = y[sel_start + row - 1];
+    }
+    for (int j = 1; j <= max_lag; ++j) {
+        double* col = column(c++);
+        // Δy_{t-j} = y[t-j] - y[t-j-1] = dy[t-j-1]
+        for (std::size_t row = 0; row < T_sz; ++row)
+            col[row * stride] = dy[sel_start + row - 1 - static_cast<std::size_t>(j)];
+    }
+    for (std::size_t row = 0; row < T_sz; ++row)
+        b[row * stride] = dy[sel_start + row - 1];  // Δy_t
+}
+
+// Room for the k_full + 1 RSS values and rank verdicts of the sweep's
+// prefixes, in scratch.rss and scratch.full_rank.
+void size_selection_verdicts(int k_full, AdfScratch& scratch) {
+    const std::size_t kf_sz = static_cast<std::size_t>(k_full);
+    (void)at_least(scratch.rss, kf_sz + 1);
+    (void)at_least(scratch.full_rank, kf_sz + 1);
+}
+
+// The selection sweep's design, column-major T x k_full, in scratch.design
+// and the response in scratch.response -- COLUMN-major, matching
+// qr::lstsq_nested_rss (see its layout note); each column is one contiguous
+// run rather than a strided scatter.
+void adf_selection_design(const double* y, std::size_t n, const AdfPlan& plan,
+                          bool include_constant, AdfScratch& scratch, int& T, int& k_full) {
+    adf_selection_shape(n, plan, T, k_full);
+    const std::size_t T_sz = static_cast<std::size_t>(T);
+    double* const A = at_least(scratch.design,
+        numerics::checked_mul(T_sz, static_cast<std::size_t>(k_full),
+                              "adf_test: design matrix size"));
+    double* const b = at_least(scratch.response, T_sz);
+    fill_selection_design(y, scratch.dy.data(), plan, include_constant, T, A, b, 1);
+    size_selection_verdicts(k_full, scratch);
+}
+
+// The sweep's verdicts and the report pass, from the RSS values and rank
+// verdicts the factorization of adf_selection_design's design left in
+// scratch.rss and scratch.full_rank.
+AdfResult adf_finish(const double* y, std::size_t n, const AdfPlan& plan, bool use_aic,
+                     bool include_constant, AdfScratch& scratch) {
+    AdfResult out{kNaN, 0, kNaN};
+    const int ntrend = plan.ntrend;
+    const int max_lag = plan.max_lag;
+    const double* const dy = scratch.dy.data();
 
     // Column index of y_{t-1} -- the coefficient whose t-statistic IS the ADF
     // statistic. It sits after the constant when there is one.
@@ -477,41 +572,10 @@ AdfResult adf_test_with(const double* y, std::size_t n, int max_lag, bool use_ai
 
     if (sel_start < n) {
         const std::size_t T_sz   = n - sel_start;
-        const int         k_full = ntrend + 1 + max_lag;
-        const std::size_t kf_sz  = static_cast<std::size_t>(k_full);
         const int T =
             numerics::checked_narrow_to_int(T_sz, "adf_test: regression rows");
-
-        // COLUMN-major, matching qr::lstsq_nested_rss -- see its layout note.
-        // Building it this way is also the natural direction here: each
-        // column is one contiguous run rather than a strided scatter.
-        double* const A = at_least(scratch.design, numerics::checked_mul(T_sz, kf_sz,
-            "adf_test: design matrix size"));
-        double* const b = at_least(scratch.response, T_sz);
-        {
-            int c = 0;
-            if (include_constant) {
-                double* col = A + static_cast<std::size_t>(c++) * T_sz;
-                for (std::size_t row = 0; row < T_sz; ++row) col[row] = 1.0;
-            }
-            {
-                double* col = A + static_cast<std::size_t>(c++) * T_sz;
-                for (std::size_t row = 0; row < T_sz; ++row)
-                    col[row] = y[sel_start + row - 1];
-            }
-            for (int j = 1; j <= max_lag; ++j) {
-                double* col = A + static_cast<std::size_t>(c++) * T_sz;
-                // Δy_{t-j} = y[t-j] - y[t-j-1] = dy[t-j-1]
-                for (std::size_t row = 0; row < T_sz; ++row)
-                    col[row] = dy[sel_start + row - 1 - static_cast<std::size_t>(j)];
-            }
-            for (std::size_t row = 0; row < T_sz; ++row)
-                b[row] = dy[sel_start + row - 1];  // Δy_t
-        }
-
-        double* const        rss       = at_least(scratch.rss, kf_sz + 1);
-        unsigned char* const full_rank = at_least(scratch.full_rank, kf_sz + 1);
-        qr::lstsq_nested_rss(A, b, T, k_full, rss, full_rank, scratch.reflector);
+        const double* const        rss       = scratch.rss.data();
+        const unsigned char* const full_rank = scratch.full_rank.data();
 
         const double T_d = static_cast<double>(T);
         for (int p = 0; p <= max_lag; ++p) {
@@ -556,6 +620,28 @@ AdfResult adf_test_with(const double* y, std::size_t n, int max_lag, bool use_ai
     return out;
 }
 
+// The rank tolerance of the selection sweep, the same in the scalar
+// factorization and in the four-lane one.
+constexpr double kNestedRankTol = 1e-12;
+
+// The sweep of a planned test, one series at a time.
+AdfResult adf_sweep(const double* y, std::size_t n, const AdfPlan& plan, bool use_aic,
+                    bool include_constant, AdfScratch& scratch) {
+    int T = 0, k_full = 0;
+    adf_selection_design(y, n, plan, include_constant, scratch, T, k_full);
+    qr::lstsq_nested_rss(scratch.design.data(), scratch.response.data(), T, k_full,
+                         scratch.rss.data(), scratch.full_rank.data(), scratch.reflector,
+                         kNestedRankTol);
+    return adf_finish(y, n, plan, use_aic, include_constant, scratch);
+}
+
+AdfResult adf_test_with(const double* y, std::size_t n, int max_lag, bool use_aic,
+                        bool include_constant, AdfScratch& scratch) {
+    const AdfPlan plan = adf_plan(y, n, max_lag, include_constant, scratch);
+    if (plan.done) return plan.result;
+    return adf_sweep(y, n, plan, use_aic, include_constant, scratch);
+}
+
 }  // namespace
 
 AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
@@ -569,10 +655,9 @@ AdfResult adf_test(const double* y, std::size_t n, int max_lag, bool use_aic,
 
 namespace {
 
-CointResult engle_granger_with(
-    const double* y0, const double* y1, std::size_t n,
-    int max_lag, bool use_aic, AdfScratch& scratch)
-{
+// The result before any arithmetic: every number NaN (the half-life +inf)
+// and n_obs the length.
+CointResult coint_blank(std::size_t n) {
     CointResult r;
     r.intercept     = kNaN;
     r.hedge_ratio   = kNaN;
@@ -588,7 +673,42 @@ CointResult engle_granger_with(
     // a wrong (wrapped) observation count.
     r.n_obs         = numerics::checked_narrow_to_int(n, "engle_granger: n_obs");
     r.cointegrated  = false;
+    return r;
+}
 
+// Steps 3 and 4, from the ADF result on the residuals of step 1.
+void coint_finish(CointResult& r, const AdfResult& adf, const double* residuals,
+                  std::size_t n) {
+    r.adf_statistic = adf.statistic;
+    r.optimal_lag   = adf.optimal_lag;
+
+    // ── Step 3: MacKinnon (2010) critical values and p-value ─────────────────
+    // nobs-1, not nobs. statsmodels' coint() calls
+    // mackinnoncrit(..., nobs=nobs-1) with its own comment on the line --
+    // "the -1 is to match egranger in Stata, I do not know why". This
+    // kernel passed the full n, so even with correct coefficients it would
+    // have evaluated the response surface at the wrong sample size. Both
+    // halves are needed to agree with the Python fallback, which IS
+    // statsmodels.
+    const std::size_t cv_nobs = n - 1;  // callers return before here when n < 8
+    r.cv_1pct  = mackinnon_cv(1.0,  cv_nobs);
+    r.cv_5pct  = mackinnon_cv(5.0,  cv_nobs);
+    r.cv_10pct = mackinnon_cv(10.0, cv_nobs);
+
+    if (!std::isnan(adf.statistic)) {
+        r.p_value     = mackinnon_pvalue(adf.statistic);
+        r.cointegrated = (r.p_value < 0.05);
+    }
+
+    // ── Step 4: AR(1) half-life of the spread ────────────────────────────────
+    r.half_life = ar1_halflife(residuals, n);
+}
+
+CointResult engle_granger_with(
+    const double* y0, const double* y1, std::size_t n,
+    int max_lag, bool use_aic, AdfScratch& scratch)
+{
+    CointResult r = coint_blank(n);
     if (n < 8) return r;
 
     // ── Step 1: OLS y0 = intercept + hedge_ratio * y1 ────────────────────────
@@ -605,31 +725,94 @@ CointResult engle_granger_with(
     // fallback disagreed on essentially every input.
     const auto adf = adf_test_with(ols.residuals.data(), n, max_lag, use_aic,
                                    /*include_constant=*/false, scratch);
-    r.adf_statistic = adf.statistic;
-    r.optimal_lag   = adf.optimal_lag;
-
-    // ── Step 3: MacKinnon (2010) critical values and p-value ─────────────────
-    // nobs-1, not nobs. statsmodels' coint() calls
-    // mackinnoncrit(..., nobs=nobs-1) with its own comment on the line --
-    // "the -1 is to match egranger in Stata, I do not know why". This
-    // kernel passed the full n, so even with correct coefficients it would
-    // have evaluated the response surface at the wrong sample size. Both
-    // halves are needed to agree with the Python fallback, which IS
-    // statsmodels.
-    const std::size_t cv_nobs = n - 1;  // n >= 8 is guaranteed above
-    r.cv_1pct  = mackinnon_cv(1.0,  cv_nobs);
-    r.cv_5pct  = mackinnon_cv(5.0,  cv_nobs);
-    r.cv_10pct = mackinnon_cv(10.0, cv_nobs);
-
-    if (!std::isnan(adf.statistic)) {
-        r.p_value     = mackinnon_pvalue(adf.statistic);
-        r.cointegrated = (r.p_value < 0.05);
-    }
-
-    // ── Step 4: AR(1) half-life of the spread ────────────────────────────────
-    r.half_life = ar1_halflife(ols.residuals.data(), n);
-
+    coint_finish(r, adf, ols.residuals.data(), n);
     return r;
+}
+
+// What one thread of batch_engle_granger works in: a scalar scratch per
+// lane, and the four lanes' selection designs interleaved.
+struct QuadScratch {
+    AdfScratch          lanes[4];
+    std::vector<double> design;     // 4 * T * k, A[4 * (c * T + i) + l]
+    std::vector<double> response;   // 4 * T
+    std::vector<double> reflector;  // two reflectors, 8 * T
+};
+
+// engle_granger_with on four pairs of one length, each to its own bits.
+//
+// The selection sweep is the cost of a test -- one Householder QR of a
+// T x (lag cap + 1) design -- and every pair of a scan has the same T and
+// cap, so the four factorizations run in the four lanes of one AVX2
+// register, each lane the scalar operations in the scalar order
+// (nested_rss_quad_avx2). Everything else -- the OLS, the plan, the report
+// refit and the half-life -- is the scalar code per lane. A lane with an
+// early answer sends its group to the scalar sweep, and so does a
+// factorization reaching a reflection the scalar code would skip, which
+// rebuilds each lane's own design first.
+void engle_granger_quad(const double* const* y0, const double* const* y1, std::size_t n,
+                        int max_lag, bool use_aic, QuadScratch& q, CointResult* out) {
+    if (n < 8) {
+        for (int l = 0; l < 4; ++l)
+            out[l] = engle_granger_with(y0[l], y1[l], n, max_lag, use_aic, q.lanes[l]);
+        return;
+    }
+    Ols2Result ols[4];
+    AdfPlan    plan[4];
+    bool       all_sweep = true;
+    for (int l = 0; l < 4; ++l) {
+        out[l] = coint_blank(n);
+        ols[l] = ols2(y0[l], y1[l], n);
+        out[l].intercept   = ols[l].intercept;
+        out[l].hedge_ratio = ols[l].slope;
+        plan[l] = adf_plan(ols[l].residuals.data(), n, max_lag, false, q.lanes[l]);
+        all_sweep = all_sweep && !plan[l].done;
+    }
+    AdfResult adf[4];
+    if (all_sweep) {
+        int T = 0, k = 0;
+        adf_selection_shape(n, plan[0], T, k);
+        const std::size_t T_sz = static_cast<std::size_t>(T);
+        const std::size_t cells = numerics::checked_mul(T_sz, static_cast<std::size_t>(k),
+                                                        "batch_engle_granger: design size");
+        double* const A = at_least(q.design, numerics::checked_mul(cells, std::size_t{4},
+                                                                   "batch_engle_granger: design size"));
+        double* const b = at_least(q.response, 4 * T_sz);
+        double* const v = at_least(q.reflector, 8 * T_sz);
+        for (int l = 0; l < 4; ++l) {
+            const std::size_t lane = static_cast<std::size_t>(l);
+            fill_selection_design(ols[l].residuals.data(), q.lanes[l].dy.data(), plan[l], false, T,
+                                  A + lane, b + lane, 4);
+            size_selection_verdicts(k, q.lanes[l]);
+        }
+        if (nested_rss_quad_avx2(A, b, T, k, v)) {
+            const int kk = k < T ? k : T;
+            for (int l = 0; l < 4; ++l) {
+                double* const        rss       = q.lanes[l].rss.data();
+                unsigned char* const full_rank = q.lanes[l].full_rank.data();
+                for (int j = 0; j <= k; ++j) { rss[j] = kNaN; full_rank[j] = 0; }
+                const std::size_t lane = static_cast<std::size_t>(l);
+                qr::nested_rss_from_factor(
+                    [&](int j) {
+                        const std::size_t jj = static_cast<std::size_t>(j);
+                        return A[4 * (jj * T_sz + jj) + lane];
+                    },
+                    [&](int i) { return b[4 * static_cast<std::size_t>(i) + lane]; },
+                    T, kk, rss, full_rank, kNestedRankTol);
+            }
+            for (int l = 0; l < 4; ++l)
+                adf[l] = adf_finish(ols[l].residuals.data(), n, plan[l], use_aic, false,
+                                    q.lanes[l]);
+        } else {
+            for (int l = 0; l < 4; ++l)
+                adf[l] = adf_sweep(ols[l].residuals.data(), n, plan[l], use_aic, false, q.lanes[l]);
+        }
+    } else {
+        for (int l = 0; l < 4; ++l)
+            adf[l] = plan[l].done ? plan[l].result
+                                  : adf_sweep(ols[l].residuals.data(), n, plan[l], use_aic,
+                                              false, q.lanes[l]);
+    }
+    for (int l = 0; l < 4; ++l) coint_finish(out[l], adf[l], ols[l].residuals.data(), n);
 }
 
 }  // namespace
@@ -677,7 +860,14 @@ void batch_engle_granger(
     // that throw is unreachable from inside the region.
     (void)numerics::checked_narrow_to_int(n_bars, "batch_engle_granger: bars per series");
 
-    const long long n_pairs_ll = static_cast<long long>(n_pairs);
+    // With AVX2, the pairs go four at a time (engle_granger_quad) and any
+    // left over one at a time; a work item is one group or one pair. Every
+    // pair's row is its own bits either way, so neither the grouping nor
+    // the thread that takes a group changes a number.
+    const std::size_t n_groups = detect_isa_features().avx2 ? n_pairs / 4 : 0;
+    const std::size_t grouped  = 4 * n_groups;
+    const long long n_items_ll =
+        static_cast<long long>(n_groups + (n_pairs - grouped));
     bool region_error = false;
 
 #ifdef _OPENMP
@@ -696,37 +886,52 @@ void batch_engle_granger(
                     ? sqt::omp_policy::max_threads() : omp_get_max_threads())
 #endif
     {
-        // One set of ADF buffers per thread, reused for every pair it takes.
-        // Empty until the first pair sizes them, inside that pair's try, so an
-        // allocation failure is contained like any other.
-        AdfScratch scratch;
+        // One set of buffers per thread, reused for every item it takes.
+        // Empty until the first item sizes them, inside that item's try, so
+        // an allocation failure is contained like any other.
+        QuadScratch scratch;
+        const auto series = [&](std::size_t pair, int side) {
+            return prices + static_cast<std::size_t>(pairs[pair * 2 + side]) * n_bars;
+        };
+        const auto write = [&](std::size_t pair, const CointResult& r) {
+            double* row = out + pair * static_cast<std::size_t>(kBatchCointCols);
+            row[0]  = r.intercept;
+            row[1]  = r.hedge_ratio;
+            row[2]  = r.adf_statistic;
+            row[3]  = static_cast<double>(r.optimal_lag);
+            row[4]  = r.p_value;
+            row[5]  = r.cv_1pct;
+            row[6]  = r.cv_5pct;
+            row[7]  = r.cv_10pct;
+            row[8]  = r.half_life;
+            row[9]  = static_cast<double>(r.n_obs);
+            row[10] = r.cointegrated ? 1.0 : 0.0;
+        };
 #ifdef _OPENMP
         #pragma omp for schedule(guided)
 #endif
-        for (long long i = 0; i < n_pairs_ll; ++i) {
+        for (long long i = 0; i < n_items_ll; ++i) {
             try {
-                const std::size_t ii = static_cast<std::size_t>(i);
-                const double* y0 = prices + static_cast<std::size_t>(pairs[ii * 2]) * n_bars;
-                const double* y1 = prices + static_cast<std::size_t>(pairs[ii * 2 + 1]) * n_bars;
-
-                const CointResult r =
-                    engle_granger_with(y0, y1, n_bars, max_lag, use_aic, scratch);
-
-                double* row = out + ii * static_cast<std::size_t>(kBatchCointCols);
-                row[0]  = r.intercept;
-                row[1]  = r.hedge_ratio;
-                row[2]  = r.adf_statistic;
-                row[3]  = static_cast<double>(r.optimal_lag);
-                row[4]  = r.p_value;
-                row[5]  = r.cv_1pct;
-                row[6]  = r.cv_5pct;
-                row[7]  = r.cv_10pct;
-                row[8]  = r.half_life;
-                row[9]  = static_cast<double>(r.n_obs);
-                row[10] = r.cointegrated ? 1.0 : 0.0;
+                const std::size_t item = static_cast<std::size_t>(i);
+                if (item < n_groups) {
+                    const std::size_t first = 4 * item;
+                    const double* y0[4];
+                    const double* y1[4];
+                    for (std::size_t l = 0; l < 4; ++l) {
+                        y0[l] = series(first + l, 0);
+                        y1[l] = series(first + l, 1);
+                    }
+                    CointResult r[4];
+                    engle_granger_quad(y0, y1, n_bars, max_lag, use_aic, scratch, r);
+                    for (std::size_t l = 0; l < 4; ++l) write(first + l, r[l]);
+                } else {
+                    const std::size_t pair = grouped + (item - n_groups);
+                    write(pair, engle_granger_with(series(pair, 0), series(pair, 1), n_bars,
+                                                   max_lag, use_aic, scratch.lanes[0]));
+                }
             } catch (...) {
-                // Most likely std::bad_alloc on a per-pair design matrix.
-                // Contained here and rethrown outside the region.
+                // Most likely std::bad_alloc on a design matrix. Contained
+                // here and rethrown outside the region.
                 region_error = true;
             }
         }

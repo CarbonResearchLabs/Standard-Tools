@@ -10,6 +10,7 @@
  */
 
 #include "sqt/cointegration.hpp"
+#include "sqt/isa_dispatch.hpp"
 #include "sqt/qr.hpp"
 
 #include <algorithm>
@@ -1169,6 +1170,67 @@ static void test_batch_coint_reused_buffers_match_fresh_calls() {
     }
 }
 
+static void test_batch_coint_lane_groups_match_fresh_calls() {
+    // With AVX2 the batch runs four pairs at a time in the lanes of one
+    // register. Each group below mixes ordinary pairs with one that answers
+    // early (an exactly collinear pair, whose spread is constant), one with a
+    // NaN bar (the lanes hand that group back to the scalar sweep), a
+    // constant series and a pair of identical series, and the pair count
+    // leaves a remainder that runs one pair at a time. Every row must be the
+    // bits of a fresh engle_granger call, with the lanes and without them.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (const int n_bars : {8, 9, 21, 40, 257, 939}) {
+        const int n_tickers = 9;
+        std::vector<double> panel(static_cast<std::size_t>(n_tickers) * n_bars);
+        for (int t = 0; t < n_tickers; ++t) {
+            auto s = random_walk(n_bars, static_cast<unsigned>(911 + 13 * t));
+            for (int i = 0; i < n_bars; ++i)
+                panel[static_cast<std::size_t>(t) * n_bars + static_cast<std::size_t>(i)] =
+                    s[static_cast<std::size_t>(i)] + 50.0 * (t + 1);
+        }
+        double* const twice = panel.data() + 1 * static_cast<std::size_t>(n_bars);
+        double* const gap = panel.data() + 3 * static_cast<std::size_t>(n_bars);
+        double* const flat = panel.data() + 5 * static_cast<std::size_t>(n_bars);
+        for (int i = 0; i < n_bars; ++i) {
+            twice[i] = 2.0 * panel[static_cast<std::size_t>(i)] - 3.0;
+            flat[i] = 7.0;
+        }
+        gap[n_bars / 2] = nan;
+        std::vector<int> pairs;
+        for (int a = 0; a < n_tickers; ++a)
+            for (int b = 0; b < n_tickers; ++b) { pairs.push_back(a); pairs.push_back(b); }
+        pairs.push_back(6);
+        pairs.push_back(7);
+        const std::size_t n_pairs = pairs.size() / 2;
+        for (const int max_lag : {-1, 0, 3, 30}) {
+            for (const bool aic : {true, false}) {
+                std::vector<double> lanes(n_pairs * sqt::kBatchCointCols);
+                std::vector<double> scalar(n_pairs * sqt::kBatchCointCols);
+                sqt::batch_engle_granger(panel.data(), n_tickers, n_bars, pairs.data(),
+                                         n_pairs, max_lag, aic, lanes.data());
+                sqt::force_isa_features_for_testing({false, false});
+                sqt::batch_engle_granger(panel.data(), n_tickers, n_bars, pairs.data(),
+                                         n_pairs, max_lag, aic, scalar.data());
+                sqt::reset_isa_features_override_for_testing();
+                CHECK(same_bits(lanes.data(), scalar.data(), lanes.size()));
+                for (std::size_t i = 0; i < n_pairs; ++i) {
+                    const auto r = sqt::engle_granger(
+                        panel.data() + static_cast<std::size_t>(pairs[i * 2]) * n_bars,
+                        panel.data() + static_cast<std::size_t>(pairs[i * 2 + 1]) * n_bars,
+                        n_bars, max_lag, aic);
+                    const double want[] = {r.intercept, r.hedge_ratio, r.adf_statistic,
+                                           static_cast<double>(r.optimal_lag), r.p_value,
+                                           r.cv_1pct, r.cv_5pct, r.cv_10pct, r.half_life,
+                                           static_cast<double>(r.n_obs),
+                                           r.cointegrated ? 1.0 : 0.0};
+                    CHECK(same_bits(lanes.data() + i * sqt::kBatchCointCols, want,
+                                    sqt::kBatchCointCols));
+                }
+            }
+        }
+    }
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main() {
@@ -1202,6 +1264,7 @@ int main() {
     test_batch_coint_rejects_out_of_range_pair();
     test_batch_coint_empty_is_a_noop();
     test_batch_coint_reused_buffers_match_fresh_calls();
+    test_batch_coint_lane_groups_match_fresh_calls();
 
     // qr::lstsq row-major vs column-major (the report pass's primitive)
     test_lstsq_layouts_are_bit_identical();

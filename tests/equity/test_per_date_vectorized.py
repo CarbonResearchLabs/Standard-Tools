@@ -325,6 +325,36 @@ def test_winsorize_rows_match_to_the_bit(limits):
     )
 
 
+@pytest.mark.parametrize("limits", [(0.01, 0.99), (0.0, 1.0), (0.25, 0.75)])
+@pytest.mark.parametrize("nan_share", [0.0, 0.02])
+def test_winsorize_rows_with_complete_dates_match_to_the_bit(limits, nan_share):
+    """Dates with every name present and dates with gaps, side by side, with
+    ties and zeros of both signs."""
+    rng = np.random.default_rng(11)
+    values = np.round(rng.normal(size=(200, 40)), 1)
+    values[values == 0.0] = rng.choice([0.0, -0.0], size=int((values == 0.0).sum()))
+    values[rng.random(values.shape) < nan_share] = np.nan
+    values[7, :] = np.nan
+    values[8, 1:] = np.nan
+    got = nz._winsorize_rows(values, *limits)
+    np.testing.assert_array_equal(got, ref_winsorize_rows(values, *limits))
+    np.testing.assert_array_equal(
+        np.signbit(got), np.signbit(ref_winsorize_rows(values, *limits))
+    )
+
+
+def test_winsorize_rows_of_one_date_and_of_none():
+    for values in (
+        np.array([[3.0, -0.0, 1.0, 0.0]]),
+        np.empty((0, 4)),
+        np.empty((3, 0)),
+    ):
+        got = nz._winsorize_rows(values, 0.1, 0.9)
+        ref = ref_winsorize_rows(values, 0.1, 0.9)
+        assert got.shape == ref.shape
+        assert got.tobytes() == ref.tobytes()
+
+
 @pytest.mark.parametrize("min_names", [2, 5, 50])
 def test_zscore_rows_match_to_round_off(min_names):
     values = _panel(11) * 3.0 + 7.0

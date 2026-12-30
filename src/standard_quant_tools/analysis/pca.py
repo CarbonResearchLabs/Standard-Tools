@@ -194,9 +194,11 @@ def pca_returns(
     # collapse into one entry and the attribution stops corresponding to the
     # matrix that produced it.
     require_finite_series_frame(returns_df, "returns_df", "pca_returns")
-    duplicates = sorted(
-        {c for c in returns_df.columns if list(returns_df.columns).count(c) > 1}
-    )
+    # The labels listed once, not once per label: rebuilding the list inside
+    # the loop made this check quadratic in Python, 368 ms of a 434 ms call
+    # at 331 assets.
+    labels = list(returns_df.columns)
+    duplicates = sorted({c for c in labels if labels.count(c) > 1})
     if duplicates:
         raise ValidationError(
             f"pca_returns: returns_df has duplicate column name(s) {duplicates}. "
@@ -402,14 +404,27 @@ def factor_contributions(
     aligned = data.loc[data.index.intersection(factor_rets.index)]
     F = factor_rets.loc[aligned.index].to_numpy(dtype=float)
 
+    # Every asset is regressed on the same designs, so each is built once
+    # rather than once per asset; and with one column per name, each
+    # asset's returns are a column of one array rather than a Series.
+    designs = [
+        np.column_stack([np.ones(len(aligned)), F[:, : k + 1]])
+        for k in range(n_components)
+    ]
+    unique = aligned.columns.is_unique
+    values = aligned.to_numpy(dtype=float) if unique else None
+
     rows: Dict[str, list] = {}
-    for ticker in aligned.columns:
-        y = aligned[ticker].to_numpy(dtype=float)
+    for position, ticker in enumerate(aligned.columns):
+        if values is not None:
+            y = values[:, position].copy()
+        else:
+            y = aligned[ticker].to_numpy(dtype=float)
         ss_tot = np.sum((y - y.mean()) ** 2)
         r2_prev = 0.0
         contribs = []
         for k in range(n_components):
-            X = np.column_stack([np.ones(len(y)), F[:, : k + 1]])
+            X = designs[k]
             beta, *_ = np.linalg.lstsq(X, y, rcond=None)
             ss_res = np.sum((y - X @ beta) ** 2)
             r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0

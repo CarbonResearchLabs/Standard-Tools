@@ -188,6 +188,24 @@ def _row_corr(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     return out
 
 
+def _row_quantiles(block: np.ndarray, q: List[float]) -> np.ndarray:
+    """`np.nanquantile(block, q, axis=1)` for a float block.
+
+    nanquantile takes one row at a time, and a row with no NaN reaches
+    np.quantile exactly as it stands, so those rows are taken together by
+    np.quantile along the rows, which partitions and interpolates each row
+    the same way; only the rows holding a NaN go through nanquantile. On
+    331 names that was 35 ms of a 50 ms winsorize-and-zscore."""
+    full = ~np.isnan(block).any(axis=1)
+    if full.all():
+        return np.quantile(block, q, axis=1)
+    out = np.empty((len(q), block.shape[0]))
+    if full.any():
+        out[:, full] = np.quantile(block[full], q, axis=1)
+    out[:, ~full] = np.nanquantile(block[~full], q, axis=1)
+    return out
+
+
 def _winsorize_rows(values: np.ndarray, lower: float, upper: float) -> np.ndarray:
     out = values.copy()
     rows = (~np.isnan(values)).sum(axis=1) >= 2
@@ -195,7 +213,7 @@ def _winsorize_rows(values: np.ndarray, lower: float, upper: float) -> np.ndarra
         block = values[rows]
         # nanquantile drops each row's NaN and takes np.quantile of the rest,
         # so the bounds are those of the compacted row; NaN stays NaN below.
-        lo, hi = np.nanquantile(block, [lower, upper], axis=1)
+        lo, hi = _row_quantiles(block, [lower, upper])
         out[rows] = np.minimum(np.maximum(block, lo[:, None]), hi[:, None])
     return out
 

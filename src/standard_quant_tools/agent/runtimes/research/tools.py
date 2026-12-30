@@ -900,14 +900,33 @@ def run_pca_analysis(input_data: PCAInput) -> PCAResult:
         input_data.end_date,
     )
     provider = DataFactory.get_provider()
-    returns = pd.DataFrame(
-        {
-            t: provider.get_ohlcv(t, input_data.start_date, input_data.end_date)[
-                "Close"
-            ].pct_change(fill_method=None)
-            for t in input_data.tickers
-        }
-    ).dropna()
+    # One frame-wide pct_change when every close shares one index: it is
+    # the same division per cell as one call per series, which were most of
+    # the fetch at 331 tickers. Gapped histories keep their own previous
+    # bar, and a close that is not float64 is differenced as it arrives, so
+    # any error it raises comes in the same order as before.
+    closes: Dict[str, pd.Series] = {}
+    done: Dict[str, bool] = {}
+    for t in input_data.tickers:
+        close = provider.get_ohlcv(t, input_data.start_date, input_data.end_date)[
+            "Close"
+        ]
+        done[t] = getattr(close, "dtype", None) != np.float64
+        closes[t] = close.pct_change(fill_method=None) if done[t] else close
+    first = next(iter(closes.values()), None)
+    if (
+        first is not None
+        and not any(done.values())
+        and all(c.index.equals(first.index) for c in closes.values())
+    ):
+        returns = pd.DataFrame(closes).pct_change(fill_method=None).dropna()
+    else:
+        returns = pd.DataFrame(
+            {
+                t: c if done[t] else c.pct_change(fill_method=None)
+                for t, c in closes.items()
+            }
+        ).dropna()
 
     result = pca_returns(
         returns,
@@ -935,17 +954,24 @@ def run_pca_analysis(input_data: PCAInput) -> PCAResult:
         k: round(float(v), 4) for k, v in result["cumulative_variance_ratio"].items()
     }
 
-    loadings_dict = {
-        pc: {
-            t: round(float(result["loadings"].loc[t, pc]), 4)
-            for t in input_data.tickers
+    # Read off the arrays rather than one `.loc` per cell: the labels are
+    # unique (pca_returns refuses repeated columns), so each lookup named
+    # one cell, and at 331 tickers they were 2,000 scalar lookups.
+    loadings = result["loadings"]
+    loadings_dict = {}
+    for pc in loadings.columns:
+        by_ticker = dict(zip(loadings.index, loadings[pc].to_numpy()))
+        loadings_dict[pc] = {
+            t: round(float(by_ticker[t]), 4) for t in input_data.tickers
         }
-        for pc in result["loadings"].columns
-    }
 
+    contrib_values = contrib.to_numpy()
     contrib_dict = {
-        t: {pc: round(float(contrib.loc[t, pc]), 4) for pc in contrib.columns}
-        for t in contrib.index
+        t: {
+            pc: round(float(contrib_values[i, j]), 4)
+            for j, pc in enumerate(contrib.columns)
+        }
+        for i, t in enumerate(contrib.index)
     }
 
     warnings: List[str] = []

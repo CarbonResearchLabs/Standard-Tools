@@ -74,8 +74,8 @@ endfunction()
 sqt_kernel_library(sqt_hurst_impl ON hurst.cpp)
 sqt_kernel_library(sqt_indicators_impl OFF indicators.cpp)
 sqt_kernel_library(sqt_panel_stats_impl OFF panel_stats.cpp)
-# batch_engle_granger runs each pair in parallel.
-sqt_kernel_library(sqt_cointegration_impl ON cointegration.cpp)
+# batch_engle_granger runs each pair in parallel, four pairs a lane group with AVX2.
+sqt_kernel_library(sqt_cointegration_impl ON cointegration.cpp isa_dispatch.cpp panel_avx2.cpp)
 # batch_run_strategy runs each test index in parallel.
 sqt_kernel_library(sqt_backtest_impl ON backtest.cpp)
 # simulate_forward_paths runs each path in parallel.

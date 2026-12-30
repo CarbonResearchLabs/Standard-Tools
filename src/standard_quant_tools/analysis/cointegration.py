@@ -145,6 +145,32 @@ def _half_life_gate(spread: np.ndarray) -> Dict[str, Any]:
     }
 
 
+def _sorted_dates(index_a: pd.Index, index_b: pd.Index) -> bool:
+    """Both strictly ascending date indexes of one dtype, with no NaT."""
+    return (
+        isinstance(index_a, pd.DatetimeIndex)
+        and isinstance(index_b, pd.DatetimeIndex)
+        and index_a.dtype == index_b.dtype
+        and not index_a.hasnans
+        and not index_b.hasnans
+        and index_a.is_monotonic_increasing
+        and index_b.is_monotonic_increasing
+        and index_a.is_unique
+        and index_b.is_unique
+    )
+
+
+def _plain_numbers(*series: pd.Series) -> bool:
+    """Every series holds NumPy numbers, which convert to float one value at
+    a time with no missing-value marker that could refuse the conversion."""
+    return all(
+        isinstance(s, pd.Series)
+        and isinstance(s.dtype, np.dtype)
+        and s.dtype.kind in "fiu"
+        for s in series
+    )
+
+
 def _aligned_pair(
     series_a: pd.Series, series_b: pd.Series
 ) -> Tuple[pd.Index, np.ndarray, np.ndarray]:
@@ -169,6 +195,24 @@ def _aligned_pair(
             index_a,
             series_a.to_numpy(dtype=float, copy=True),
             series_b.to_numpy(dtype=float, copy=True),
+        )
+    if _sorted_dates(index_a, index_b) and _plain_numbers(series_a, series_b):
+        # Two ascending, unique date indexes of one dtype -- one provider's
+        # bars with different gaps. Their shared dates are found by a binary
+        # search on the timestamps rather than by `intersection` and two
+        # label lookups, which took 330 of 960 us a test at 945 bars; the
+        # dates, their order and the values taken are the same. Only the
+        # number of dates and their positions are read from the index.
+        stamps_a, stamps_b = index_a.asi8, index_b.asi8
+        where = np.searchsorted(stamps_b, stamps_a)
+        found = where < stamps_b.size
+        found[found] = stamps_b[where[found]] == stamps_a[found]
+        pos_a = np.flatnonzero(found)
+        pos_b = where[pos_a]
+        return (
+            index_a.take(pos_a),
+            series_a.to_numpy(dtype=float)[pos_a],
+            series_b.to_numpy(dtype=float)[pos_b],
         )
     common_idx = index_a.intersection(index_b)
     return (
@@ -802,6 +846,74 @@ def benjamini_hochberg(p_values: Sequence[float]) -> np.ndarray:
     return out
 
 
+def _clearly_not_affine(
+    frame: pd.DataFrame, pair_list: Sequence[Tuple[str, str]]
+) -> np.ndarray:
+    """
+    Per pair, True where `_affine_reason` certainly finds nothing, so its
+    least-squares fit can be skipped; False where it has to run.
+
+    The fit's residual, whatever coefficients it lands on, is a residual of
+    series_a on [1, series_b], so its sum of squares about its own mean is at
+    least the least-squares one, Saa (1 - r^2), and its range at least twice
+    its root mean square: 2 sqrt(Saa (1 - r^2) / n). That is computed here
+    for every pair at once from one Gram matrix of the centred columns, less
+    a bound on the rounding in the Gram matrix, in the means and in forming
+    the residual. A pair is skipped only when even that lower bound is
+    above the tolerance by a factor of two, with 1 - r^2 at least 1e-6 and
+    series_b varying by at least 1e-6 of its size; every other pair is
+    fitted as before. So the flags are the fitted ones. The fits were 0.36
+    of 2.9 s of a 120-ticker screen.
+    """
+    clear = np.zeros(len(pair_list), dtype=bool)
+    n = len(frame)
+    if not pair_list or n < 2 or not frame.columns.is_unique:
+        return clear
+    names = list(dict.fromkeys(t for pair in pair_list for t in pair))
+    if any(t not in frame.columns for t in names):
+        return clear
+    values = frame[names].to_numpy(dtype=float)
+    if values.ndim != 2 or values.shape[1] != len(names):
+        return clear
+    position = {t: i for i, t in enumerate(names)}
+    ia = np.array([position[a] for a, _ in pair_list], dtype=np.intp)
+    ib = np.array([position[b] for _, b in pair_list], dtype=np.intp)
+    finite = np.isfinite(values).all(axis=0)
+    # Sums of squares can overflow on columns near the top of the range;
+    # those pairs fail the finiteness test below and are fitted as before.
+    with np.errstate(all="ignore"):
+        values = np.where(finite, values, 0.0)
+        mean = values.mean(axis=0)
+        centred = values - mean
+        gram = centred.T @ centred
+        var = np.diag(gram)
+        scale = np.max(np.abs(values), axis=0)
+        eps = np.finfo(float).eps
+        gamma = 2.0 * n * eps
+        saa, sbb, sab = var[ia], var[ib], gram[ia, ib]
+        a_scale, b_scale = scale[ia], scale[ib]
+        one_minus_r2 = 1.0 - (sab * sab) / (saa * sbb)
+        slope = sab / sbb
+        intercept = mean[ia] - slope * mean[ib]
+        relative = 8.0 * gamma / one_minus_r2 + 2.0 * gamma
+        off_centre = 4.0 * n * (gamma * (a_scale + np.abs(slope) * b_scale)) ** 2
+        low_rss = saa * one_minus_r2 * (1.0 - relative) - off_centre
+        low_range = 2.0 * np.sqrt(np.maximum(low_rss, 0.0) / n) - 32.0 * eps * (
+            a_scale + np.abs(intercept) + np.abs(slope) * b_scale
+        )
+        clear = (
+            finite[ia]
+            & finite[ib]
+            & (a_scale > 0.0)
+            & (one_minus_r2 >= 1e-6)
+            & (relative < 0.5)
+            & (sbb >= n * (1e-6 * b_scale) ** 2)
+            & np.isfinite(low_range)
+            & (low_range > 2.0 * _DEGENERATE_RTOL * a_scale)
+        )
+    return clear
+
+
 def _degenerate_pairs(
     frame: pd.DataFrame, pair_list: Sequence[Tuple[str, str]]
 ) -> List[bool]:
@@ -826,7 +938,8 @@ def _degenerate_pairs(
     designs: Dict[str, np.ndarray] = {}
     flags: List[bool] = []
     with single_threaded_blas():
-        for a, b in pair_list:
+        clear = _clearly_not_affine(frame, pair_list)
+        for position, (a, b) in enumerate(pair_list):
             a_vals, b_vals = column(a), column(b)
             if a_vals.ndim != 1 or b_vals.shape != a_vals.shape:
                 # Not two plain columns (a duplicated name selects a frame):
@@ -840,6 +953,9 @@ def _degenerate_pairs(
                 constant[b] = _constant_reason(b_vals) is not None
             if constant[b]:
                 flags.append(True)
+                continue
+            if clear[position]:
+                flags.append(False)
                 continue
             if a not in scales:
                 scales[a] = float(np.nanmax(np.abs(a_vals)))

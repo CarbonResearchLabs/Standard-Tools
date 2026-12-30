@@ -58,4 +58,16 @@ SQT_NOINLINE void high_lanes_avx2(const double* growth, std::size_t window, doub
 SQT_NOINLINE void correlation_tile_avx2(const double* d, const double* e, std::size_t rows,
                                         double* c);
 
+// Four of qr::lstsq_nested_rss's factorizations at once, lane l being the
+// design of one series: A is k columns of T rows, A[4 * (c * T + i) + l],
+// b the responses, b[4 * i + l], and v room for two reflectors, 8 * T. Each
+// lane runs the scalar equilibration and Householder reflections in the
+// scalar order, so its R and reflected response are the scalar ones, and
+// the caller reads the rank and RSS off them with
+// qr::nested_rss_from_factor. Returns false, leaving A and b part-way, as
+// soon as a lane reaches a reflection the scalar code would skip (a zero
+// column below the diagonal, or a zero or NaN norm): the caller then
+// rebuilds each lane's design and factors it with the scalar code.
+SQT_NOINLINE bool nested_rss_quad_avx2(double* A, double* b, int T, int k, double* v);
+
 }  // namespace sqt
