@@ -1325,6 +1325,9 @@ def _preprocess(
     feature_ids: List[str],
     train_features: "pd.DataFrame | None" = None,
     test_features: "pd.DataFrame | None" = None,
+    *,
+    train_ctx: "FoldContext | None" = None,
+    test_ctx: "FoldContext | None" = None,
 ) -> "tuple[pd.DataFrame, pd.DataFrame]":
     """
     Transform the feature columns for one fold.
@@ -1366,8 +1369,10 @@ def _preprocess(
         model_spec.preprocessing.resolved_steps,
         train_features,
         test_features,
-        FoldContext.from_frame(train_frame),
-        FoldContext.from_frame(test_frame),
+        # The outer folds hand in their rows' contexts, cut from the
+        # panel's; anything else reads them off its frames.
+        train_ctx if train_ctx is not None else FoldContext.from_frame(train_frame),
+        test_ctx if test_ctx is not None else FoldContext.from_frame(test_frame),
     )
     return train_X, test_X
 
@@ -2309,6 +2314,7 @@ def run_experiment(
         budget_asked=budget_asked,
         budget=budget,
         early_stopping_notes=early_stopping_notes,
+        row_index=folds.row_index,
     )
     final_estimator = refit.estimator
     full_state, full_stats = refit.preprocessing_state, refit.preprocessing_stats

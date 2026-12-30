@@ -350,6 +350,14 @@ def feature_predictive_stats(
     """
     _named_once(panel, feature_ids, "feature_predictive_stats")
     dates = panel["date"].to_numpy()
+    # Factorized once for every feature's two ICs rather than inside each
+    # of them. Sorted codes factorize to themselves, so every per-date IC is
+    # the number it was; only the series' index becomes the code, and the
+    # summary reads none of it. A missing date keeps the dates themselves,
+    # whose -1 code cross_sectional_ic refuses as it always did.
+    codes = pd.factorize(dates, sort=True)[0]
+    if not (codes < 0).any():
+        dates = codes
     target = panel["target"].to_numpy(dtype=float)
     out: Dict[str, Dict[str, float]] = {}
 
@@ -367,6 +375,49 @@ def feature_predictive_stats(
         stats.update(_quantile_shape(panel, feature, n_quantiles))
         out[feature] = stats
     return out
+
+
+def _first_ranks_by_date(
+    values: np.ndarray, date_codes: np.ndarray, n_dates: int
+) -> "tuple[np.ndarray, np.ndarray]":
+    """
+    Each row's 1-based rank within its date, ties broken by row order, and
+    the size of that date -- `rank(method="first")` per date.
+
+    Sorted as one (dates x widest date) grid, each date's rows in row order
+    along its line and the short lines padded with +inf at the end: a
+    stable sort along the lines orders each date by value and then by row,
+    as a lexsort on (date, value, row) does, and a pad sorts after every
+    value, an infinite one included, because it comes after it in the line.
+    The lexsort it replaces took 28 ms of a 37 ms `_quantile_shape` at 907
+    dates x 100 entities; the whole call is now 16 ms. A grid more than four times the rows -- one wide date among
+    many narrow ones -- is ranked by the lexsort instead. NaN is not
+    expected: callers drop it first.
+    """
+    n_rows = values.size
+    sizes = np.bincount(date_codes, minlength=n_dates)
+    width = int(sizes.max()) if n_rows else 0
+    if n_dates * width > 4 * n_rows:
+        positions = np.arange(n_rows)
+        order = np.lexsort((positions, values, date_codes))
+        ordered_codes = date_codes[order]
+        starts = np.flatnonzero(np.r_[True, ordered_codes[1:] != ordered_codes[:-1]])
+        run = np.diff(np.r_[starts, n_rows])
+        within = np.empty(n_rows, dtype=np.int64)
+        within[order] = positions - np.repeat(starts, run) + 1
+        return within, sizes[date_codes]
+    by_date = np.argsort(date_codes, kind="stable")
+    starts = np.cumsum(sizes) - sizes
+    slot = np.empty(n_rows, dtype=np.int64)
+    slot[by_date] = np.arange(n_rows) - np.repeat(starts, sizes)
+    grid = np.full((n_dates, width), np.inf)
+    grid[date_codes, slot] = values
+    order = np.argsort(grid, axis=1, kind="stable")
+    ranks = np.empty((n_dates, width), dtype=np.int64)
+    np.put_along_axis(
+        ranks, order, np.broadcast_to(np.arange(1, width + 1), (n_dates, width)), axis=1
+    )
+    return ranks[date_codes, slot], sizes[date_codes]
 
 
 def _quantile_shape(
@@ -389,33 +440,20 @@ def _quantile_shape(
     # Done as one segmented sort rather than `groupby(...).transform(fn)`
     # with a Python callable, which pandas invokes once per date and which
     # measured at 78 s of a 96 s `feature_predictive_stats` call over 40
-    # features. `np.lexsort` is stable and the row position is the last
-    # key, which is exactly `rank(method="first")`: ties break by order of
-    # appearance.
+    # features. The rank is `rank(method="first")`: ties break by order of
+    # appearance within the date.
     values = frame[feature].to_numpy(dtype=float)
-    date_codes = pd.factorize(frame["date"], sort=False)[0]
-    n_rows = values.size
-    positions = np.arange(n_rows)
-    order = np.lexsort((positions, values, date_codes))
-    ordered_codes = date_codes[order]
-
-    starts = np.flatnonzero(np.r_[True, ordered_codes[1:] != ordered_codes[:-1]])
-    sizes = np.diff(np.r_[starts, n_rows])
-    per_row_size = np.repeat(sizes, sizes)
-    # 1-based rank within the date, in the sorted layout.
-    within = positions - np.repeat(starts, sizes) + 1
+    date_codes, date_index = pd.factorize(frame["date"], sort=True)
+    within, per_row_size = _first_ranks_by_date(values, date_codes, len(date_index))
 
     with np.errstate(invalid="ignore"):
-        ordered_buckets = np.clip(
+        buckets = np.clip(
             np.ceil(within * n_quantiles / per_row_size), 1, n_quantiles
         ).astype(float)
     # A date with fewer entities than buckets cannot be cut into them.
-    ordered_buckets[per_row_size < n_quantiles] = np.nan
-
-    buckets = np.empty(n_rows, dtype=float)
-    buckets[order] = ordered_buckets
-    frame = frame.assign(_bucket=buckets).dropna(subset=["_bucket"])
-    if frame.empty:
+    buckets[per_row_size < n_quantiles] = np.nan
+    kept = ~np.isnan(buckets)
+    if not kept.any():
         return {
             "quantile_spread": float("nan"),
             "monotonicity": float("nan"),
@@ -425,8 +463,20 @@ def _quantile_shape(
     # Mean target per bucket per date, then averaged over dates — not a
     # single pooled mean per bucket. Pooling would weight dates by how many
     # entities they happened to carry.
-    per_date = frame.groupby(["date", "_bucket"])["target"].mean()
-    bucket_means = per_date.groupby("_bucket").mean().sort_index()
+    #
+    # Keyed on integers: the date's sorted code and the bucket, in one
+    # number that sorts as the (date, bucket) pair does. Each group holds
+    # the same rows in the same order as a groupby on the date column and
+    # the bucket, so every mean is the same number, without hashing the
+    # dates a second time.
+    stride = int(n_quantiles) + 1
+    key = date_codes[kept].astype(np.int64) * stride + buckets[kept].astype(np.int64)
+    target = frame["target"]
+    per_date = (target if kept.all() else target[kept]).groupby(key).mean()
+    bucket_of_group = (per_date.index.to_numpy() % stride).astype(float)
+    bucket_means = (
+        pd.Series(per_date.to_numpy()).groupby(bucket_of_group).mean().sort_index()
+    )
     if len(bucket_means) < 2:
         return {
             "quantile_spread": float("nan"),

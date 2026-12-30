@@ -163,6 +163,16 @@ class FoldExecutor:
         self.is_cpcv = is_cpcv
         # Shared with the refit, which appends its own fits' notes.
         self.early_stopping_notes = early_stopping_notes
+        # Every row's date, entity and label end, converted once for the
+        # run. A fold's rows are a boolean mask of the panel's, so the
+        # mask applied to these is exactly what converting the fold's own
+        # columns gives -- which the fold did three times over, and for a
+        # string entity column that made a Python object per row each time.
+        # None without an entity column: the fold then converts its own
+        # frame, and refuses it there as it always did.
+        self.row_index: "SampleIndex | None" = None
+        if "entity" in panel.columns:
+            self.row_index = SampleIndex.from_frame(panel)
         self.fold_metrics: List[Dict[str, float]] = []
         self.fold_importance: List[Any] = []
         self.fold_permutation: List[Any] = []
@@ -468,6 +478,8 @@ class FoldExecutor:
         # From the cache when a run over the same dataset and fold has
         # fitted this pipeline already -- exactly, for a column-wise
         # pipeline, even when that run had more features than this one.
+        row_index = self.row_index
+        train_index = None if row_index is None else row_index.take(train_mask)
         cached = cache.lookup(fold.preprocessing_hash, feature_ids)
         if cached is None:
             train_X, test_X = _engine._preprocess(
@@ -484,6 +496,10 @@ class FoldExecutor:
                     feature_matrix[test_mask],
                     index=test_df.index,
                     columns=feature_ids,
+                ),
+                train_ctx=None if train_index is None else train_index.context(),
+                test_ctx=(
+                    None if row_index is None else row_index.take(test_mask).context()
                 ),
             )
             cache.store(
@@ -502,7 +518,8 @@ class FoldExecutor:
         # What each training row IS -- its date, entity and label end --
         # beside what it contains. The weights, the adapter and the
         # conformal calibration are defined on this, not on the frame.
-        train_index = SampleIndex.from_frame(train_df)
+        if train_index is None:
+            train_index = SampleIndex.from_frame(train_df)
         sample_weight = _engine._fold_sample_weights(model_spec, train_index)
         fold_columns = list(train_X.columns)
         if self.model_columns is None:

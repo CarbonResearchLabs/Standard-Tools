@@ -114,21 +114,32 @@ def _extract(
     feature_id: str,
     field: Optional[str],
     indicator_frame: pd.DataFrame,
-    symbol: str,
-    close: pd.Series,
-) -> pd.Series:
-    """One entity's column out of a panel result, plus any transform."""
+    close: pd.DataFrame,
+) -> Tuple[pd.DataFrame, bool]:
+    """
+    Every entity's column out of a panel result, plus any transform, as one
+    frame with a column per entity -- and whether a column keeps the name
+    the per-entity lookup gave it.
+
+    The transforms are elementwise, so applying them to the whole frame
+    gives each entity the values it got one Series at a time; what that
+    loop paid was the pandas overhead of half a dozen operations per entity
+    per feature, which measured at four fifths of the panel path.
+    """
     if feature_id == "risk.atr_pct":
-        return atr_pct_from_atr(indicator_frame[symbol], close)
+        return atr_pct_from_atr(indicator_frame, close), False
     if feature_id == "risk.bollinger_pct_b":
-        return pct_b_from_bands(
-            close,
-            indicator_frame[(symbol, "BB_Upper")],
-            indicator_frame[(symbol, "BB_Lower")],
+        return (
+            pct_b_from_bands(
+                close,
+                indicator_frame.xs("BB_Upper", axis=1, level=1),
+                indicator_frame.xs("BB_Lower", axis=1, level=1),
+            ),
+            False,
         )
     if field is None:
-        return indicator_frame[symbol]
-    return indicator_frame[(symbol, field)]
+        return indicator_frame, True
+    return indicator_frame.xs(field, axis=1, level=1), True
 
 
 def _batch(requests: List[Tuple[str, str, Dict[str, Any], Optional[str]]]):
@@ -161,6 +172,9 @@ def _serve_group(
     """Every batch of requests for one group of identically indexed
     entities: {output_name: {symbol: Series}}."""
     out: Dict[str, Dict[str, pd.Series]] = {}
+    # Every member shares one bar index, so their closes form one frame
+    # with a column per entity, in the order the panel stacks them.
+    close = pd.DataFrame({symbol: entity["Close"] for symbol, entity in group.items()})
     for batch in batches:
         kwargs: Dict[str, Any] = {}
         for _, _, batch_kwargs, _ in batch:
@@ -168,16 +182,22 @@ def _serve_group(
         indicators = [indicator for _, indicator, _, _ in batch]
         panel = technical_indicators_panel(group, indicators=indicators, **kwargs)
         for output_name, indicator, _, field in batch:
-            frame = panel[indicator]
+            wide, named = _extract(
+                feature_ids[output_name], field, panel[indicator], close
+            )
+            values = wide.to_numpy()
             out[output_name] = {
-                symbol: _extract(
-                    feature_ids[output_name],
-                    field,
-                    frame,
-                    symbol,
-                    entity["Close"],
+                symbol: pd.Series(
+                    values[:, position],
+                    index=wide.index,
+                    name=(
+                        (symbol if field is None else (symbol, field))
+                        if named
+                        else None
+                    ),
+                    copy=True,
                 )
-                for symbol, entity in group.items()
+                for position, symbol in enumerate(wide.columns)
             }
     return out
 

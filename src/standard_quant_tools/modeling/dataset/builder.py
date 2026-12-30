@@ -218,6 +218,13 @@ def _check_entity_output(
     # What is NOT safe is an index carrying labels the entity does not
     # have: those either silently introduce rows or, worse, indicate the
     # feature computed against the wrong entity entirely.
+    #
+    # Nearly every feature returns its entity's own bar index, and for that
+    # index there is nothing to subtract: comparing it is a pass over the
+    # dates, where the set difference sorted and hashed both of them, once
+    # per feature per entity.
+    if result.index.equals(ohlcv.index):
+        return result
     extra = result.index.difference(ohlcv.index)
     if len(extra) > 0:
         raise ValidationError(

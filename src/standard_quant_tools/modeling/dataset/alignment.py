@@ -15,6 +15,7 @@ silently receiving un-dropped rows.
 
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
 
@@ -122,6 +123,18 @@ def _stack(
     extra_label_ends: Optional[Dict[str, Dict[str, pd.Series]]] = None,
 ) -> pd.DataFrame:
     """The long frame, before any row is dropped."""
+    added: List[Tuple[str, Dict[str, pd.Series]]] = []
+    if target_by_entity is not None:
+        added.append(("target", target_by_entity))
+    if label_end_by_entity is not None:
+        added.append((LABEL_END_COL, label_end_by_entity))
+    for name, by_entity in (extra_targets or {}).items():
+        added.append((f"target__{name}", by_entity))
+    for name, by_entity in (extra_label_ends or {}).items():
+        added.append((f"label_end_date__{name}", by_entity))
+    stacked = _stack_columns(per_entity_features, added)
+    if stacked is not None:
+        return stacked
     frames = []
     for entity, feat_df in per_entity_features.items():
         frame = feat_df.copy()
@@ -137,6 +150,103 @@ def _stack(
         frame["date"] = frame.index
         frames.append(frame.reset_index(drop=True))
     return pd.concat(frames, ignore_index=True)
+
+
+def _numpy_dtype(dtype: Any) -> bool:
+    return isinstance(dtype, np.dtype) and dtype.kind != "O"
+
+
+def _stack_columns(
+    per_entity_features: Dict[str, pd.DataFrame],
+    added: List[Tuple[str, Dict[str, pd.Series]]],
+) -> Optional[pd.DataFrame]:
+    """
+    `_stack`'s frame built column by column, or None when it cannot be.
+
+    The loop copies every entity's frame, inserts five or more columns into
+    it one at a time and concatenates the copies. Each insert rebuilds the
+    frame's column index, and at 330 entities that was most of the cost of
+    stacking. When every entity carries the same columns in the same numpy
+    dtypes, the concatenation is a plain join of each column's values, so
+    the frame is assembled once from those. Anything else -- a column whose
+    dtype differs between entities, an extension dtype, an added column
+    whose name a feature already uses, a non-string entity, a zoned index --
+    goes through the loop, which decides those cases the way it always has.
+    """
+    if not per_entity_features:
+        return None
+    entities = list(per_entity_features)
+    if not all(isinstance(entity, str) for entity in entities):
+        return None
+    first = per_entity_features[entities[0]]
+    columns = first.columns
+    names = [name for name, _ in added] + ["entity", "date"]
+    if not columns.is_unique or len(set(names)) != len(names):
+        return None
+    if any(name in columns for name in names):
+        return None
+    dtypes = list(first.dtypes)
+    index_dtype = first.index.dtype
+    if not all(_numpy_dtype(d) for d in dtypes) or not _numpy_dtype(index_dtype):
+        return None
+
+    uniform = len(set(dtypes)) == 1
+    blocks: List[np.ndarray] = []
+    feature_parts: List[List[np.ndarray]] = [[] for _ in columns]
+    added_parts: List[List[np.ndarray]] = [[] for _ in added]
+    added_dtypes: List[Any] = [None] * len(added)
+    date_parts: List[np.ndarray] = []
+    lengths: List[int] = []
+    for entity in entities:
+        frame = per_entity_features[entity]
+        if (
+            not frame.columns.equals(columns)
+            or list(frame.dtypes) != dtypes
+            or frame.index.dtype != index_dtype
+        ):
+            return None
+        if uniform:
+            # One dtype: the whole block in one copy rather than a column
+            # lookup per feature.
+            blocks.append(frame.to_numpy())
+        else:
+            for parts, column in zip(feature_parts, range(len(columns))):
+                parts.append(frame.iloc[:, column].to_numpy())
+        for position, (_, by_entity) in enumerate(added):
+            series = by_entity[entity]
+            if not isinstance(series, pd.Series):
+                return None
+            # What `frame[name] = series` stores: the series aligned to the
+            # frame's rows.
+            if not series.index.equals(frame.index):
+                series = series.reindex(frame.index)
+            if added_dtypes[position] is None:
+                added_dtypes[position] = series.dtype
+            if series.dtype != added_dtypes[position] or not _numpy_dtype(series.dtype):
+                return None
+            added_parts[position].append(series.to_numpy())
+        date_parts.append(frame.index.to_numpy())
+        lengths.append(len(frame))
+
+    if uniform:
+        block = np.concatenate(blocks)
+        data: Dict[str, Any] = {
+            column: block[:, position] for position, column in enumerate(columns)
+        }
+    else:
+        data = {
+            column: np.concatenate(parts)
+            for column, parts in zip(columns, feature_parts)
+        }
+    for (name, _), parts in zip(added, added_parts):
+        data[name] = np.concatenate(parts)
+    # The dtype `frame["entity"] = entity` gives a string scalar.
+    entity_dtype = pd.Series([entities[0]]).dtype
+    data["entity"] = pd.array(
+        np.repeat(np.array(entities, dtype=object), lengths), dtype=entity_dtype
+    )
+    data["date"] = np.concatenate(date_parts)
+    return pd.DataFrame(data, columns=[*columns, *names])
 
 
 def stack_long(

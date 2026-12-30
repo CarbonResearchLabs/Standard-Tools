@@ -58,8 +58,15 @@ def refit_deployed(
     budget_asked: Any,
     budget: Any,
     early_stopping_notes: Any,
+    row_index: Optional[SampleIndex] = None,
 ) -> Refit:
-    """Fit the deployed estimator on the whole panel, as the folds fit theirs."""
+    """
+    Fit the deployed estimator on the whole panel, as the folds fit theirs.
+
+    `row_index` is the panel's own `SampleIndex` when the caller has it
+    already -- the folds convert it once for the run -- and is read off the
+    panel otherwise.
+    """
     full_features = panel[feature_ids]
     # The same pipeline the folds ran, fitted once on the whole panel. Its
     # state is what gets persisted and what scoring applies; the legacy
@@ -68,7 +75,7 @@ def refit_deployed(
     full_state, full_X = fit_pipeline(
         model_spec.preprocessing.resolved_steps,
         full_features,
-        FoldContext.from_frame(panel),
+        FoldContext.from_frame(panel) if row_index is None else row_index.context(),
     )
     full_stats = legacy_stats(full_state)
     if model_columns is not None and list(full_X.columns) != model_columns:
@@ -126,7 +133,7 @@ def refit_deployed(
     # `_fold_sample_weights` needs only `date`, `entity` and optionally the
     # label-end column, all of which the full panel carries, so this is the
     # same function the folds call rather than a second weighting path.
-    full_index = SampleIndex.from_frame(panel)
+    full_index = SampleIndex.from_frame(panel) if row_index is None else row_index
     full_weights = _engine._fold_sample_weights(model_spec, full_index)
     full_arrays = _engine.with_auxiliary(
         model_spec,

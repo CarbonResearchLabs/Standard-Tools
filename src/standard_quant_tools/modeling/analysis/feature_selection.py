@@ -881,6 +881,39 @@ def summarize_feature_set(
     read the rows whose labels end inside it. 0, the default, reads the
     window as it was, to the bit.
     """
+    return _summarize_feature_set(
+        panel,
+        feature_ids,
+        cluster_threshold=cluster_threshold,
+        selection_end=selection_end,
+        holdout_fraction=holdout_fraction,
+        caller=caller,
+        embargo_dates=embargo_dates,
+    )
+
+
+def _summarize_feature_set(
+    panel: pd.DataFrame,
+    feature_ids: Sequence[str],
+    *,
+    cluster_threshold: float,
+    selection_end: Any,
+    holdout_fraction: float,
+    caller: str,
+    embargo_dates: int,
+    predictive: Optional[Dict[str, Dict[str, float]]] = None,
+    holdout_predictive: Optional[Dict[str, Dict[str, float]]] = None,
+) -> Dict[str, Any]:
+    """
+    `summarize_feature_set`, reading each feature's statistics from
+    `predictive` (selection rows) and `holdout_predictive` (holdout rows)
+    when the caller has already computed them on the same split.
+
+    Each feature's statistics are computed on its own column, so a
+    statistic computed among more features is the same number; that is
+    what lets `compare_feature_sets` measure every feature once for its
+    table and both summaries rather than once for each.
+    """
     feature_ids = list(feature_ids)
     _named_once(panel, feature_ids, caller)
     if int(embargo_dates) < 0:
@@ -896,7 +929,8 @@ def summarize_feature_set(
     holdout_window = split["holdout_window"]
     embargoed = split["embargoed"]
 
-    predictive = feature_predictive_stats(selection_panel, feature_ids)
+    if predictive is None:
+        predictive = feature_predictive_stats(selection_panel, feature_ids)
     redundancy = redundancy_report(
         selection_panel, feature_ids, cluster_threshold=cluster_threshold
     )
@@ -907,7 +941,11 @@ def summarize_feature_set(
     holdout_mean: Optional[float] = None
     holdout_max: Optional[float] = None
     if cutoff is not None and feature_ids:
-        holdout_stats = feature_predictive_stats(holdout_panel, feature_ids)
+        holdout_stats = (
+            holdout_predictive
+            if holdout_predictive is not None
+            else feature_predictive_stats(holdout_panel, feature_ids)
+        )
         held = np.array(
             [_abs_rank_ic(holdout_stats, f) for f in feature_ids], dtype=float
         )
@@ -998,24 +1036,27 @@ def compare_feature_sets(
         panel, dates, cutoff, int(embargo_dates), "compare_feature_sets"
     )
     predictive = feature_predictive_stats(split["selection"], everything)
-
-    left_summary = summarize_feature_set(
-        panel,
-        left,
-        cluster_threshold=cluster_threshold,
-        selection_end=selection_end,
-        holdout_fraction=holdout_fraction,
-        caller="compare_feature_sets",
-        embargo_dates=embargo_dates,
+    # Both summaries read the rows this split holds, so every feature is
+    # measured once, here, rather than again by each side it is on.
+    holdout_predictive = (
+        feature_predictive_stats(split["holdout"], everything)
+        if cutoff is not None
+        else None
     )
-    right_summary = summarize_feature_set(
-        panel,
-        right,
-        cluster_threshold=cluster_threshold,
-        selection_end=selection_end,
-        holdout_fraction=holdout_fraction,
-        caller="compare_feature_sets",
-        embargo_dates=embargo_dates,
+
+    left_summary, right_summary = (
+        _summarize_feature_set(
+            panel,
+            side,
+            cluster_threshold=cluster_threshold,
+            selection_end=selection_end,
+            holdout_fraction=holdout_fraction,
+            caller="compare_feature_sets",
+            embargo_dates=embargo_dates,
+            predictive=predictive,
+            holdout_predictive=holdout_predictive,
+        )
+        for side in (left, right)
     )
 
     warnings: List[str] = []
