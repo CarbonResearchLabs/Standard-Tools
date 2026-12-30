@@ -157,19 +157,14 @@ def _canonical_column(values: Any) -> Tuple[str, List[bytes]]:
     if pdt.is_float_dtype(dtype):
         width = np.dtype(getattr(dtype, "numpy_dtype", dtype)).itemsize
         bits = 32 if width == 4 else 64
-        data = np.array(
-            values.to_numpy(dtype=f"float{bits}", na_value=np.nan),
-            dtype=f"<f{bits // 8}",
-        )
+        raw = values.to_numpy(dtype=f"float{bits}", na_value=np.nan)
+        if bits == 64:
+            return "float64", _float64_chunks(raw)
+        data = np.array(raw, dtype="<f4")
         missing = np.isnan(data)
         if missing.any():
-            # One positive quiet NaN, whatever sign or payload was stored.
-            # Written as bits: the sign of `np.nan` itself is not promised.
-            if bits == 64:
-                data.view("<u8")[missing] = 0x7FF8000000000000
-            else:
-                data.view("<u4")[missing] = 0x7FC00000
-        return f"float{bits}", [data.tobytes()]
+            data.view("<u4")[missing] = 0x7FC00000
+        return "float32", [data.tobytes()]
     if _is_text(values):
         codes, uniques = pd.factorize(values, use_na_sentinel=True)
         return "string", _labelled([str(u) for u in uniques], codes)
@@ -182,6 +177,20 @@ def _canonical_column(values: Any) -> Tuple[str, List[bytes]]:
     )
     kind = "object" if dtype == object else f"other<{dtype}>"
     return kind, _labelled([str(u) for u in uniques], codes)
+
+
+def _float64_chunks(values: Any) -> List[bytes]:
+    """`_canonical_column`'s float64 bytes for a float64 numpy array: a
+    little-endian copy with every NaN set to the one positive quiet NaN,
+    whatever sign or payload was stored. Written as bits: the sign of
+    `np.nan` itself is not promised."""
+    import numpy as np
+
+    data = np.array(values, dtype="<f8")
+    missing = np.isnan(data)
+    if missing.any():
+        data.view("<u8")[missing] = 0x7FF8000000000000
+    return [data.tobytes()]
 
 
 def _column_digest(chunks: List[bytes]) -> bytes:
@@ -230,6 +239,8 @@ def canonical_frame_hash(df: Any) -> str:
     import numpy as np
     import pandas as pd
 
+    naive_ns = np.dtype("datetime64[ns]")
+    float64 = np.dtype("float64")
     rows = int(len(df))
     digests: List[bytes] = []
     header: dict = {"layout": CANONICAL_FRAME_HASH_LAYOUT, "rows": rows}
@@ -247,18 +258,35 @@ def canonical_frame_hash(df: Any) -> str:
     else:
         levels = []
         for position in range(index.nlevels):
-            level = pd.Series(index.get_level_values(position))
-            kind, chunks = _canonical_column(level)
+            if isinstance(index, pd.DatetimeIndex) and index.dtype == naive_ns:
+                # What the datetime branch below makes of it, without
+                # building a Series to get there: a bar index, nearly always.
+                kind = "timestamp[ns]"
+                chunks = [np.ascontiguousarray(index.asi8, dtype="<i8").tobytes()]
+            else:
+                level = pd.Series(index.get_level_values(position))
+                kind, chunks = _canonical_column(level)
             name = index.names[position]
             levels.append([None if name is None else str(name), kind])
             digests.append(_column_digest(chunks))
         header["index"] = levels
 
     columns = []
-    for position, name in enumerate(df.columns):
-        kind, chunks = _canonical_column(df.iloc[:, position])
-        columns.append([str(name), kind])
-        digests.append(_column_digest(chunks))
+    dtypes = list(df.dtypes) if len(df.columns) else []
+    if dtypes and all(
+        isinstance(dtype, np.dtype) and dtype == float64 for dtype in dtypes
+    ):
+        # Every column float64: one array for the frame, read by position,
+        # instead of a Series per column. The bytes are the float branch's.
+        block = df.to_numpy()
+        for position, name in enumerate(df.columns):
+            columns.append([str(name), "float64"])
+            digests.append(_column_digest(_float64_chunks(block[:, position])))
+    else:
+        for position, name in enumerate(df.columns):
+            kind, chunks = _canonical_column(df.iloc[:, position])
+            columns.append([str(name), kind])
+            digests.append(_column_digest(chunks))
     header["columns"] = columns
 
     encoded = json.dumps(header, sort_keys=True, ensure_ascii=False).encode(
