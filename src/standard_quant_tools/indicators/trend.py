@@ -37,12 +37,43 @@ except ImportError:
 # ──────────────────────────────────────────────
 
 
+# The arithmetic of the pandas indicators, on a Series or on a frame with
+# one column per ticker. Rolling and exponential windows run column by
+# column, so `indicators.panel` calls these on a whole universe and gets the
+# wrapper's number for every ticker.
+
+
+def sma_values(values: Any, period: int) -> Any:
+    """`sma` without its checks."""
+    return values.rolling(window=period).mean()
+
+
+def ema_values(values: Any, period: int) -> Any:
+    """`ema` without its checks."""
+    return values.ewm(span=period, adjust=False).mean()
+
+
+def macd_values(close: Any, fast: int, slow: int, signal: int) -> tuple:
+    """`macd`'s MACD and signal lines without its checks. `macd` itself
+    passes the MACD line through `ema`, which refuses one that overflowed."""
+    macd_line = ema_values(close, fast) - ema_values(close, slow)
+    return macd_line, ema_values(macd_line, signal)
+
+
+def williams_r_values(high: Any, low: Any, close: Any, period: int) -> Any:
+    """`williams_r` without its checks or its name."""
+    highest_high = high.rolling(window=period).max()
+    lowest_low = low.rolling(window=period).min()
+    price_range = highest_high - lowest_low
+    return -100.0 * (highest_high - close) / price_range.where(price_range > 0)
+
+
 @validate_series()
 def sma(series: pd.Series, period: int = 14) -> pd.Series:
     """Simple Moving Average."""
     if period <= 0:
         raise ValidationError(f"period must be > 0, got {period}")
-    return series.rolling(window=period).mean()
+    return sma_values(series, period)
 
 
 @validate_series()
@@ -50,7 +81,7 @@ def ema(series: pd.Series, period: int = 14) -> pd.Series:
     """Exponential Moving Average."""
     if period <= 0:
         raise ValidationError(f"period must be > 0, got {period}")
-    return series.ewm(span=period, adjust=False).mean()
+    return ema_values(series, period)
 
 
 @validate_series()
@@ -461,8 +492,4 @@ def williams_r(
             "williams_r: high/low/close must all be the same length, got "
             f"{len(high)}/{len(low)}/{len(close)}"
         )
-    highest_high = high.rolling(window=period).max()
-    lowest_low = low.rolling(window=period).min()
-    price_range = highest_high - lowest_low
-    wr = -100.0 * (highest_high - close) / price_range.where(price_range > 0)
-    return wr.rename("Williams_R")
+    return williams_r_values(high, low, close, period).rename("Williams_R")

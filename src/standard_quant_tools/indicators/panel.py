@@ -23,12 +23,15 @@ bit-identical to looping the per-ticker call. Verified in
 tests/cpp_bindings/test_cpp_panel_indicators.py.
 
 The kernel carries five of the fourteen indicators this module serves. The
-other nine loop the per-ticker wrappers row by row, which is slower and is
-the SAME NUMBER -- the wrapper is the definition, and the panel column is
-its answer on those bars. So the shape of the API does not depend on which
-indicator a caller asks for, and an indicator only the loop serves is still
-obtainable as a HISTORY across a whole universe, which before the CHANGELOG
-entry of 2026-09-22 it was not, at any universe size.
+other nine are the per-ticker wrappers' own arithmetic -- their `*_values`
+steps, or the Parabolic SAR kernel row by row -- applied to the whole
+universe after the first ticker has gone through the wrapper itself. It is
+the SAME NUMBER: the wrapper is the definition, its pandas windows run
+column by column, and the panel column is its answer on those bars. So the
+shape of the API does not depend on which indicator a caller asks for, and
+an indicator the kernel does not carry is still obtainable as a HISTORY
+across a whole universe, which before the CHANGELOG entry of 2026-09-22 it
+was not, at any universe size.
 """
 
 from __future__ import annotations
@@ -86,8 +89,8 @@ _PANEL_SHAPES: Dict[str, Optional[List[str]]] = {
     "mfi": None,
 }
 
-#: The five the C++ kernel computes in one call. Everything else is looped
-#: over the per-ticker wrappers, which is the same arithmetic at a lower
+#: The five the C++ kernel computes in one call. Everything else is the
+#: per-ticker wrappers' arithmetic, which is the same number at a lower
 #: speed rather than a second implementation of it.
 _NATIVE_INDICATORS = frozenset(
     {"rsi", "atr", "adx", "bollinger_bands", "stochastic_oscillator"}
@@ -251,9 +254,10 @@ def technical_indicators_panel(
             either backend (see `indicators/_missing.py`).
 
     Five of these run in the native kernel over the whole matrix; the rest
-    loop the per-ticker wrappers, which is the same arithmetic and the same
-    values at a lower speed. Which path served an indicator is not
-    observable in its output, and that is the point.
+    are the per-ticker wrappers' arithmetic over the whole universe, which
+    is the same arithmetic and the same values at a lower speed. Which path
+    served an indicator is not observable in its output, and that is the
+    point.
     """
     unknown = sorted(set(indicators) - set(_PANEL_SHAPES))
     if unknown:
@@ -375,21 +379,26 @@ def technical_indicators_panel(
             )
         )
 
+    # Every array in `raw` was allocated by this call and is not used again,
+    # so each frame takes ownership of one instead of copying it. A frame
+    # stores a column-major (bars, columns) array as is, which is the
+    # transpose of the (ticker, bar) layout these arrays already have.
     out: Dict[str, pd.DataFrame] = {}
     for name, arr in raw.items():
         fields = _PANEL_SHAPES[name]
         if fields is None:
-            out[name] = pd.DataFrame(arr.T, index=index, columns=tickers)
+            out[name] = pd.DataFrame(arr.T, index=index, columns=tickers, copy=False)
         else:
             cols = pd.MultiIndex.from_product(
                 [tickers, fields], names=["ticker", "field"]
             )
-            # (ticker, bar, field) -> (bar, ticker, field) -> (bar, ticker*field),
+            # (ticker, bar, field) -> (ticker, field, bar) -> (ticker*field, bar),
             # which is ticker-major and so matches from_product's column order.
+            columns_by_bar = np.ascontiguousarray(arr.transpose(0, 2, 1)).reshape(
+                -1, len(index)
+            )
             out[name] = pd.DataFrame(
-                arr.transpose(1, 0, 2).reshape(len(index), -1),
-                index=index,
-                columns=cols,
+                columns_by_bar.T, index=index, columns=cols, copy=False
             )
     return out
 
@@ -409,8 +418,10 @@ def _panel_fallback(
 ) -> Dict[str, np.ndarray]:
     """Pure-pandas panel, for when the extension is not built.
 
-    Loops the existing per-ticker wrappers -- the point of the module is the
-    API shape, which should not disappear just because the fast path did.
+    The per-ticker wrappers' answer -- the point of the module is the API
+    shape, which should not disappear just because the fast path did. The
+    first ticker goes through the wrappers and the rest through the same
+    Numba recursions and pandas windows, a row or a frame at a time.
 
     A NaN bar reaches the wrappers and is read as a gap there, exactly as
     the kernel reads it: the Wilder recursions skip it, the windowed
@@ -437,7 +448,21 @@ def _panel_fallback(
     if "stochastic_oscillator" in wanted:
         acc["stochastic_oscillator"] = np.empty((n_t, n_b, 2))
 
-    for i in range(n_t):
+    # As in `_panel_looped`: the first row validates through the wrappers
+    # and the rest are computed column-wise, unless a row would be refused.
+    # That is done only when the wrappers themselves have no extension,
+    # since the column-wise steps are their pandas and Numba fallbacks.
+    from standard_quant_tools.indicators import momentum, trend, volatility
+
+    vectorize = (
+        n_t > 1
+        and not any(
+            module.HAS_CPP and module._cpp_core is not None
+            for module in (momentum, trend, volatility)
+        )
+        and not _any_empty_history(wanted, high, low, close, None)
+    )
+    for i in range(1 if vectorize else n_t):
         h = pd.Series(high[i])
         low_s = pd.Series(low[i])
         c = pd.Series(close[i])
@@ -463,6 +488,38 @@ def _panel_fallback(
             acc["stochastic_oscillator"][i] = _stoch(
                 h, low_s, c, stoch_k_period, stoch_d_period
             ).to_numpy()
+    if not vectorize:
+        return acc
+
+    high, low, close = high[1:], low[1:], close[1:]
+    for i in range(close.shape[0]):
+        if "rsi" in wanted:
+            acc["rsi"][i + 1] = momentum._rsi_numba(close[i], rsi_period)
+        if "atr" in wanted:
+            acc["atr"][i + 1] = volatility._wilder_atr_kernel(
+                high[i], low[i], close[i], atr_period
+            )
+        if "adx" in wanted:
+            acc["adx"][i + 1] = trend._adx_numba(high[i], low[i], close[i], adx_period)
+    c = pd.DataFrame(close.T)
+    if "bollinger_bands" in wanted:
+        bands = acc["bollinger_bands"]
+        for field, band in enumerate(
+            volatility.bollinger_values(c, bollinger_period, bollinger_num_std)
+        ):
+            bands[1:, :, field] = band.to_numpy(np.float64).T
+        collapse_flat_windows(close, bands[1:], bollinger_period)
+    if "stochastic_oscillator" in wanted:
+        k, d = momentum.stochastic_values(
+            pd.DataFrame(high.T),
+            pd.DataFrame(low.T),
+            c,
+            stoch_k_period,
+            stoch_d_period,
+        )
+        out = acc["stochastic_oscillator"]
+        out[1:, :, 0] = k.to_numpy(np.float64).T
+        out[1:, :, 1] = d.to_numpy(np.float64).T
     return acc
 
 
@@ -488,8 +545,9 @@ def _panel_looped(
 ) -> Dict[str, np.ndarray]:
     """The nine indicators the native kernel does not carry.
 
-    Written in `_panel_fallback`'s shape and for the same reason: each row
-    goes through the per-ticker wrapper, so a panel column IS the wrapper's
+    Written in `_panel_fallback`'s shape and for the same reason: the
+    first row goes through the per-ticker wrapper and the rest through the
+    wrapper's own `*_values` steps, so a panel column IS the wrapper's
     answer on those bars rather than a second implementation that has to be
     kept in agreement with it.
 
@@ -519,7 +577,14 @@ def _panel_looped(
             else np.empty((n_t, n_b, len(fields)))
         )
 
-    for i in range(n_t):
+    # The wrappers refuse an all-missing input series. When any row would be
+    # refused, keep the loop so the first error is raised for the same
+    # ticker and indicator as before. Otherwise the first ticker goes
+    # through the wrappers, which raises any parameter error in the same
+    # order, and the remaining rows are computed below with the wrappers'
+    # own steps, whose pandas windows work column by column.
+    vectorize = n_t > 1 and not _any_empty_history(wanted, high, low, close, volume)
+    for i in range(1 if vectorize else n_t):
         h = pd.Series(high[i])
         low_s = pd.Series(low[i])
         c = pd.Series(close[i])
@@ -548,4 +613,140 @@ def _panel_looped(
             acc["vwap"][i] = _vwap(h, low_s, c, v, vwap_period).to_numpy()
         if "mfi" in wanted:
             acc["mfi"][i] = _mfi(h, low_s, c, v, mfi_period).to_numpy()
+    if vectorize:
+        _looped_columnwise(
+            acc,
+            high[1:],
+            low[1:],
+            close[1:],
+            None if volume is None else volume[1:],
+            macd_fast=macd_fast,
+            macd_slow=macd_slow,
+            macd_signal=macd_signal,
+            sma_period=sma_period,
+            ema_period=ema_period,
+            williams_period=williams_period,
+            vwap_period=vwap_period,
+            mfi_period=mfi_period,
+            sar_af_start=sar_af_start,
+            sar_af_step=sar_af_step,
+            sar_af_max=sar_af_max,
+            atr_simple_period=atr_simple_period,
+        )
     return acc
+
+
+#: The inputs each indicator's wrapper validates.
+_WRAPPER_INPUTS: Dict[str, tuple] = {
+    "rsi": ("close",),
+    "atr": ("high", "low", "close"),
+    "adx": ("high", "low", "close"),
+    "bollinger_bands": ("close",),
+    "stochastic_oscillator": ("high", "low", "close"),
+    "macd": ("close",),
+    "sma": ("close",),
+    "ema": ("close",),
+    "williams_r": ("high", "low", "close"),
+    "parabolic_sar": ("high", "low"),
+    "atr_simple": ("high", "low", "close"),
+    "obv": ("close", "volume"),
+    "vwap": ("high", "low", "close", "volume"),
+    "mfi": ("high", "low", "close", "volume"),
+}
+
+
+def _any_empty_history(
+    wanted: set,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: Optional[np.ndarray],
+) -> bool:
+    """True if a requested wrapper would refuse some row as all-missing."""
+    arrays = {"high": high, "low": low, "close": close, "volume": volume}
+    needed = {column for name in wanted for column in _WRAPPER_INPUTS[name]}
+    return any(
+        arrays[column] is not None and _has_empty_history(arrays[column])
+        for column in sorted(needed)
+    )
+
+
+def _looped_columnwise(
+    acc: Dict[str, np.ndarray],
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: Optional[np.ndarray],
+    *,
+    macd_fast: int,
+    macd_slow: int,
+    macd_signal: int,
+    sma_period: int,
+    ema_period: int,
+    williams_period: int,
+    vwap_period: Optional[int],
+    mfi_period: int,
+    sar_af_start: float,
+    sar_af_step: float,
+    sar_af_max: float,
+    atr_simple_period: int,
+) -> None:
+    """Fill rows 1: of `acc` with the wrappers' arithmetic, a panel at a time.
+
+    The wrappers' own `*_values` steps, applied to a (bars, tickers) frame.
+    Rolling, exponential and cumulative windows run column by column, so
+    every column is the number the wrapper gives for that ticker.
+    Parameters were already validated on the first row.
+    """
+    from standard_quant_tools.indicators import trend, volatility
+    from standard_quant_tools.indicators import volume as vol
+
+    wanted = acc.keys()
+
+    def frame(values: np.ndarray) -> pd.DataFrame:
+        return pd.DataFrame(values.T)
+
+    def rows(result: pd.DataFrame) -> np.ndarray:
+        return result.to_numpy(dtype=np.float64).T
+
+    c = frame(close)
+    if "macd" in wanted:
+        line, signal = trend.macd_values(c, macd_fast, macd_slow, macd_signal)
+        overflowed = np.flatnonzero(np.isinf(rows(line)).any(axis=1))
+        if overflowed.size:
+            # `macd` refuses a MACD line that overflowed; let it, for the
+            # first such ticker, as the loop would have.
+            first = int(overflowed[0])
+            trend.macd(pd.Series(close[first]), macd_fast, macd_slow, macd_signal)
+        out = acc["macd"]
+        out[1:, :, 0] = rows(line)
+        out[1:, :, 1] = rows(signal)
+        out[1:, :, 2] = rows(line - signal)
+    if "sma" in wanted:
+        acc["sma"][1:] = rows(trend.sma_values(c, sma_period))
+    if "ema" in wanted:
+        acc["ema"][1:] = rows(trend.ema_values(c, ema_period))
+    if "williams_r" in wanted:
+        acc["williams_r"][1:] = rows(
+            trend.williams_r_values(frame(high), frame(low), c, williams_period)
+        )
+    if "parabolic_sar" in wanted:
+        core = trend._cpp_core if trend.HAS_CPP else None
+        kernel = trend._psar_numba if core is None else core.parabolic_sar
+        out = acc["parabolic_sar"]
+        for i in range(close.shape[0]):
+            out[i + 1] = kernel(high[i], low[i], sar_af_start, sar_af_step, sar_af_max)
+    if "atr_simple" in wanted:
+        true_range = frame(volatility.simple_true_range(high, low, close))
+        acc["atr_simple"][1:] = rows(
+            true_range.rolling(window=atr_simple_period).mean()
+        )
+    if volume is None:
+        return
+    h, low_f, v = frame(high), frame(low), frame(volume)
+    if "obv" in wanted:
+        acc["obv"][1:] = rows(vol.obv_values(c, v))
+    if "vwap" in wanted:
+        acc["vwap"][1:] = rows(vol.vwap_values(h, low_f, c, v, vwap_period))
+    if "mfi" in wanted:
+        acc["mfi"][1:] = rows(vol.mfi_values(h, low_f, c, v, mfi_period))

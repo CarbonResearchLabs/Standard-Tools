@@ -1,5 +1,5 @@
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
@@ -8,6 +8,56 @@ from standard_quant_tools.error import ValidationError
 from standard_quant_tools.validation import validate_series
 
 logger = logging.getLogger(__name__)
+
+
+# The arithmetic of the volume indicators, on a Series or on a frame with
+# one column per ticker; cumulative and rolling sums run column by column.
+# `indicators.panel` calls these on a whole universe.
+
+
+def obv_values(close: Any, volume: Any) -> Any:
+    """`obv` without its name."""
+    direction = np.sign(close.diff().fillna(0.0).astype(np.float64))
+    return (direction * volume).cumsum()
+
+
+def vwap_values(
+    high: Any, low: Any, close: Any, volume: Any, period: Optional[int]
+) -> Any:
+    """`vwap` without its checks or its name."""
+    typical_price = (high + low + close) / 3.0
+    tp_vol = typical_price * volume
+    if period is None:
+        return tp_vol.cumsum() / volume.cumsum()
+    return (
+        tp_vol.rolling(window=period, min_periods=period).sum()
+        / volume.rolling(window=period, min_periods=period).sum()
+    )
+
+
+def mfi_values(high: Any, low: Any, close: Any, volume: Any, period: int) -> Any:
+    """`mfi` without its checks or its name."""
+    typical_price = (high + low + close) / 3.0
+    raw_money_flow = typical_price * volume
+
+    tp_diff = typical_price.diff()
+
+    # Positive money flow: bars where typical price rose
+    pos_flow = raw_money_flow.where(tp_diff > 0, 0.0).rolling(period).sum()
+    # Negative money flow: bars where typical price fell (or was flat)
+    neg_flow = raw_money_flow.where(tp_diff <= 0, 0.0).rolling(period).sum()
+
+    # When neg_flow = 0 (all bars up), MFI = 100; when pos_flow = 0, MFI = 0.
+    # When BOTH are 0 there was no money flow at all in the window (e.g. zero
+    # volume), so neither saturation applies and MFI is genuinely undefined —
+    # NaN, not the 0.0 the unconditional second .where() used to overwrite the
+    # first one with.
+    mfr = pos_flow / neg_flow.replace(0.0, np.nan)
+    result = 100.0 - (100.0 / (1.0 + mfr))
+    no_flow = (pos_flow == 0) & (neg_flow == 0)
+    result = result.where(neg_flow != 0, 100.0)
+    result = result.where(pos_flow != 0, 0.0)
+    return result.where(~no_flow, np.nan)
 
 
 @validate_series()
@@ -19,11 +69,7 @@ def obv(close: pd.Series, volume: pd.Series) -> pd.Series:
     Pure numpy — no loops needed.
     """
     logger.debug("[obv] bars=%d", len(close))
-    direction = pd.Series(
-        np.sign(close.diff().fillna(0.0).to_numpy(dtype=np.float64)),
-        index=close.index,
-    )
-    result = (direction * volume).cumsum().rename("OBV")
+    result = obv_values(close, volume).rename("OBV")
     # Guarded: the arguments are computed before logger.debug can see the
     # level.
     if logger.isEnabledFor(logging.DEBUG):
@@ -60,16 +106,7 @@ def vwap(
         )
     mode = f"rolling({period})" if period is not None else "cumulative"
     logger.debug("[vwap] mode=%s  bars=%d", mode, len(close))
-    typical_price = (high + low + close) / 3.0
-    tp_vol = typical_price * volume
-
-    if period is None:
-        result = (tp_vol.cumsum() / volume.cumsum()).rename("VWAP")
-    else:
-        result = (
-            tp_vol.rolling(window=period, min_periods=period).sum()
-            / volume.rolling(window=period, min_periods=period).sum()
-        ).rename("VWAP")
+    result = vwap_values(high, low, close, volume, period).rename("VWAP")
     # Guarded: the dropna is computed before logger.debug can see the level.
     if logger.isEnabledFor(logging.DEBUG):
         valid = result.dropna()
@@ -98,25 +135,4 @@ def mfi(
             "mfi: high/low/close/volume must all be the same length, got "
             f"{len(high)}/{len(low)}/{len(close)}/{len(volume)}"
         )
-    typical_price = (high + low + close) / 3.0
-    raw_money_flow = typical_price * volume
-
-    tp_diff = typical_price.diff()
-
-    # Positive money flow: bars where typical price rose
-    pos_flow = raw_money_flow.where(tp_diff > 0, 0.0).rolling(period).sum()
-    # Negative money flow: bars where typical price fell (or was flat)
-    neg_flow = raw_money_flow.where(tp_diff <= 0, 0.0).rolling(period).sum()
-
-    # When neg_flow = 0 (all bars up), MFI = 100; when pos_flow = 0, MFI = 0.
-    # When BOTH are 0 there was no money flow at all in the window (e.g. zero
-    # volume), so neither saturation applies and MFI is genuinely undefined —
-    # NaN, not the 0.0 the unconditional second .where() used to overwrite the
-    # first one with.
-    mfr = pos_flow / neg_flow.replace(0.0, np.nan)
-    result = 100.0 - (100.0 / (1.0 + mfr))
-    no_flow = (pos_flow == 0) & (neg_flow == 0)
-    result = result.where(neg_flow != 0, 100.0)
-    result = result.where(pos_flow != 0, 0.0)
-    result = result.where(~no_flow, np.nan)
-    return result.rename("MFI")
+    return mfi_values(high, low, close, volume, period).rename("MFI")

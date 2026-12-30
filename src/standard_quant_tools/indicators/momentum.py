@@ -229,27 +229,7 @@ def stochastic_oscillator(
 
     # ── Pandas fallback ───────────────────────────────────────────────────────
     if result is None:
-        lowest_low = low.rolling(window=k_period).min()
-        highest_high = high.rolling(window=k_period).max()
-
-        # A zero-range window (flat prices across the whole lookback) makes
-        # %K a 0/0. Raw pandas yields NaN there while the C++ kernel above
-        # yields 0.0, so the same call returned different values depending
-        # only on whether _sqt_core happened to be built. Match the compiled
-        # kernel's convention so the result is build-independent;
-        # `range_safe` also keeps this from being an unguarded division,
-        # consistent with the degenerate-window handling in
-        # spread_zscore/rolling_beta.
-        price_range = highest_high - lowest_low
-        range_safe = price_range.where(price_range > 0)
-        k = (100 * ((close - lowest_low) / range_safe)).where(
-            price_range.isna() | (price_range > 0), 0.0
-        )
-        # A bar whose close is missing has no %K, even over a clean flat
-        # window, where the line above would have set 0.0 -- the kernel's
-        # rule, so a gap reads the same on both backends.
-        k = k.where(close.notna())
-        d = k.rolling(window=d_period).mean()
+        k, d = stochastic_values(high, low, close, k_period, d_period)
         result = pd.DataFrame({"Stoch_K": k, "Stoch_D": d})
 
     if logger.isEnabledFor(logging.DEBUG):
@@ -259,3 +239,33 @@ def stochastic_oscillator(
             _LastFinite(result["Stoch_D"]),
         )
     return result
+
+
+def stochastic_values(
+    high: Any, low: Any, close: Any, k_period: int, d_period: int
+) -> tuple:
+    """
+    `stochastic_oscillator`'s pandas %K and %D, on Series or on frames with
+    one column per ticker (the rolling windows run column by column).
+    """
+    lowest_low = low.rolling(window=k_period).min()
+    highest_high = high.rolling(window=k_period).max()
+
+    # A zero-range window (flat prices across the whole lookback) makes
+    # %K a 0/0. Raw pandas yields NaN there while the C++ kernel
+    # yields 0.0, so the same call returned different values depending
+    # only on whether _sqt_core happened to be built. Match the compiled
+    # kernel's convention so the result is build-independent;
+    # `range_safe` also keeps this from being an unguarded division,
+    # consistent with the degenerate-window handling in
+    # spread_zscore/rolling_beta.
+    price_range = highest_high - lowest_low
+    range_safe = price_range.where(price_range > 0)
+    k = (100 * ((close - lowest_low) / range_safe)).where(
+        price_range.isna() | (price_range > 0), 0.0
+    )
+    # A bar whose close is missing has no %K, even over a clean flat
+    # window, where the line above would have set 0.0 -- the kernel's
+    # rule, so a gap reads the same on both backends.
+    k = k.where(close.notna())
+    return k, k.rolling(window=d_period).mean()

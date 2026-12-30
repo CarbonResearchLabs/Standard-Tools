@@ -103,13 +103,10 @@ def bollinger_bands(
 
     # ── Pandas fallback ───────────────────────────────────────────────────────
     if bands is None:
-        sma = series.rolling(window=period).mean()
-        std = series.rolling(window=period).std()
         bands = np.column_stack(
             [
-                (sma + std * num_std).to_numpy(dtype=np.float64),
-                sma.to_numpy(dtype=np.float64),
-                (sma - std * num_std).to_numpy(dtype=np.float64),
+                b.to_numpy(dtype=np.float64)
+                for b in bollinger_values(series, period, num_std)
             ]
         )
 
@@ -126,6 +123,14 @@ def bollinger_bands(
             _LastFinite(result["BB_Lower"]),
         )
     return result
+
+
+def bollinger_values(values: Any, period: int, num_std: float) -> tuple:
+    """The pandas bands, upper, middle and lower, on a Series or on a frame
+    with one column per ticker (the rolling windows run column by column)."""
+    sma = values.rolling(window=period).mean()
+    std = values.rolling(window=period).std()
+    return sma + std * num_std, sma, sma - std * num_std
 
 
 def flat_window_mask(prices: np.ndarray, period: int) -> np.ndarray:
@@ -218,19 +223,7 @@ def atr(
     refuse_infinities(h, "high", "atr")
     refuse_infinities(l, "low", "atr")
     refuse_infinities(c, "close", "atr")
-    present = ~(np.isnan(h) | np.isnan(l) | np.isnan(c))
-    if present.all():
-        # Every bar present: the previous present close is the previous close.
-        prev_close = close.shift(1).to_numpy(dtype=np.float64)
-    else:
-        # The close of the last present bar before each bar.
-        present_close = pd.Series(np.where(present, c, np.nan))
-        prev_close = present_close.ffill().shift(1).to_numpy(dtype=np.float64)
-    tr_values = np.maximum(
-        h - l, np.maximum(np.abs(h - prev_close), np.abs(l - prev_close))
-    )
-    tr_values[~present] = np.nan
-    tr = pd.Series(tr_values, index=close.index)
+    tr = pd.Series(simple_true_range(h, l, c), index=close.index)
     result = tr.rolling(window=period).mean()
     # Guarded: the dropna is computed before logger.debug can see the level.
     if logger.isEnabledFor(logging.DEBUG):
@@ -238,6 +231,31 @@ def atr(
         if not valid.empty:
             logger.debug("[atr] last=%.4f", float(valid.iloc[-1]))
     return result
+
+
+def simple_true_range(high: np.ndarray, low: np.ndarray, close: np.ndarray):
+    """
+    `atr`'s true range, along the last axis: NaN at a missing bar, and
+    measured against the close of the last present bar before it.
+    """
+    present = ~(np.isnan(high) | np.isnan(low) | np.isnan(close))
+    n = close.shape[-1]
+    # Position of the last present bar at or before each bar, then the one
+    # strictly before: the previous present close, as a forward fill would
+    # carry it. Where every bar is present that is the previous close.
+    last = np.maximum.accumulate(np.where(present, np.arange(n), -1), axis=-1)
+    before = np.full(close.shape, -1)
+    before[..., 1:] = last[..., :-1]
+    prev_close = np.where(
+        before >= 0,
+        np.take_along_axis(close, np.maximum(before, 0), axis=-1),
+        np.nan,
+    )
+    tr = np.maximum(
+        high - low, np.maximum(np.abs(high - prev_close), np.abs(low - prev_close))
+    )
+    tr[~present] = np.nan
+    return tr
 
 
 @njit
