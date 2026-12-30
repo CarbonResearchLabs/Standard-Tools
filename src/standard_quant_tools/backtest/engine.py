@@ -68,6 +68,21 @@ _BATCH_METRIC_COLUMNS = [
     "avg_trade_return_pct",
 ]
 
+# The decimals each float column of a native grid row is rounded to, the
+# same as run_strategy's result. num_trades is the one integer column.
+_BATCH_METRIC_DIGITS = {
+    "final_equity": 2,
+    "total_return": 6,
+    "annualized_volatility": 6,
+    "sharpe_ratio": 4,
+    "sortino_ratio": 4,
+    "max_drawdown": 6,
+    "calmar_ratio": 4,
+    "win_rate": 4,
+    "profit_factor": 4,
+    "avg_trade_return_pct": 4,
+}
+
 # ── Optional C++ fast path ────────────────────────────────────────────────────
 from typing import Any as _Any
 
@@ -86,6 +101,47 @@ except ImportError:
 # ──────────────────────────────────────────────────────────────────────────────
 # Internal helpers
 # ──────────────────────────────────────────────────────────────────────────────
+
+
+def _numeric_dtype(values: Any) -> bool:
+    """True for a NumPy integer or float dtype, not an extension dtype."""
+    dtype = getattr(values, "dtype", None)
+    return isinstance(dtype, np.dtype) and dtype.kind in "iuf"
+
+
+def _require_positive_prices(
+    series: pd.Series, name: str, where: str, values: Optional[np.ndarray] = None
+) -> None:
+    """`require_positive_price_series(..., allow_nan=False)`, answered from
+    the array when it plainly passes.
+
+    A non-empty column of a NumPy integer or float dtype whose values are
+    all finite and above zero is one the validator accepts, so its Series
+    work is skipped for it. Every other column, including one that might
+    fail, goes through the validator and gets its exact message.
+    """
+    if _numeric_dtype(series) and len(series):
+        if values is None:
+            values = series.to_numpy(dtype=np.float64)
+        if np.all((values > 0.0) & (values < np.inf)):
+            return
+    require_positive_price_series(series, name, where, allow_nan=False)
+
+
+def _lagged(values: np.ndarray) -> np.ndarray:
+    """`Series.shift(1).fillna(0.0)` on a float array: 0.0, then values[:-1]."""
+    out = np.empty(values.shape, dtype=np.float64)
+    if values.size:
+        out[0] = 0.0
+        out[1:] = values[:-1]
+    return out
+
+
+def _simple_returns(values: np.ndarray) -> np.ndarray:
+    """`Series.pct_change(fill_method=None)` from bar 1 on: values[1:] /
+    values[:-1] - 1, the same two IEEE operations in the same order."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return values[1:] / values[:-1] - 1.0
 
 
 def _strategy_bar_returns(
@@ -399,12 +455,29 @@ def _compute_trade_stats(trade_log: pd.DataFrame) -> Dict[str, float]:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def _turnover_and_cost(signals: pd.Series, cost_per_unit: float) -> Dict[str, float]:
+def _turnover_and_cost(
+    signals: pd.Series, cost_per_unit: float, values: Optional[np.ndarray] = None
+) -> Dict[str, float]:
     """Position changed, summed over bars, and the cost that charged --
-    the same lagged positions the returns are computed on."""
-    executed = signals.shift(1).fillna(0.0)
-    pos_diff = executed.diff().fillna(executed.iloc[0])
-    turnover = float(pos_diff.abs().sum())
+    the same lagged positions the returns are computed on.
+
+    `values` is the signal as finite float64, when the caller has it. For a
+    NumPy numeric signal the lagged changes are taken on that array: the
+    first lagged position is 0.0, so the first change is 0.0, as
+    `diff().fillna(executed.iloc[0])` leaves it, and the rest are the same
+    consecutive differences.
+    """
+    if values is not None and _numeric_dtype(signals):
+        executed_arr = _lagged(values)
+        changes = np.empty_like(executed_arr)
+        if executed_arr.size:
+            changes[0] = executed_arr[0]
+            changes[1:] = executed_arr[1:] - executed_arr[:-1]
+        turnover = float(np.abs(changes).sum())
+    else:
+        executed = signals.shift(1).fillna(0.0)
+        pos_diff = executed.diff().fillna(executed.iloc[0])
+        turnover = float(pos_diff.abs().sum())
     return {
         "turnover": round(turnover, 6),
         "realized_cost_pct": round(turnover * float(cost_per_unit), 6),
@@ -922,9 +995,19 @@ def run_strategy(
     # intersection+loc is real allocation work neither index needs here.
     if price_data.index.equals(signal_series.index):
         idx = price_data.index
+
+        # The frame's own index is the key, so a label lookup would select
+        # every row in place, with this same index.
+        def column(name: str) -> pd.Series:
+            return price_data[name]
+
     else:
         idx = price_data.index.intersection(signal_series.index)
-    prices = price_data.loc[idx, "Close"]
+
+        def column(name: str) -> pd.Series:
+            return price_data.loc[idx, name]
+
+    prices = column("Close")
     signals = signal_series.loc[idx]
 
     # Finite-input contract, enforced once here for EVERY path.
@@ -965,19 +1048,13 @@ def run_strategy(
     # finite check alone passed them: a single Close of -5.0 produced a
     # total_return of +0.397914 (a plausible profit computed through a
     # negative price), and a Close of 0.0 produced a silent -1.0 wipeout.
-    require_positive_price_series(prices, "Close", "run_strategy", allow_nan=False)
+    _require_positive_prices(prices, "Close", "run_strategy", prices_arr)
     require_finite_array(signals_arr, "signals", "run_strategy")
     if fill_price == "next_open":
-        require_positive_price_series(
-            price_data.loc[idx, "Open"], "Open", "run_strategy", allow_nan=False
-        )
+        _require_positive_prices(column("Open"), "Open", "run_strategy")
     elif fill_price == "hl2_exploratory":
-        require_positive_price_series(
-            price_data.loc[idx, "High"], "High", "run_strategy", allow_nan=False
-        )
-        require_positive_price_series(
-            price_data.loc[idx, "Low"], "Low", "run_strategy", allow_nan=False
-        )
+        _require_positive_prices(column("High"), "High", "run_strategy")
+        _require_positive_prices(column("Low"), "Low", "run_strategy")
 
     # The spec's per-bar fractions, on the bars actually backtested, built
     # once and read by both paths. None without a spec.
@@ -1082,11 +1159,20 @@ def run_strategy(
     #
     # Computed from `prices` and `signals` directly because `returns` is
     # built after the dispatch below; it is the same one-bar lag both paths
-    # apply.
-    _wipeout = signals.shift(1).fillna(0.0) * prices.pct_change(
-        fill_method=None
-    ).fillna(0.0)
-    if bool((_wipeout <= -1.0).any()):
+    # apply. Bar 0 is 0.0 * 0.0 and cannot lose, so for NumPy numeric
+    # columns the arrays from bar 1 answer whether any bar does, and only a
+    # loss needs the labelled Series. Other dtypes keep the Series
+    # arithmetic, which is also what refuses one that cannot be divided.
+    _wipeout = None
+    if not (
+        _numeric_dtype(prices)
+        and _numeric_dtype(signals)
+        and not np.any(signals_arr[:-1] * _simple_returns(prices_arr) <= -1.0)
+    ):
+        _wipeout = signals.shift(1).fillna(0.0) * prices.pct_change(
+            fill_method=None
+        ).fillna(0.0)
+    if _wipeout is not None and bool((_wipeout <= -1.0).any()):
         _at = _wipeout.index[_wipeout <= -1.0][0]
         raise ValidationError(
             f"run_strategy: the position loses "
@@ -1103,11 +1189,11 @@ def run_strategy(
         logger.debug("[run_strategy] using C++ kernel  fill_price=%s", fill_price)
         ref_arr = None
         if fill_price == "next_open":
-            ref_arr = price_data.loc[idx, "Open"].to_numpy(dtype=np.float64)
+            ref_arr = column("Open").to_numpy(dtype=np.float64)
         elif fill_price == "hl2_exploratory":
-            ref_arr = (
-                (price_data.loc[idx, "High"] + price_data.loc[idx, "Low"]) / 2.0
-            ).to_numpy(dtype=np.float64)
+            ref_arr = ((column("High") + column("Low")) / 2.0).to_numpy(
+                dtype=np.float64
+            )
         # prices_arr/signals_arr were built and validated above, for every
         # path — not just this one.
         r = _cpp_core.run_strategy(
@@ -1124,7 +1210,8 @@ def run_strategy(
             borrow_fee_bps=borrow_fee_bps,
             **_native_per_bar(per_bar),
         )
-        equity_curve = pd.Series(r["equity_curve"], index=idx)
+        equity_values = np.asarray(r["equity_curve"], dtype=np.float64)
+        equity_curve = pd.Series(equity_values, index=idx)
 
         # THE ZERO-DISPERSION CONVENTION, applied at the boundary.
         # `backtest.cpp` returned 0.0 for a Sharpe with no dispersion where
@@ -1138,7 +1225,9 @@ def run_strategy(
         # in the tree keeps the old value until it is rebuilt, so the
         # convention is enforced here as well. Idempotent: after a rebuild
         # the kernel returns NaN and this changes nothing.
-        native_returns = equity_curve.pct_change(fill_method=None).dropna().to_numpy()
+        # `pct_change(fill_method=None).dropna()` on the curve's array.
+        native_returns = _simple_returns(equity_values)
+        native_returns = native_returns[~np.isnan(native_returns)]
         r = dict(r)
         if native_returns.size and has_no_dispersion(native_returns):
             r["sharpe_ratio"] = float("nan")
@@ -1190,7 +1279,9 @@ def run_strategy(
         # Turnover and the cost it realized, which the Python path computes
         # on its way to the returns and this path recomputes here from the
         # same lagged positions; both were dropped on the floor before.
-        result.update(_turnover_and_cost(signals, commission_pct + slippage_pct))
+        result.update(
+            _turnover_and_cost(signals, commission_pct + slippage_pct, signals_arr)
+        )
         if include_trade_log:
             executed = signals.shift(1).fillna(0.0)
             # Same reference-price convention the Python path uses: Close[i-1]
@@ -1199,11 +1290,9 @@ def run_strategy(
             # price under the fill-aware modes, where the two-leg
             # decomposition already prices entries and exits there.
             if fill_price == "next_open":
-                ref_for_log = price_data.loc[idx, "Open"]
+                ref_for_log = column("Open")
             elif fill_price == "hl2_exploratory":
-                ref_for_log = (
-                    price_data.loc[idx, "High"] + price_data.loc[idx, "Low"]
-                ) / 2.0
+                ref_for_log = (column("High") + column("Low")) / 2.0
             else:
                 ref_for_log = prices.shift(1)
             # Reconciled with THIS curve -- the kernel's -- so the log's lots
@@ -1253,11 +1342,9 @@ def run_strategy(
         # NOT a real bid/ask midpoint, and only knowable after the bar has
         # already completed (see the look-ahead warning above).
         if fill_price == "next_open":
-            ref_prices = price_data.loc[idx, "Open"]
+            ref_prices = column("Open")
         else:
-            ref_prices = (
-                price_data.loc[idx, "High"] + price_data.loc[idx, "Low"]
-            ) / 2.0
+            ref_prices = (column("High") + column("Low")) / 2.0
         strategy_returns, _, pos_diff, transaction_costs = _strategy_bar_returns(
             prices, executed, cost_per_unit, ref_prices
         )
@@ -1874,15 +1961,16 @@ def backtest_grid(
         # C++ failure), which would otherwise silently swallow a
         # ValidationError and mask bad input behind a confusing fallback
         # instead of rejecting it.
-        prices_arr = price_data["Close"].to_numpy(dtype=np.float64)
+        close_series = price_data["Close"]
+        prices_arr = close_series.to_numpy(dtype=np.float64)
         # STRICTLY POSITIVE, matching run_strategy. This path had only the
         # finiteness check, so the positive-price contract added for the
         # single-call path did not cover the grid: a Close of -5.0 ran through
         # an entire parameter sweep and returned a full results table, because
         # -5.0 is perfectly finite. Found by auditing the fixes themselves for
         # parallel paths rather than by a new symptom.
-        require_positive_price_series(
-            price_data["Close"], "Close", "batch_run_strategy", allow_nan=False
+        _require_positive_prices(
+            close_series, "Close", "batch_run_strategy", prices_arr
         )
         require_finite_array(prices_arr, "prices", "batch_run_strategy")
         try:
@@ -1990,40 +2078,35 @@ def backtest_grid(
                     borrow_fee_bps=scalar_financing[2],
                     **_native_per_bar(grid_per_bar),
                 )
-            metrics_df = pd.DataFrame(metrics_arr, columns=_BATCH_METRIC_COLUMNS)
-            metrics_df["num_trades"] = metrics_df["num_trades"].astype(int)
+            # Each metric column is finished as an array and the frame is
+            # built once; Series.round is ndarray.round on the same values.
+            metrics_arr = np.asarray(metrics_arr, dtype=np.float64)
+            metrics = {
+                name: metrics_arr[:, j] for j, name in enumerate(_BATCH_METRIC_COLUMNS)
+            }
+            metrics["num_trades"] = metrics["num_trades"].astype(int)
             # The same boundary rule run_strategy's native branch applies.
             (
-                metrics_df["sortino_ratio"],
-                metrics_df["calmar_ratio"],
-                metrics_df["profit_factor"],
+                metrics["sortino_ratio"],
+                metrics["calmar_ratio"],
+                metrics["profit_factor"],
             ) = _undefined_ratios_as_nan(
-                metrics_df["sortino_ratio"],
-                metrics_df["calmar_ratio"],
-                metrics_df["profit_factor"],
-                metrics_df["total_return"],
-                metrics_df["annualized_volatility"],
-                metrics_df["num_trades"],
+                metrics["sortino_ratio"],
+                metrics["calmar_ratio"],
+                metrics["profit_factor"],
+                metrics["total_return"],
+                metrics["annualized_volatility"],
+                metrics["num_trades"],
                 grid_benchmark_sign,
-                win_rate=metrics_df["win_rate"],
+                win_rate=metrics["win_rate"],
             )
-            metrics_df["final_equity"] = metrics_df["final_equity"].round(2)
-            metrics_df["total_return"] = metrics_df["total_return"].round(6)
-            metrics_df["annualized_volatility"] = metrics_df[
-                "annualized_volatility"
-            ].round(6)
-            metrics_df["sharpe_ratio"] = metrics_df["sharpe_ratio"].round(4)
-            metrics_df["sortino_ratio"] = metrics_df["sortino_ratio"].round(4)
-            metrics_df["max_drawdown"] = metrics_df["max_drawdown"].round(6)
-            metrics_df["calmar_ratio"] = metrics_df["calmar_ratio"].round(4)
-            metrics_df["win_rate"] = metrics_df["win_rate"].round(4)
-            metrics_df["profit_factor"] = metrics_df["profit_factor"].round(4)
-            metrics_df["avg_trade_return_pct"] = metrics_df[
-                "avg_trade_return_pct"
-            ].round(4)
+            for name, digits in _BATCH_METRIC_DIGITS.items():
+                metrics[name] = metrics[name].round(digits)
 
             params_df = pd.DataFrame(combos, columns=keys)
-            df_out = pd.concat([metrics_df, params_df.reset_index(drop=True)], axis=1)
+            df_out = pd.concat(
+                [pd.DataFrame(metrics), params_df.reset_index(drop=True)], axis=1
+            )
             df_out = _finish_grid(
                 df_out,
                 sort_by,

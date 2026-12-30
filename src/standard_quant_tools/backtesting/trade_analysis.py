@@ -32,9 +32,11 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
+from standard_quant_tools.backtesting.overfitting import _column_sharpes
 from standard_quant_tools.constants import TRADING_DAYS_PER_YEAR
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.metrics.risk_metrics import (
+    DISPERSION_RTOL,
     annualized_sharpe,
     has_no_dispersion,
 )
@@ -44,6 +46,18 @@ logger = logging.getLogger(__name__)
 # One definition, in `constants`. This name stays because it is
 # imported from here by name.
 TRADING_DAYS = TRADING_DAYS_PER_YEAR
+
+
+# Paths scored together: about 8 MB of float64 per block whatever the
+# trade count, so 50,000 paths of 10,000 trades never sit in memory at once.
+_BLOCK_VALUES = 1 << 20
+
+
+def _row_blocks(n_rows: int, row_size: int):
+    """(start, rows) for consecutive blocks covering `n_rows` rows."""
+    per_block = max(1, _BLOCK_VALUES // max(1, row_size))
+    for start in range(0, n_rows, per_block):
+        yield start, min(per_block, n_rows - start)
 
 
 def _trades(values: Sequence[float], who: str, minimum: int = 20) -> np.ndarray:
@@ -92,25 +106,40 @@ def monte_carlo_trade_paths(
     n_paths = max(100, int(n_paths))
     rng = np.random.default_rng(int(seed))
 
-    def _path_stats(order: np.ndarray) -> tuple:
+    def _path_stats(orders: np.ndarray) -> tuple:
+        # One path per row. Every step runs along the row -- a running
+        # product, a running maximum, an exact minimum and a count -- so
+        # each row's numbers are the ones a 1-D call on it gives.
+        #
         # Seeded with the starting equity: `cumprod` alone never contains
         # it, so a first-trade loss sat at the running peak. A path of
         # [-0.40] followed by 24 small gains reported observed_max_drawdown
         # 0.0 -- at the 0TH PERCENTILE of a distribution where no path is
         # shallower than -40%, beside observed_final_equity 0.615. The
         # documented "number to size on" was the one that was wrong.
-        equity = starting_equity * np.concatenate([[1.0], np.cumprod(1.0 + order)])
-        peak = np.maximum.accumulate(equity)
+        growth = np.empty((orders.shape[0], orders.shape[1] + 1))
+        growth[:, 0] = 1.0
+        np.cumprod(1.0 + orders, axis=1, out=growth[:, 1:])
+        equity = starting_equity * growth
+        peak = np.maximum.accumulate(equity, axis=1)
         drawdown = equity / peak - 1.0
-        underwater = float((drawdown < 0).mean())
-        return float(drawdown.min()), float(equity[-1]), underwater
+        underwater = (drawdown < 0).mean(axis=1)
+        return drawdown.min(axis=1), equity[:, -1], underwater
 
-    observed = _path_stats(array)
+    observed = tuple(float(v[0]) for v in _path_stats(array[None, :]))
     drawdowns = np.empty(n_paths)
     finals = np.empty(n_paths)
     underwaters = np.empty(n_paths)
-    for i in range(n_paths):
-        drawdowns[i], finals[i], underwaters[i] = _path_stats(rng.permutation(array))
+    # The permutations are drawn one path at a time, in the order the
+    # paths are numbered, and scored a block of rows at a time.
+    for start, block in _row_blocks(n_paths, array.size + 1):
+        orders = np.empty((block, array.size))
+        for j in range(block):
+            orders[j] = rng.permutation(array)
+        stop = start + block
+        drawdowns[start:stop], finals[start:stop], underwaters[start:stop] = (
+            _path_stats(orders)
+        )
 
     percentile_of_observed = float((drawdowns > observed[0]).mean() * 100.0)
 
@@ -317,9 +346,17 @@ def compare_against_random(
         )
 
     simulated = np.empty(n_simulations)
-    for i in range(n_simulations):
-        signs = np.where(rng.random(array.size) < win_rate, 1.0, -1.0)
-        simulated[i] = annualized_sharpe(rng.permutation(magnitudes) * signs)
+    # Each simulation draws its signs, then its order, as before; a block of
+    # them is then scored together. `_column_sharpes` with one period is
+    # `annualized_sharpe` on each contiguous row, bit for bit.
+    for start, block in _row_blocks(n_simulations, array.size):
+        draws = np.empty((block, array.size))
+        for j in range(block):
+            signs = np.where(rng.random(array.size) < win_rate, 1.0, -1.0)
+            draws[j] = rng.permutation(magnitudes) * signs
+        with np.errstate(invalid="ignore"):
+            flat_bound = 2.0 * float(np.nanmax(np.abs(draws))) * DISPERSION_RTOL
+        simulated[start : start + block] = _column_sharpes(draws, flat_bound, periods=1)
     usable = simulated[np.isfinite(simulated)]
     p_value = float((usable >= observed).mean())
 

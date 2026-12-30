@@ -30,6 +30,16 @@ import pandas as pd
 
 
 def _as_float_array(values: Any) -> np.ndarray:
+    dtype = getattr(values, "dtype", None)
+    if (
+        isinstance(values, (pd.Series, np.ndarray))
+        and isinstance(dtype, np.dtype)
+        and dtype.kind in "iuf"
+        and np.ndim(values) == 1
+    ):
+        # A NumPy numeric column: listing it and coercing each element
+        # yields these same float64 values, NaN and signed zeros included.
+        return np.asarray(values, dtype=np.float64)
     return pd.to_numeric(pd.Series(list(values)), errors="coerce").to_numpy(
         dtype=np.float64
     )

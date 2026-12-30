@@ -111,8 +111,8 @@ MUTATIONS: List[Mutation] = [
     Mutation(
         "monte carlo: resample with replacement instead of permuting",
         SRC / "backtesting/trade_analysis.py",
-        "_path_stats(rng.permutation(array))",
-        "_path_stats(rng.choice(array, size=array.size, replace=True))",
+        "orders[j] = rng.permutation(array)",
+        "orders[j] = rng.choice(array, size=array.size, replace=True)",
         "tests/backtesting/test_trade_analysis.py",
     ),
     Mutation(

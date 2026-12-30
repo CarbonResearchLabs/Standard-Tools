@@ -71,7 +71,16 @@ def split_screen_warnings(prices: pd.Series, adjusted: Optional[bool]) -> List[s
     threshold, or that falls by about a 3:2 split's -33%, phrased by what
     is known about the bars' adjustment.
     """
-    values = pd.to_numeric(pd.Series(prices), errors="coerce").to_numpy(dtype=float)
+    dtype = getattr(prices, "dtype", None)
+    if (
+        isinstance(prices, pd.Series)
+        and isinstance(dtype, np.dtype)
+        and dtype.kind == "f"
+    ):
+        # Already numeric: to_numeric would return the same floats.
+        values = prices.to_numpy(dtype=float)
+    else:
+        values = pd.to_numeric(pd.Series(prices), errors="coerce").to_numpy(dtype=float)
     screened = screen_moves(values, SPLIT_SCREEN_THRESHOLD)
     flagged = np.flatnonzero(screened.flagged)
     if len(flagged) == 0:
