@@ -453,47 +453,55 @@ def _face_kkt(
     P = prob.pieces
     held = face.held
     pos = face.pos
-    F = np.flatnonzero(~held)
+    F = (~held).nonzero()[0]
     k = F.size
     piece = np.minimum(pos[F], 2)
     lo_F = P.points[F, piece]
     hi_F = P.points[F, piece + 1]
     x_h = x.copy()
     x_h[F] = 0.0
-    bound = np.flatnonzero(face.row_lo | face.row_hi)
+    bound = (face.row_lo | face.row_hi).nonzero()[0]
     coef = [sign[F, piece] for sign in prob.cap_sign]
-    parts_C = [prob.A_eq[:, F]]
-    parts_r = [prob.b_eq - prob.A_eq @ x_h]
-    if bound.size:
-        G_b = prob.G[bound]
-        parts_C.append(G_b[:, F])
-        target = np.where(face.row_lo[bound], prob.g_lo[bound], prob.g_hi[bound])
-        parts_r.append(target - G_b @ x_h)
-    on = np.flatnonzero(face.cap_on)
-    for j in on:
-        cap = prob.absolute[j]
-        held_part = float(np.sum(np.abs(x - cap.centre)[held]))
-        parts_C.append(coef[j].reshape(1, -1))
-        parts_r.append(
-            np.array([cap.limit - held_part + float(coef[j] @ cap.centre[F])])
-        )
-    C = np.vstack(parts_C)
-    r = np.concatenate(parts_r)
-    m_w = C.shape[0]
+    on = face.cap_on.nonzero()[0]
     m_eq = prob.A_eq.shape[0]
+    m_w = m_eq + bound.size + on.size
     cap_mult = np.zeros(len(prob.absolute))
     if k == 0:
         if m_w:
             raise np.linalg.LinAlgError("a working row with no free weight")
         empty = np.zeros(0)
         return _KKT(F, lo_F, hi_F, empty, empty, empty, cap_mult, bound, coef)
-    q = c[F] + kappa[F] * P.trade_sign[F, piece] + H[F] @ x_h
+    # The system is written in place: the free rows of H once (their product
+    # with the held weights and their free columns), then each working row
+    # into its row and column of K, and its target into the right-hand side.
+    H_F = H[F]
     K = np.zeros((k + m_w, k + m_w))
-    K[:k, :k] = H[np.ix_(F, F)]
-    K[:k, k:] = C.T
-    K[k:, :k] = C
-    sol = np.linalg.solve(K, np.concatenate([-q, r]))
-    if not np.all(np.isfinite(sol)):
+    rhs = np.empty(k + m_w)
+    np.negative(c[F] + kappa[F] * P.trade_sign[F, piece] + H_F @ x_h, out=rhs[:k])
+    K[:k, :k] = H_F[:, F]
+    if m_eq:
+        C_eq = prob.A_eq[:, F]
+        K[k : k + m_eq, :k] = C_eq
+        K[:k, k : k + m_eq] = C_eq.T
+        rhs[k : k + m_eq] = prob.b_eq - prob.A_eq @ x_h
+    row = k + m_eq
+    if bound.size:
+        G_b = prob.G[bound]
+        C_b = G_b[:, F]
+        K[row : row + bound.size, :k] = C_b
+        K[:k, row : row + bound.size] = C_b.T
+        target = np.where(face.row_lo[bound], prob.g_lo[bound], prob.g_hi[bound])
+        rhs[row : row + bound.size] = target - G_b @ x_h
+        row += bound.size
+    for j in on:
+        cap = prob.absolute[j]
+        held_part = float(np.abs(x - cap.centre)[held].sum())
+        K[row, :k] = coef[j]
+        K[:k, row] = coef[j]
+        rhs[row] = cap.limit - held_part + float(coef[j] @ cap.centre[F])
+        row += 1
+    sol = np.linalg.solve(K, rhs)
+    if not np.isfinite(sol).all():
         raise np.linalg.LinAlgError("a KKT solution that is not finite")
     lam = sol[k:]
     cap_mult[on] = lam[m_eq + bound.size :]
@@ -544,9 +552,9 @@ def _wrong_signs(
     if bound.size:
         grad_all = grad_all + kkt.lam_in @ prob.G[bound]
         terms_all = terms_all + np.abs(kkt.lam_in) @ prob.absG[bound]
-    terms_all = terms_all + float(np.sum(np.abs(kkt.cap_mult)))
+    terms_all = terms_all + float(np.abs(kkt.cap_mult).sum())
     terms_all = np.maximum(terms_all, np.finfo(float).tiny)
-    Hd = np.flatnonzero(face.held & (P.count > 1))
+    Hd = (face.held & (P.count > 1)).nonzero()[0]
     b = face.pos[Hd]
     grad = grad_all[Hd]
     terms = terms_all[Hd]
@@ -565,7 +573,7 @@ def _wrong_signs(
         (b < P.count[Hd] - 1) & (g_right < -slack), -g_right / terms, 0.0
     )
     wrong_l[Hd] = np.where((b > 0) & (g_left > slack), g_left / terms, 0.0)
-    scale = float(np.max(terms_all))
+    scale = float(terms_all.max())
     wrong_rows = np.zeros(prob.G.shape[0])
     if bound.size:
         width = np.max(prob.absG[bound], axis=1)
@@ -633,7 +641,7 @@ def _pdas(
             ) from None
         F = kkt.F
         z[F] = kkt.z
-        tiny = STEP_TOLERANCE * max(1.0, float(np.max(np.abs(z))))
+        tiny = STEP_TOLERANCE * max(1.0, float(np.abs(z).max()))
         below = np.zeros(n, dtype=bool)
         above = np.zeros(n, dtype=bool)
         below[F] = kkt.z < kkt.lo - tiny
@@ -650,7 +658,7 @@ def _pdas(
         for j, cap in enumerate(prob.absolute):
             if not face.cap_on[j]:
                 over = cap.value(z) - cap.limit
-                cap_over[j] = over > STEP_TOLERANCE * max(1.0, float(np.sum(np.abs(z))))
+                cap_over[j] = over > STEP_TOLERANCE * max(1.0, float(np.abs(z).sum()))
         wrong = _wrong_signs(prob, H, absH, c, kappa, z, face, kkt)
         changed = (
             below.any()
@@ -658,7 +666,7 @@ def _pdas(
             or row_low.any()
             or row_high.any()
             or cap_over.any()
-            or any(np.any(w > 0.0) for w in wrong)
+            or any((w > 0.0).any() for w in wrong)
         )
         if not changed:
             z[F] = np.clip(kkt.z, kkt.lo, kkt.hi)
@@ -759,15 +767,15 @@ def _primal(
         k = F.size
         x_F = x[F]
         step = kkt.z - x_F
-        tiny = STEP_TOLERANCE * max(1.0, float(np.max(np.abs(x))))
+        tiny = STEP_TOLERANCE * max(1.0, float(np.abs(x).max()))
         alpha = np.inf
         which, block = -1, -1
         if k:
             with np.errstate(divide="ignore", invalid="ignore"):
                 to_lo = np.where(step < -tiny, (kkt.lo - x_F) / step, np.inf)
                 to_hi = np.where(step > tiny, (kkt.hi - x_F) / step, np.inf)
-            i_lo = int(np.argmin(to_lo))
-            i_hi = int(np.argmin(to_hi))
+            i_lo = int(to_lo.argmin())
+            i_hi = int(to_hi.argmin())
             if to_lo[i_lo] <= to_hi[i_hi]:
                 alpha, which, block = float(to_lo[i_lo]), 0, i_lo
             else:
@@ -780,7 +788,7 @@ def _primal(
             # bind on it, parallel to the budget on that weight, and make
             # the next system singular.
             blocking: List[Tuple[float, int, int]] = []
-            idle = np.flatnonzero(~(face.row_lo | face.row_hi))
+            idle = (~(face.row_lo | face.row_hi)).nonzero()[0]
             if idle.size:
                 G_i = prob.G[idle]
                 value = G_i @ x
@@ -797,15 +805,13 @@ def _primal(
                         move > size, (prob.g_hi[idle] - value) / move, np.inf
                     )
                 for side, ratios_side in ((2, to_rl), (3, to_rh)):
-                    for r in np.flatnonzero(ratios_side < alpha):
+                    for r in (ratios_side < alpha).nonzero()[0]:
                         blocking.append((float(ratios_side[r]), side, int(idle[r])))
             for j, cap in enumerate(caps):
                 if face.cap_on[j]:
                     continue
                 cap_move = float(kkt.coef[j] @ step)
-                floor = STEP_TOLERANCE * max(
-                    1.0, float(np.sum(np.abs(step))), cap.limit
-                )
+                floor = STEP_TOLERANCE * max(1.0, float(np.abs(step).sum()), cap.limit)
                 if cap_move > floor:
                     t = (cap.limit - cap.value(x)) / cap_move
                     if t < alpha:
@@ -842,7 +848,7 @@ def _primal(
 
         x[F] = kkt.z
         candidates = _wrong_signs(prob, H, absH, c, kappa, x, face, kkt)
-        if not any(np.any(w > 0.0) for w in candidates):
+        if not any((w > 0.0).any() for w in candidates):
             # a free weight is on its piece: one that rounding carried a
             # step-tolerance past a breakpoint is put back on it
             x[F] = np.clip(x[F], kkt.lo, kkt.hi)
@@ -850,9 +856,9 @@ def _primal(
         if bland:
             which, item = _lowest_wrong(candidates)
         else:
-            best = [float(np.max(w, initial=0.0)) for w in candidates]
+            best = [float(w.max(initial=0.0)) for w in candidates]
             which = int(np.argmax(best))
-            item = int(np.argmax(candidates[which]))
+            item = int(candidates[which].argmax())
         if which == 0:
             held[item] = False
         elif which == 1:
@@ -884,10 +890,10 @@ def _adds_a_row(prob: _Problem, face: _Face, kkt: _KKT, which: int, item: int) -
     `item` (4) raises the rank of the working rows on the free weights."""
     F = kkt.F
     rows = [prob.A_eq[:, F]]
-    bound = np.flatnonzero(face.row_lo | face.row_hi)
+    bound = (face.row_lo | face.row_hi).nonzero()[0]
     if bound.size:
         rows.append(prob.G[bound][:, F])
-    for j in np.flatnonzero(face.cap_on):
+    for j in face.cap_on.nonzero()[0]:
         rows.append(kkt.coef[j].reshape(1, -1))
     working = np.vstack(rows)
     if which in (2, 3):
@@ -929,7 +935,7 @@ def _crash(
             return None
         F = kkt.F
         z[F] = kkt.z
-        tiny = STEP_TOLERANCE * max(1.0, float(np.max(np.abs(z))))
+        tiny = STEP_TOLERANCE * max(1.0, float(np.abs(z).max()))
         below = np.zeros(prob.n, dtype=bool)
         above = np.zeros(prob.n, dtype=bool)
         below[F] = kkt.z < kkt.lo - tiny
@@ -1062,7 +1068,7 @@ def _face_at(prob: _Problem, x: np.ndarray, snap: float) -> Tuple[np.ndarray, _F
     P = prob.pieces
     x = x.copy()
     face = prob.empty_face()
-    tol = snap * max(1.0, float(np.max(np.abs(x))))
+    tol = snap * max(1.0, float(np.abs(x).max()))
     columns = np.arange(4)
     real = (columns < P.count[:, None]) & np.isfinite(P.points)
     with np.errstate(invalid="ignore"):
@@ -1101,13 +1107,13 @@ def _independent(prob: _Problem, face: _Face) -> _Face:
         return int(np.linalg.matrix_rank(np.array(kept + [coef]))) > int(before)
 
     out = face.copy()
-    for k in np.flatnonzero(face.cap_on):
+    for k in face.cap_on.nonzero()[0]:
         coef = signs[1 + k][free]
         if adds(coef):
             kept.append(coef)
         else:
             out.cap_on[k] = False
-    for j in np.flatnonzero(face.row_lo | face.row_hi):
+    for j in (face.row_lo | face.row_hi).nonzero()[0]:
         coef = prob.G[j, free]
         if adds(coef):
             kept.append(coef)

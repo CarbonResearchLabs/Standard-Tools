@@ -61,6 +61,7 @@ from standard_quant_tools.error import ValidationError
 from .risk_metrics import (
     CVAR_MIN_TAIL_OBSERVATIONS,
     _check_confidence,
+    _evt_beyond,
     evt_tail_risk,
 )
 
@@ -495,11 +496,18 @@ def forecast_var_series(
                     f"{math.ceil(EVT_MIN_EXCEEDANCES / tail_fraction) + 1} at "
                     f"tail_fraction={tail_fraction}) or a larger tail_fraction."
                 )
-            fitted = evt_tail_risk(
-                pd.Series(standardized),
-                confidence=confidence,
-                tail_fraction=tail_fraction,
-            )
+            if standardized.dtype == np.float64 and np.isfinite(standardized).all():
+                # What evt_tail_risk would find: these losses, none missing,
+                # and the threshold quantile just taken of them.
+                fitted = _evt_beyond(
+                    losses, threshold, confidence, tail_fraction, "pwm"
+                )
+            else:
+                fitted = evt_tail_risk(
+                    pd.Series(standardized),
+                    confidence=confidence,
+                    tail_fraction=tail_fraction,
+                )
             exceedances.append(int(fitted["n_exceedances"]))
             shapes.append(float(fitted["shape_xi"]))
             var_z = float(fitted["var_evt"])

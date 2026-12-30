@@ -593,7 +593,9 @@ def hierarchical_risk_parity(
     # capital in inverse proportion to variance. Both cases are checked:
     # the column is constant on its own scale, or its variance is float
     # residue next to the largest one here.
-    flat = [str(c) for c in frame.columns if has_no_dispersion(frame[c].to_numpy())]
+    flat = [
+        str(c) for j, c in enumerate(frame.columns) if has_no_dispersion(values[:, j])
+    ]
     for name in _zero_variance_assets(frame.columns, frame.var(ddof=1).to_numpy()):
         if name not in flat:
             flat.append(name)
@@ -798,8 +800,9 @@ def _correlation_matrix(frame: pd.DataFrame) -> np.ndarray:
 
 def _cluster_variance(covariance: np.ndarray, index: Sequence[int]) -> float:
     """Inverse-variance weighted variance of a sub-portfolio."""
-    sub = covariance[np.ix_(index, index)]
-    inverse = 1.0 / np.diag(sub)
+    # The same C-ordered block as covariance[np.ix_(index, index)].
+    sub = covariance.take(index, axis=0).take(index, axis=1)
+    inverse = 1.0 / sub.diagonal()
     weights = inverse / inverse.sum()
     return float(weights @ sub @ weights)
 

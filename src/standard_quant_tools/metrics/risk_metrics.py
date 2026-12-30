@@ -45,6 +45,11 @@ _Z_TABLE = {0.90: 1.282, 0.95: 1.645, 0.99: 2.326, 0.999: 3.090}
 #: prices around 1e4 -- see `has_no_dispersion`.
 DISPERSION_RTOL = 1e-12
 
+#: The magnitudes between which `has_no_dispersion` can tell a series is
+#: not constant from its range alone (see there).
+_SPREAD_FLOOR = 1e-140
+_SPREAD_CEILING = 1e140
+
 
 def has_no_dispersion(values: Any, std: Optional[float] = None) -> bool:
     """
@@ -78,6 +83,16 @@ def has_no_dispersion(values: Any, std: Optional[float] = None) -> bool:
     if array.size < 2:
         return True
     if std is None:
+        scale = float(np.max(np.abs(array)))
+        # Finite values of moderate size whose range clears the tolerance
+        # have a finite, positive standard deviation: the mean is finite,
+        # the deviation of the farthest value from it is at least half the
+        # range (far above the square root of the smallest subnormal), and
+        # no square overflows. The answer is then False whatever the exact
+        # value, so it is not computed. NaN or inf fails the bounds.
+        if _SPREAD_FLOOR <= scale <= _SPREAD_CEILING:
+            if float(np.ptp(array)) > scale * DISPERSION_RTOL:
+                return False
         std = float(np.nanstd(array, ddof=1))
     if not np.isfinite(std) or std <= 0:
         return True
@@ -579,9 +594,21 @@ def evt_tail_risk(
         )
 
     arr = returns.dropna().to_numpy(dtype=np.float64)
-    n_obs = len(arr)
     losses = -arr
     threshold = float(np.percentile(losses, (1.0 - tail_fraction) * 100.0))
+    return _evt_beyond(losses, threshold, confidence, tail_fraction, method)
+
+
+def _evt_beyond(
+    losses: np.ndarray,
+    threshold: float,
+    confidence: float,
+    tail_fraction: float,
+    method: str,
+) -> Dict[str, Any]:
+    """`evt_tail_risk` from its losses (none missing) and their threshold
+    quantile, once the arguments have passed its checks."""
+    n_obs = len(losses)
     exceedances = losses[losses > threshold] - threshold
     n_exceedances = len(exceedances)
 

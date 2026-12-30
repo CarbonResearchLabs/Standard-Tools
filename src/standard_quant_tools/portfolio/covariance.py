@@ -100,7 +100,7 @@ def _covariance_for_assets(
     result = _estimate_covariance_array(
         returns, method=method, halflife=halflife, periods_per_year=periods_per_year
     )
-    if result["assets"] == assets and returns.columns.is_unique:
+    if result["assets"] == assets and _named_once(assets, returns.columns):
         result["matrix"] = np.ascontiguousarray(result["matrix"], dtype=float)
     else:
         # Preserve name lookups (including a KeyError for a dropped asset)
@@ -109,6 +109,14 @@ def _covariance_for_assets(
         result["matrix"] = np.array([[matrix[a][b] for b in assets] for a in assets])
         result["assets"] = list(assets)
     return result
+
+
+def _named_once(assets: List[Any], columns: pd.Index) -> bool:
+    """`columns.is_unique`, for the columns equal to `assets`: plain string
+    names are counted directly, without building the index's hash table."""
+    if all(type(a) is str for a in assets):
+        return len(set(assets)) == len(assets)
+    return bool(columns.is_unique)
 
 
 def _estimate_covariance_array(
@@ -122,16 +130,24 @@ def _estimate_covariance_array(
         raise ValidationError(
             f"unknown covariance method {method!r}; expected one of {list(METHODS)}"
         )
-    kept_columns = returns.dropna(how="all", axis=1)
-    frame = kept_columns.dropna()
-    # Rows removed because SOME asset had no return there. One short
-    # history removed 400 of 512 rows on a live panel with warnings: []
-    # and moved risk-parity weights by 12.4% of NAV; the estimate is
-    # then of the short history's window, not of the requested one.
-    n_rows_dropped = int(len(kept_columns) - len(frame))
-    shortest = (
-        str(kept_columns.notna().sum().idxmin()) if kept_columns.shape[1] else None
-    )
+    dense = _dense_values(returns)
+    if dense is not None:
+        # Nothing to drop: both dropna calls would return the frame itself
+        # and every column has the same count, so the first is the shortest.
+        kept_columns = frame = returns
+        n_rows_dropped = 0
+        shortest: Optional[str] = str(returns.columns[0])
+    else:
+        kept_columns = returns.dropna(how="all", axis=1)
+        frame = kept_columns.dropna()
+        # Rows removed because SOME asset had no return there. One short
+        # history removed 400 of 512 rows on a live panel with warnings: []
+        # and moved risk-parity weights by 12.4% of NAV; the estimate is
+        # then of the short history's window, not of the requested one.
+        n_rows_dropped = int(len(kept_columns) - len(frame))
+        shortest = (
+            str(kept_columns.notna().sum().idxmin()) if kept_columns.shape[1] else None
+        )
     if frame.shape[0] < 2:
         raise ValidationError(
             f"covariance needs at least 2 complete observations, got "
@@ -142,7 +158,7 @@ def _estimate_covariance_array(
         raise ValidationError("covariance needs at least 2 assets with usable history")
 
     n_obs, n_assets = frame.shape
-    values = frame.to_numpy(dtype=float)
+    values = frame.to_numpy(dtype=float) if dense is None else dense
     shrinkage: Optional[float] = None
     effective = float(n_obs)
 
@@ -214,6 +230,23 @@ def _estimate_covariance_array(
             effective=effective,
         ),
     }
+
+
+def _dense_values(returns: Any) -> Optional[np.ndarray]:
+    """`returns.to_numpy(dtype=float)` when it is a non-empty frame that
+    holds no missing value, else None. Then neither `dropna` removes
+    anything, and the estimate reads the very array the frame gives.
+
+    The frame's own array must come out as plain numbers without being
+    asked: a missing value in a column of any other kind (None in an object
+    column, NA in a nullable one) leaves it object. Booleans and integers
+    cannot be missing, and in floats NaN is the only missing value."""
+    if not isinstance(returns, pd.DataFrame) or 0 in returns.shape:
+        return None
+    own = returns.to_numpy()
+    if own.dtype.kind not in "biuf" or (own.dtype.kind == "f" and np.isnan(own).any()):
+        return None
+    return returns.to_numpy(dtype=float)
 
 
 #: Fewer effective observations than this and there is no spread to

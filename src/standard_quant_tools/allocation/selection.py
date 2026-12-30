@@ -82,7 +82,7 @@ from standard_quant_tools.numeric_contract import (
     require_positive_int,
 )
 
-from .sleeves import SleeveRule, _block_size
+from .sleeves import SleeveRule, _block_size, _shared_covariances
 from .walk_forward import (
     MIN_OUT_OF_SAMPLE,
     _label,
@@ -247,14 +247,20 @@ def walk_candidates(
         what=what,
     )
     paths = []
-    for name, rule in zip(names, rules):
-        state = None if rule.regime is None else rule.regime.state_column
-        own = sleeves if state is None else frame.iloc[:, keep + [columns.index(state)]]
-        try:
-            paths.append(walk_sleeve_rule(own, rule, **settings))
-        except ValidationError as exc:
-            raise ValidationError(f"{what}: candidate {name!r}: {exc}") from exc
-    benchmark = walk_sleeve_rule(sleeves, SleeveRule(method="equal"), **settings)
+    # The candidates refit on the same windows: each estimate is made once.
+    with _shared_covariances():
+        for name, rule in zip(names, rules):
+            state = None if rule.regime is None else rule.regime.state_column
+            own = (
+                sleeves
+                if state is None
+                else frame.iloc[:, keep + [columns.index(state)]]
+            )
+            try:
+                paths.append(walk_sleeve_rule(own, rule, **settings))
+            except ValidationError as exc:
+                raise ValidationError(f"{what}: candidate {name!r}: {exc}") from exc
+        benchmark = walk_sleeve_rule(sleeves, SleeveRule(method="equal"), **settings)
     return {"names": names, "sleeves": sleeves, "paths": paths, "benchmark": benchmark}
 
 

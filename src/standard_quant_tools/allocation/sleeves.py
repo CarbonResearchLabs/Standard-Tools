@@ -77,8 +77,10 @@ gives the same bits on any machine.
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -101,7 +103,10 @@ from standard_quant_tools.numeric_contract import (
 )
 from standard_quant_tools.portfolio import construction
 from standard_quant_tools.portfolio.covariance import METHODS as COVARIANCE_METHODS
-from standard_quant_tools.portfolio.covariance import estimate_covariance
+from standard_quant_tools.portfolio.covariance import (
+    _covariance_for_assets,
+    _dense_values,
+)
 from standard_quant_tools.portfolio.general_optimizer import optimize_portfolio
 
 __all__ = [
@@ -417,24 +422,70 @@ def water_fill(
     return w, capped, max(start - float(w.sum()), 0.0)
 
 
+#: The estimates `_covariance_frame` has made inside `_shared_covariances`.
+_SHARED_COVARIANCES: ContextVar[Optional[Dict[Any, Any]]] = ContextVar(
+    "shared_covariances", default=None
+)
+
+
+@contextmanager
+def _shared_covariances() -> Iterator[None]:
+    """
+    Within it, a window estimated once is not estimated again.
+
+    Walks of several rules on the same sleeves fit each rebalance on the
+    same trailing window, and each fit estimated the same covariance. The
+    estimate of a window with no missing value is a function of the array
+    the estimator reads (its bits, shape and strides), the column names,
+    the method, the half-life and the periods per year, so a repeat of all
+    of them is answered from the first. Nested scopes share the outer one.
+    """
+    if _SHARED_COVARIANCES.get() is not None:
+        yield
+        return
+    token = _SHARED_COVARIANCES.set({})
+    try:
+        yield
+    finally:
+        _SHARED_COVARIANCES.reset(token)
+
+
 def _covariance_frame(
     frame: pd.DataFrame, rule: SleeveRule, periods_per_year: int
 ) -> Tuple[pd.DataFrame, List[str]]:
     """The annual covariance of the sleeves, by name, and its warnings."""
-    out = estimate_covariance(
+    shared = _SHARED_COVARIANCES.get()
+    key = None
+    if shared is not None:
+        dense = _dense_values(frame)
+        if dense is not None:
+            key = (
+                dense.tobytes(),
+                dense.shape,
+                dense.strides,
+                tuple(frame.columns),
+                rule.covariance_method,
+                rule.halflife,
+                periods_per_year,
+            )
+            if key in shared:
+                cov, warnings = shared[key]
+                return cov.copy(deep=False), list(warnings)
+    names = [str(c) for c in frame.columns]
+    out = _covariance_for_assets(
         frame,
+        names,
         method=rule.covariance_method,
         halflife=rule.halflife,
         periods_per_year=periods_per_year,
     )
-    names = [str(c) for c in frame.columns]
-    matrix = out["matrix"]
-    cov = pd.DataFrame(
-        [[float(matrix[a][b]) for b in names] for a in names],
-        index=names,
-        columns=names,
-    )
-    return cov, list(out.get("warnings", []))
+    labels = pd.Index(names)
+    cov = pd.DataFrame(out["matrix"], index=labels, columns=labels.view())
+    warnings = list(out.get("warnings", []))
+    if key is None:
+        return cov, warnings
+    shared[key] = (cov, warnings)
+    return cov.copy(deep=False), list(warnings)
 
 
 # ── regimes ──────────────────────────────────────────────────────────────

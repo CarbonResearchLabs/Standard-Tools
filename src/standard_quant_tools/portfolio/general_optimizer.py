@@ -800,7 +800,7 @@ class _AbsoluteRow:
     limit: float
 
     def value(self, x: np.ndarray) -> float:
-        return float(np.sum(np.abs(x - self.centre)))
+        return float(np.abs(x - self.centre).sum())
 
     def describe(self) -> str:
         if self.kind == "max_turnover":

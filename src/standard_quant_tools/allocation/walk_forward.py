@@ -80,6 +80,7 @@ from .sleeves import (
     METHODS,
     SleeveRule,
     _block_size,
+    _shared_covariances,
     fit_sleeve_rule,
     sleeve_positions,
 )
@@ -138,6 +139,9 @@ def walk_rule_forward(
     # however the caller built the frame.
     values = np.ascontiguousarray(frame.to_numpy(dtype=float))
     names = [str(c) for c in frame.columns]
+    # Built once; each window takes a view of it (its own object, the same
+    # labels), where the list made a new index of strings at every fit.
+    labels = pd.Index(names)
     index = frame.index
     T, n = values.shape
     if T - window < MIN_OUT_OF_SAMPLE:
@@ -168,7 +172,7 @@ def walk_rule_forward(
             trailing = pd.DataFrame(
                 values[t - window : t].copy(),
                 index=index[t - window : t].copy(),
-                columns=list(names),
+                columns=labels.view(),
             )
             target = None
             try:
@@ -477,8 +481,10 @@ def evaluate_allocation_rule(
     keep = sleeve_positions(frame, rule, what)
     sleeves = frame if len(keep) == frame.shape[1] else frame.iloc[:, keep]
     reports: List[Dict[str, Any]] = []
-    path = walk_sleeve_rule(frame, rule, reports=reports, **settings)
-    bench = walk_sleeve_rule(sleeves, benchmark, **settings)
+    # The benchmark refits on the rule's windows: each estimate is made once.
+    with _shared_covariances():
+        path = walk_sleeve_rule(frame, rule, reports=reports, **settings)
+        bench = walk_sleeve_rule(sleeves, benchmark, **settings)
     warnings: List[str] = []
     rf = cash_rate / periods_per_year
     held_summary: Optional[Dict[str, Any]] = None
