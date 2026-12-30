@@ -85,7 +85,10 @@ def dereference(schema: Dict[str, Any]) -> Dict[str, Any]:
                 merged = dict(resolved)
                 merged.update(resolve(siblings, stack))
                 return merged
-            return copy.deepcopy(resolved)
+            # `resolve` built every dict and list of it afresh, so it is
+            # already a copy: no use of a definition shares a container
+            # with another, or with `defs`.
+            return resolved
 
         return {k: resolve(v, stack) for k, v in node.items() if k != _DEFS_KEY}
 

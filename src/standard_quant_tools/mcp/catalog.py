@@ -41,10 +41,11 @@ is wrong.
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import typing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     Any,
     Callable,
@@ -158,9 +159,23 @@ class ToolEntry:
     runtime: str
     description: str
     input_schema: Dict[str, Any]
-    output_schema: Optional[Dict[str, Any]]
     reads_market_data: bool
     persists_artifact: bool
+    #: The tool function, whose result model `output_schema` is read from.
+    fn: Callable[..., Any] = field(repr=False, compare=False)
+
+    @functools.cached_property
+    def output_schema(self) -> Optional[Dict[str, Any]]:
+        """
+        The result model as a flat JSON Schema (see `_output_schema`), made
+        the first time it is read.
+
+        Built on demand because most readers never ask: the server declares
+        output schemas only with `--output-schemas`, and generating
+        every one was 60% of building the catalog -- on every server start and
+        every `describe_tool` call.
+        """
+        return _output_schema(self.fn)
 
     @property
     def idempotent(self) -> bool:
@@ -279,7 +294,6 @@ def _entries_for_registry(
         entry = dispatch_table[name]
         fn = entry[0] if isinstance(entry, tuple) else entry
         input_schema = dereference(fn_schema["parameters"])
-        output_schema = _output_schema(fn)
         result_fields = set()
         annotation = typing.get_type_hints(fn).get("return")
         if annotation is not None:
@@ -292,9 +306,9 @@ def _entries_for_registry(
             runtime=_CATEGORY_RUNTIME.get(category, registry),
             description=fn_schema["description"],
             input_schema=input_schema,
-            output_schema=output_schema,
             reads_market_data=_reads_market_data(input_schema),
             persists_artifact=_writes_artifact(input_schema, result_fields),
+            fn=fn,
         )
 
 
@@ -335,6 +349,59 @@ def build_catalog() -> Dict[str, ToolEntry]:
             )
         catalog[entry.name] = entry
     return catalog
+
+
+def catalog_entry(name: str) -> Optional[ToolEntry]:
+    """
+    `build_catalog().get(name)`, building that one tool's entry rather than
+    every tool's.
+
+    `describe_tool` asks for one entry, and building every tool's to read one
+    cost a quarter of a second per call -- the call a thinned listing tells
+    an agent to make before every tool it has not used yet. An analysis
+    tool's schema is generated with its category's alone; the modeling and
+    feature_lab registries are generated as `build_catalog` does, and only
+    when the name is not an analysis tool's.
+    """
+    from standard_quant_tools.agent import tools as analysis_tools
+
+    category = TOOL_CATEGORY.get(name)
+    if category is not None:
+        found = [
+            t for t in get_agent_tools([category]) if t["function"]["name"] == name
+        ]
+        if found:
+            # The last, as the catalog's own dict would keep it.
+            return list(
+                _entries_for_registry(
+                    found[-1:],
+                    analysis_tools._TOOL_DISPATCH,
+                    ANALYSIS_REGISTRY,
+                    lambda tool: TOOL_CATEGORY[tool],
+                )
+            )[0]
+    for tools, table, registry, category_name in (
+        (
+            get_modeling_tools,
+            MODELING_TOOL_DISPATCH,
+            MODELING_REGISTRY,
+            MODELING_CATEGORY,
+        ),
+        (
+            get_feature_tools,
+            FEATURE_TOOL_DISPATCH,
+            FEATURE_LAB_REGISTRY,
+            FEATURE_LAB_CATEGORY,
+        ),
+    ):
+        found = [t for t in tools() if t["function"]["name"] == name]
+        if found:
+            return list(
+                _entries_for_registry(
+                    found[-1:], table, registry, lambda _tool: category_name
+                )
+            )[0]
+    return None
 
 
 def select(catalog: Dict[str, ToolEntry], categories: Sequence[str]) -> List[ToolEntry]:
