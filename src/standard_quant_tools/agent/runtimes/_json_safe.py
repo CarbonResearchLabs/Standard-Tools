@@ -55,6 +55,10 @@ def finite_or_none(value: Any) -> Any:
     always finite, and a value that is not a number is not this function's
     to reinterpret.
     """
+    # A plain float, the bulk of any result, answers here what the checks
+    # below give it: `x - x` is 0.0 when it is finite and NaN otherwise.
+    if type(value) is float:
+        return value if value - value == 0.0 else None
     if (
         isinstance(value, numbers.Real)
         and not isinstance(value, numbers.Integral)

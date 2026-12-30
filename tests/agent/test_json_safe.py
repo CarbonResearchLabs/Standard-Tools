@@ -106,3 +106,46 @@ class TestEveryRuntimeUsesTheSharedOne:
             "these modules define their own instead of importing the shared "
             f"helper: {redefiners}"
         )
+
+
+class TestPlainFloatsAnswerAsBefore:
+    """A plain float is answered without the abstract-number checks. The
+    answer must be the one those checks give, for every kind of float."""
+
+    @staticmethod
+    def _reference(value):
+        import math
+        import numbers
+
+        if (
+            isinstance(value, numbers.Real)
+            and not isinstance(value, numbers.Integral)
+            and not math.isfinite(value)
+        ):
+            return None
+        return value
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            0.0,
+            -0.0,
+            5e-324,
+            -5e-324,
+            1.7976931348623157e308,
+            -1e-300,
+            2.5,
+            float("nan"),
+            float("-nan"),
+            float("inf"),
+            float("-inf"),
+        ],
+    )
+    def test_a_float_comes_back_as_the_same_object_or_none(self, value):
+        assert finite_or_none(value) is self._reference(value)
+
+    def test_a_float_subclass_still_takes_the_general_checks(self):
+        import numpy as np
+
+        for value in (np.float64("nan"), np.float64(-0.0), np.float32("inf")):
+            assert finite_or_none(value) is self._reference(value)
