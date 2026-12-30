@@ -29,12 +29,15 @@ from standard_quant_tools.modeling.dataset.panel_features import (
     _REQUIRED_COLUMNS,
     _aligned_groups,
     _batch,
-    _extract,
     compute_panel_features,
 )
 from standard_quant_tools.modeling.features.base import FeatureContext
 from standard_quant_tools.modeling.features.params import resolve_params
 from standard_quant_tools.modeling.features.registry import get_feature
+from standard_quant_tools.modeling.features.risk import (
+    atr_pct_from_atr,
+    pct_b_from_bands,
+)
 from standard_quant_tools.modeling.specs import FeatureSpec
 
 from .conftest import make_ohlcv, make_provider_mock
@@ -59,6 +62,28 @@ def _reference_indices_identical(ohlcv_by_entity: Mapping[str, pd.DataFrame]) ->
         elif not reference.equals(frame.index):
             return False
     return reference is not None
+
+
+def _reference_extract(
+    feature_id: str,
+    field: Optional[str],
+    indicator_frame: pd.DataFrame,
+    symbol: str,
+    close: pd.Series,
+) -> pd.Series:
+    """One entity's column out of a panel result, plus any transform, read
+    one entity at a time as the serving path first did."""
+    if feature_id == "risk.atr_pct":
+        return atr_pct_from_atr(indicator_frame[symbol], close)
+    if feature_id == "risk.bollinger_pct_b":
+        return pct_b_from_bands(
+            close,
+            indicator_frame[(symbol, "BB_Upper")],
+            indicator_frame[(symbol, "BB_Lower")],
+        )
+    if field is None:
+        return indicator_frame[symbol]
+    return indicator_frame[(symbol, field)]
 
 
 def _reference_compute_panel_features(
@@ -108,7 +133,7 @@ def _reference_compute_panel_features(
         for output_name, indicator, _, field in batch:
             frame = panel[indicator]
             out[output_name] = {
-                symbol: _extract(
+                symbol: _reference_extract(
                     feature_ids[output_name],
                     field,
                     frame,
