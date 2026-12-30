@@ -7,27 +7,91 @@
 
 # <img src="assets/chip-16.svg" height="28" alt=""> Performance
 
-Every number here is **measured, not projected**, on a Windows 11 /
-MSVC 19.44 / Python 3.12 development machine with 16 logical cores. Each row
-toggles the same module's own `HAS_CPP` flag and times both paths
-back-to-back, so it is an apples-to-apples comparison rather than separately
-run numbers.
+The C++ extension is optional. The first table compares two revisions with
+the extension enabled. The next section measures compiled kernels against
+their Python fallbacks. The [benchmark guide](../tests/bench/README.md)
+lists the runnable harnesses and the [changelog](../CHANGELOG.md) records
+the implementation changes.
 
-Two things to read this page with in mind. The C++ extension is **optional**
-— every kernel has a Python fallback, the API is identical either way, and
-the package is fully usable without a compiler. And several entries are
-honest disappointments kept beside their predictions, because a performance
-document that only records wins is not a record of anything.
+## December 2026 workflow timings
 
-For the methodology and a running log of edge-case bugs found while
-building and measuring this, see [CHANGELOG.md](../CHANGELOG.md); the
-harnesses every figure comes from are described in
-[tests/bench/README.md](../tests/bench/README.md). The modeling layer's
-kernels are the third honest finding below, which states the arithmetic
-ceiling on that work before its method.
+A shared gap can change the cost of an entire correlation matrix. Taking
+daily returns leaves the first row empty for every asset. Previously, that
+one row sent every pair through a separate missing-value loop. The new
+kernel walks the jointly finite rows in their original order and shares
+each column's running statistics. When the gaps differ, each affected pair
+still uses its own observations.
 
-Each row is the compiled path against the same module's own fallback, at
-the size named:
+The replay used unadjusted Databento XNAS.ITCH daily bars from January 2023
+through September 2026. From 338 symbols, we kept UTC weekdays with at
+least 300 closes, then the 331 symbols present on all 939 remaining dates.
+The mixed-gap control used the full weekday panel. No prices were filled.
+Coverage filtering makes this a computation benchmark, unsuitable for
+estimating historical investment returns.
+
+| Workload | `f5d308a` (ms) | Updated (ms) | Speedup |
+|---|---:|---:|---:|
+| Pearson correlation, shared missing first row | 145.85 | 5.74 | 25.4× |
+| Pearson correlation, dense | 5.25 | 5.38 | 0.98× |
+| Pearson correlation, mixed gaps | 158.49 | 151.53 | 1.05× |
+| One-day factor report | 69.06 | 54.16 | 1.28× |
+| 21-day factor report | 112.33 | 58.58 | 1.92× |
+| One-day forward returns alone | 4.49 | 2.32 | 1.94× |
+| 21-day forward returns alone | 48.49 | 4.84 | 10.0× |
+| Single-linkage ordering alone | 10.69 | 2.68 | 3.99× |
+| Hierarchical risk parity, full call | 55.36 | 49.47 | 1.12× |
+| Ledoit–Wolf covariance for screening | 31.71 | 17.99 | 1.76× |
+| Mean-variance weights, 100 symbols and four dates | 49.77 | 45.18 | 1.10× |
+| Granger test, SPY to AAPL, ten lags | 32.53 | 2.72 | 12.0× |
+| Bollinger bands, 331 symbols | 81.89 | 35.68 | 2.30× |
+| SPY MACD backtest, 250 combinations | 169.15 | 25.35 | 6.67× |
+
+**Method.** Windows x64, MSVC 19.44 Release, CPython 3.12.1, NumPy 2.5.5
+and pandas 3.1.2. OpenMP and BLAS were each set to one thread. Five pairs
+of fresh processes alternated launch order. Each cell is the median of the
+five process medians, with five warm calls per process or three for the
+weights case. Timers exclude imports and data loading. All 14 comparisons
+matched on the recorded outputs, excluding solver elapsed time. The nine
+workflows repeated with the extension disabled also matched. Concurrent
+tests added timing noise. Neither correlation control showed a clear change.
+
+**Where the gains apply.** The correlation shortcut needs at least eight
+columns sharing a finite-row mask. It packs two temporary panels and falls
+back to the pairwise loop if allocation fails. Single linkage caches the
+nearest neighbor of each row for finite, exactly symmetric inputs of at
+least 192 assets. Ties still follow row-major order. The full portfolio
+and factor report timings include other work, so their gains are smaller
+than those of the isolated operations.
+
+**Ranking and counting.** Using all 338 symbols on the 939 retained dates
+gave 317,382 rows of one-, five- and 20-bar price changes. Ten paired warm
+calls compared ranking and counting separately with computing both together.
+At four threads the median fell from 32.35 to 13.37 ms in C order and from
+29.32 to 14.40 ms in Fortran order. With one thread the corresponding
+times were 54.22 to 36.16 ms and 47.64 to 35.78 ms. Both output arrays
+matched byte for byte, including missing values.
+
+**Grid memory and cost sweeps.** On a separate sample of 1,196 SPY daily
+bars, building the signal matrix for 2,000 RSI combinations used 19.26 MB
+of peak traced allocations, down from 39.09 MB. The full grid took 31.84 ms
+versus 44.18 ms over eight alternating warm calls. A three-scenario fee
+sweep with break-even search at the close took 51.11 ms versus 90.97 ms
+over ten alternating warm calls. It still counts every trade while avoiding
+the unused lot ledger on each search step.
+
+**Walk-forward stacking.** An earlier change in `f5d308a` computed the
+reported evidence once, using the last successful training mask. Against
+`2bd13af`, the median of six alternating warm runs fell from 1,867 to
+194 ms with one native thread and from 1,898 to 202 ms with the extension
+disabled. This separate replay used 50 symbols, 300 score dates, a five-bar
+target and 13 fits. Predictions and fit counts matched.
+
+## Compiled kernels and their fallbacks
+
+The table below gives the comparison for each operation at the size shown.
+Measurements used Windows 11, MSVC 19.44 and Python 3.12 on a machine with
+16 logical cores. Where available, the module's `HAS_CPP` flag selected
+each backend in turn.
 
 | Operation | vs. numba (warm)¹ | vs. numba JIT cold-start² | Notes |
 |---|---|---|---|
@@ -59,7 +123,7 @@ the size named:
 | `label_uniqueness` (label-overlap weights) | **8–23×** | — | Concurrency by difference array, O(n) where sweeping each label's span is O(n·horizon). Not gated: since the argument conversion stopped going through pandas it wins at every size. Each entity's rows are sorted as (date, row) pairs, so rows of one entity on one date keep their row order, as the fallback's stable sort keeps them, and an entity already in date order is not sorted (0.89–0.94× the previous kernel's time on one thread at 31,680 and 500,000 rows). |
 | `rank_by_date` (per-date average rank) | **4.4–22×** | — | The one modelling operation where VECTORISING LOST: a numpy rewrite measured 395 ms against pandas' `groupby.rank` at 407 ms, and slower at five columns. 4.4× at 50 entities, 16.6–22× at 500. Ranks every column in one call, and an extraction rather than new arithmetic — `average_ranks` already implemented the tie semantics. |
 | `permutation_null_ic` (whole permutation loop) | **68–88×** | — | The loop crosses the boundary entire, not the correlation alone: a third of the cost was constructing per-draw pandas Series nobody reads. Ranks once, since shuffling values inside a date permutes their ranks. Two numpy attempts at the same idea measured 0.14× and 0.6×. Seeded reproducibly WITHIN a backend only, the contract `simulate_forward_paths` states. |
-| `hierarchical_risk_parity` (2 106 days × 235 assets) | **4.5×** (341ms → 77ms; `frame.corr()` 260ms → 8–11ms) | — | Against pandas' `frame.corr()`, not numba: the correlation matrix was 78–86% of the call. The `pearson_correlation` kernel is pandas' `nancorr` arithmetic per pair, bit for bit, with each complete column's Welford recursion computed once and reused in every pair it is in; a pair with a gap runs pandas' loop as written. Weights, cluster order and risk contributions are identical to the `frame.corr()` path on pandas 2.3.3 (4.46×) and 3.0.5 (4.68×, 295ms → 63ms). |
+| `hierarchical_risk_parity` (2 106 days × 235 assets) | **4.5×** (341ms → 77ms; `frame.corr()` 260ms → 8–11ms) | — | Against pandas' `frame.corr()`, not numba: the correlation matrix was 78–86% of the call. The `pearson_correlation` kernel is pandas' `nancorr` arithmetic per pair, bit for bit, with each complete column's Welford recursion computed once and reused in every pair it is in. Panels with shared gaps can also reuse those recursions. Other gapped pairs follow pandas' pairwise loop. Weights, cluster order and risk contributions are identical to the `frame.corr()` path on pandas 2.3.3 (4.46×) and 3.0.5 (4.68×, 295ms → 63ms). |
 | `rolling_hurst` (n = 2 000, window = 200) | **274×** vs. Python, plus a further ~10.5× from OpenMP + a one-pass DFA reformulation on top of the *original* C++ implementation (measured independently, at the same n/window) | — | Combining the two independently-measured ratios gives roughly ~2 900× vs. the pure-Python fallback at this size — not itself a single direct measurement, but both factors are real. |
 | `simulate_forward_paths` (n_simulations = 5 000, horizon = 60) | **2.0×** (74.8ms → 37.7ms) | — | No numba path ever existed for this one — was pure uncompiled Python. See OpenMP note below for the parallel path's own measured speedup. Since 2026-12-15 each path's Mersenne Twister seeds only the words its draws read, four paths' seeding at a time, with the standard engine's stream: on one thread 2.9–3.1× at 1,000–1,000,000 terminal paths × 252 days (1.55 s → 0.54 s at a million), 1.9–2.3× for the full paths, and 4.7–9.6× at 21 days. Same draws, bit for bit. |
 | `cusum_peaks` (200 AR(1) null paths × 2 105 steps) | **20×** (14.4ms → 0.71ms) | — | Against the numpy loop it replaces; there is no numba path. `cusum` gains 2.5× and `detect_basis_dislocation` 1.7× end to end. Bit-identical. The recursion clips at zero, so it has no filter or scan form, and every vectorized closed form measured slower than the loop. Serial on purpose: on 16 threads the kernel ran in a sixth of the time and its callers got 1.7× slower, because OpenMP's idle workers keep spinning beside the Python that runs next. |
@@ -834,9 +898,9 @@ size at which each goes parallel is 150,000 ns over the cost of one task:
 | `apply_preprocess_stats` | one value (rows × columns) | 2.2 | about 68,200 values | 50,000 values |
 | `cross_sectional_correlation`, Spearman | one row of a date | 40 | 3,750 rows | 50,000 rows |
 | `cross_sectional_correlation`, Pearson | one row of a date | 3.0 | 50,000 rows | 50,000 rows |
-| `pearson_correlation`, complete columns: each column's recursion | one value | 3.0 | 50,000 values: 252 rows × 199 columns | 50,000 values |
-| `pearson_correlation`, complete columns: the pair sums | one row of one pair | 0.15 (0.2 before the register tiles) | 1,000,000 row-pairs: 252 rows × 89 columns | 50,000 row-pairs |
-| `pearson_correlation`, pairs with a gap | one row of one pair | 3.0 | 50,000 row-pairs: 252 rows × 20 columns | 50,000 row-pairs |
+| `pearson_correlation`, complete columns or shared finite rows: each column's recursion | one value | 3.0 | 50,000 values: 252 rows × 199 columns | 50,000 values |
+| `pearson_correlation`, complete columns or shared finite rows: the pair sums | one row of one pair | 0.15 (0.2 before the register tiles) | 1,000,000 row-pairs: 252 rows × 89 columns | 50,000 row-pairs |
+| `pearson_correlation`, remaining gapped pairs | one row of one pair | 3.0 | 50,000 row-pairs: 252 rows × 20 columns | 50,000 row-pairs |
 | `standardize_by_date` | one value (rows × columns) | 4.5 | about 33,300 values | 50,000 values |
 | `rank_by_date` | one value (rows × columns) | 15 | 10,000 values | 50,000 values |
 | `permutation_null_ic` | one row of one permutation | 3.0 | 50,000 units | 50,000 units |

@@ -2568,13 +2568,9 @@ PYBIND11_MODULE(_sqt_core, m) {
         "date_codes is an integer array with every code in [0, n_dates);\n"
         "anything else raises ValueError. pd.factorize codes a NaT date as -1,\n"
         "so those rows need a code of their own or must be dropped first.");
-    m.def(
-        "rank_by_date",
-        [](Panel2D values,
-           py::object date_codes_obj,
-           py::ssize_t n_dates) -> py::array_t<double>
-        {
-            constexpr const char* fn = "rank_by_date";
+    const auto bind_rank = [&m](const char* fn, bool with_counts, const char* doc) {
+        m.def(fn, [fn, with_counts](Panel2D values, py::object date_codes_obj,
+                                    py::ssize_t n_dates) -> py::object {
             if (values.ndim() != 2)
                 throw std::invalid_argument("values must be 2-D (n_rows, n_cols)");
             const IndexArray date_codes = exact_int64(date_codes_obj, "date_codes", fn);
@@ -2595,6 +2591,13 @@ PYBIND11_MODULE(_sqt_core, m) {
             sqt::PanelLayout out_layout{};
             py::array_t<double> out =
                 panel_result(panel, values.shape(0), values.shape(1), out_layout);
+            py::object counts;
+            double* counts_ptr = nullptr;
+            if (with_counts) {
+                auto buffer = panel_result(panel, values.shape(0), values.shape(1), out_layout);
+                counts_ptr = buffer.mutable_data();
+                counts = std::move(buffer);
+            }
             const long long* codes = date_codes.data();
             double* out_ptr = out.mutable_data();
             bool ok = true;
@@ -2602,16 +2605,17 @@ PYBIND11_MODULE(_sqt_core, m) {
                 py::gil_scoped_release release;
                 ok = sqt::rank_by_date(panel.data, n_rows, n_cols, panel.layout, codes,
                                        static_cast<std::size_t>(n_dates), out_ptr,
-                                       out_layout);
+                                       out_layout, counts_ptr);
             }
             if (!ok)
-                throw std::runtime_error(
-                    "rank_by_date: could not allocate a buffer");
+                throw std::runtime_error(std::string(fn) + ": could not allocate a buffer");
+            if (with_counts) return py::make_tuple(out, counts);
             return out;
-        },
-        py::arg("values"),
-        py::arg("date_codes"),
-        py::arg("n_dates"),
+        }, py::arg("values"), py::arg("date_codes"), py::arg("n_dates"), doc);
+    };
+    bind_rank("_rank_and_counts", true,
+              "Ranks and nonmissing counts per date and column in the input layout.");
+    bind_rank("rank_by_date", false,
         "Average rank of every value within its own date's cross-section.\n\n"
         "Ranks are 1-based and ties take the mean of the ordinals they span,\n"
         "matching Series.rank(method='average'). Ranking is per COLUMN within\n"

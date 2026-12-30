@@ -139,6 +139,34 @@ class TestCompletePanels:
 
 
 class TestMissingValues:
+    @pytest.mark.parametrize("layout", ["C", "F", "reversed"])
+    @pytest.mark.parametrize("retained", [0, 1, 19, 20, 21, 257])
+    def test_shared_gaps_keep_row_order_and_count(self, layout, retained):
+        values = _panel(263, 17, seed=15) + 1e8
+        values[:, 3] = -0.0
+        missing = np.random.default_rng(8).permutation(len(values))[retained:]
+        values[missing] = np.resize([np.nan, np.inf, -np.inf], values.shape[1])
+        if layout == "reversed":
+            values = values[::-1, ::-1]
+        else:
+            values = np.asarray(values, order=layout)
+        dense = values[np.isfinite(values[:, 0])]
+        for min_periods in (1, 20, retained, retained + 1):
+            _check(values, min_periods)
+            _assert_same_bits(
+                _cpp.pearson_correlation(values, min_periods),
+                _cpp.pearson_correlation(dense, min_periods),
+            )
+
+    def test_one_late_mixed_row_keeps_pairwise_deletion(self):
+        values = _panel(264, 17, seed=16)
+        values[0] = np.nan
+        values[-1, -2:] = np.inf
+        got = _check(values, 263)
+        assert np.isfinite(got[0, 1])
+        assert np.isnan(got[0, -1])
+        _check(values, 262)
+
     @pytest.mark.parametrize("share", [0.02, 0.1, 0.3, 0.7])
     def test_scattered_gaps_in_every_column(self, share):
         values = _panel(300, 24, seed=int(share * 100))

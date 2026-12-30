@@ -406,6 +406,23 @@ def _distance(returns: pd.DataFrame) -> np.ndarray:
 
 
 class TestQuasiDiagonalOrderIsUnchanged:
+    @pytest.mark.parametrize("kind", ["ties", "equal", "asymmetric", "missing"])
+    def test_large_matrices_preserve_first_minimum_and_input(self, kind):
+        rng = np.random.default_rng(19)
+        values = rng.integers(0, 4, size=(200, 200)).astype(float)
+        distance = np.asfortranarray(values + values.T)
+        if kind == "equal":
+            distance.fill(0.5)
+        elif kind == "asymmetric":
+            distance[175, 34] = -1
+        elif kind == "missing":
+            distance[141, 12] = distance[12, 141] = np.nan
+        before = distance.copy()
+        assert construction._quasi_diagonal_order(
+            distance
+        ) == _reference_quasi_diagonal_order(distance)
+        np.testing.assert_array_equal(distance, before)
+
     @pytest.mark.parametrize("n_assets,seed", [(3, 0), (17, 1), (64, 2), (235, 3)])
     def test_factor_model_universe(self, n_assets, seed):
         distance = _distance(_factor_returns(n_assets, 600, seed))
@@ -487,6 +504,37 @@ class TestCovarianceMatrixIsUnchanged:
     products have since the CHANGELOG entry of 2026-10-04: at the caller's
     threads their last bits differ on some OpenBLAS builds, and these tests
     compare the code, not the thread count."""
+
+    @pytest.mark.parametrize("method", METHODS)
+    @pytest.mark.parametrize("reorder", [False, True])
+    def test_array_consumer_matches_named_lookup(self, method, reorder):
+        returns = _factor_returns(12, 160, 17)
+        returns.iloc[0, 3] = np.nan
+        names = list(returns.columns)
+        if reorder:
+            names.reverse()
+        public = covariance.estimate_covariance(
+            returns, method=method, periods_per_year=1
+        )
+        dense = covariance._covariance_for_assets(
+            returns, names, method=method, periods_per_year=1
+        )
+        matrix = public.pop("matrix")
+        expected = np.array([[matrix[a][b] for b in names] for a in names])
+        actual = dense.pop("matrix")
+        assert actual.flags.c_contiguous
+        assert actual.tobytes() == expected.tobytes()
+        assert dense.pop("assets") == names
+        assert public.pop("assets") == list(returns.columns)
+        assert dense == public
+
+    def test_array_consumer_cannot_silently_lose_an_asset(self):
+        returns = _factor_returns(4, 40, 1)
+        returns["unavailable"] = np.nan
+        with pytest.raises(KeyError, match="unavailable"):
+            covariance._covariance_for_assets(
+                returns, list(returns.columns), method="sample", periods_per_year=1
+            )
 
     @pytest.mark.parametrize("method", METHODS)
     def test_every_method(self, method):

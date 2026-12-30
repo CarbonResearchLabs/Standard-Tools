@@ -1,5 +1,35 @@
 # Changelog
 
+## 2026-12-30 — Faster backtests, panel statistics and portfolio construction
+
+On a daily panel of 331 symbols and 939 dates, the 21-day factor report took
+59 ms versus 112 ms in `f5d308a`. A 250-combination MACD grid on one symbol
+took 25 ms versus 169 ms. The [performance guide](Documentation/16_performance.md)
+gives the data selection, process counts and controls.
+
+- **Native statistics.** Pearson correlation reuses column statistics when
+  all assets share the same missing rows. With a missing initial return,
+  time fell from 146 to 5.7 ms. Dense panels and irregular gaps showed no
+  clear change. Ranking can now return each date's nonmissing counts in
+  the same call, including for rows whose own value is missing.
+- **Backtests and indicators.** Built-in strategy grids fill one contiguous
+  signal matrix and reuse MACD averages. Custom row builders still take
+  precedence. Cost sweeps skip unused trade logs. Aligned indicator panels
+  avoid redundant lookups and copies. Both backends now reject invalid
+  periods, nonfinite band widths and empty required histories consistently.
+- **Analysis and portfolios.** Factor reports reuse eligible ranks and
+  compound returns in date order. Granger tests build lagged arrays after
+  aligning calendars. Large symmetric clustering problems reuse row minima.
+  Internal covariance consumers avoid a dictionary round trip. Scenario
+  overflow now identifies the scenario even under strict NumPy error handling.
+- **Benchmarks.** Fixed a reused input variable that stopped the rolling
+  beta benchmark. Added shared-gap and mixed-gap correlation cases and
+  paired ranking workloads to the build harness.
+
+The preceding `f5d308a` change retained all walk-forward fits and computed
+stacking evidence only for the final fit. It also protected model names from
+target collisions, corrected sparse-date turnover and handled missing peers.
+
 ## A second profiled pass over the native kernels: rolling factor loadings 10–13×, Monte Carlo paths 3×, rolling Hurst 3–5×, panel transforms 2–7×, every output unchanged to the bit
 
 Each change below gives the previous build's output to the bit, checked old

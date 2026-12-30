@@ -187,14 +187,15 @@ def _min_variance_weights(sigma: np.ndarray) -> Optional[np.ndarray]:
 
 def _ledoit_wolf(window: np.ndarray, names: List[str]) -> np.ndarray:
     """The Ledoit-Wolf covariance `estimate_covariance` gives, per period."""
-    from standard_quant_tools.portfolio.covariance import estimate_covariance
+    from standard_quant_tools.portfolio.covariance import _covariance_for_assets
 
-    out = estimate_covariance(
+    out = _covariance_for_assets(
         pd.DataFrame(window, columns=names),
+        names,
         method="ledoit_wolf",
         periods_per_year=1,
     )
-    return np.array([[out["matrix"][r][c] for c in names] for r in names])
+    return out["matrix"]
 
 
 def _annualized_volatility(returns: np.ndarray, periods_per_year: int) -> float:

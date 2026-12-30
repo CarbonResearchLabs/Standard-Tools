@@ -18,7 +18,7 @@ import pandas as pd
 from standard_quant_tools.backtest.strategy_params import resolve_strategy_params
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.indicators.momentum import rsi
-from standard_quant_tools.indicators.trend import adx, macd, sma
+from standard_quant_tools.indicators.trend import adx, ema, macd, sma
 from standard_quant_tools.indicators.volatility import bollinger_bands
 from standard_quant_tools.indicators.volume import vwap
 
@@ -482,11 +482,24 @@ class _GridIndicators:
         self.close_series = df["Close"]
         self.close = self.close_series.to_numpy(dtype=float)
         self._cache: dict = {}
+        # Retain only the last MACD pair. Adjacent signal spans reuse the
+        # line without keeping a full series for every fast/slow combination.
+        self._macd_pair: tuple[int, int] | None = None
+        self._macd_line: pd.Series | None = None
 
     def get(self, key, compute):
         if key not in self._cache:
             self._cache[key] = compute()
         return self._cache[key]
+
+    def macd_line(self, fast: int, slow: int) -> pd.Series:
+        def average(period: int) -> pd.Series:
+            return self.get(("ema", period), lambda: ema(self.close_series, period))
+
+        if self._macd_pair != (fast, slow) or self._macd_line is None:
+            self._macd_line = average(fast) - average(slow)
+            self._macd_pair = (fast, slow)
+        return self._macd_line
 
 
 def _flag(mask) -> np.ndarray:
@@ -513,8 +526,17 @@ def _rsi_rows(ind: _GridIndicators, p: dict) -> np.ndarray:
 
 
 def _macd_rows(ind: _GridIndicators, p: dict) -> np.ndarray:
-    m = macd(ind.close_series, p["fast"], p["slow"], p["signal"])
-    return _flag(m["MACD"].to_numpy() > m["Signal"].to_numpy())
+    fast, slow, signal = p["fast"], p["slow"], p["signal"]
+    # The grid accepts inverted parameter axes, but macd itself refuses
+    # an inverted pair. Let it report that and any input errors in its
+    # usual order, including the name in @validate_series diagnostics.
+    if fast >= slow or not ind.get(
+        "finite_close", lambda: ind.close.size and np.isfinite(ind.close).all()
+    ):
+        m = macd(ind.close_series, fast, slow, signal)
+        return _flag(m["MACD"].to_numpy() > m["Signal"].to_numpy())
+    line = ind.macd_line(fast, slow)
+    return (line.to_numpy() > ema(line, signal).to_numpy()).astype(np.float64)
 
 
 def _bollinger_rows(ind: _GridIndicators, p: dict) -> np.ndarray:
@@ -601,14 +623,24 @@ def _grid_signal_rows(name: str):
     """
     build = _GRID_ROW_BUILDERS[name]
 
-    def rows(df: pd.DataFrame, param_dicts) -> list:
+    def generate(df: pd.DataFrame, param_dicts):
         ind = _GridIndicators(df)
-        out = []
         for params in param_dicts:
             resolved = resolve_strategy_params(name, params, check_relations=False)
-            out.append(build(ind, resolved))
+            yield build(ind, resolved)
+
+    def rows(df: pd.DataFrame, param_dicts) -> list:
+        return list(generate(df, param_dicts))
+
+    def matrix(df: pd.DataFrame, param_dicts) -> np.ndarray:
+        # The native batch reads one contiguous matrix. Materializing a
+        # list first keeps an entire second grid alive through np.vstack.
+        out = np.empty((len(param_dicts), len(df)), dtype=np.float64)
+        for i, row in enumerate(generate(df, param_dicts)):
+            out[i] = row
         return out
 
+    rows._matrix = matrix  # type: ignore[attr-defined]
     return rows
 
 
@@ -647,6 +679,12 @@ def _validating(name: str, fn):
 
 STRATEGY_REGISTRY = {
     name: _validating(name, fn) for name, fn in _RAW_STRATEGIES.items()
+}
+
+# Keep the original row builders by identity. A replacement decorated with
+# functools.wraps inherits the _matrix attribute but can emit different rows.
+_BUILTIN_GRID_ROWS = {
+    name: fn.grid_signal_rows for name, fn in STRATEGY_REGISTRY.items()
 }
 
 # Baselines are NOT strategies, and the distinction is load-bearing.

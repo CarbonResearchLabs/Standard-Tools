@@ -1587,12 +1587,23 @@ def _cap_constructed_weights(
     it), the row ends under its target and the shortfall is reported.
     """
     frame = weights.astype(float)
+    # Most score panels need no redistribution. Check both tails before
+    # constructing a Series for every date. fmax/fmin ignore NaNs, just
+    # like the row comparison, without allocating a panel of absolute values.
+    values = frame.to_numpy()
+    limit = max_position_pct + 1e-12
+    if not (
+        np.fmax.reduce(values, axis=None, initial=-np.inf) > limit
+        or np.fmin.reduce(values, axis=None, initial=np.inf) < -limit
+    ):
+        return frame, {"tickers": [], "n_dates": 0}
+
     capped_rows: Dict[Any, List[str]] = {}
     clipped_weight = 0.0
     shortfall = 0.0
     rows = []
     for date, row in frame.iterrows():
-        over = row.abs() > max_position_pct + 1e-12
+        over = row.abs() > limit
         if not bool(over.any()):
             rows.append(row)
             continue
@@ -2650,13 +2661,15 @@ def compare_cost_models(
     signals = STRATEGY_REGISTRY[input_data.strategy_type](df, **input_data.parameters)
 
     def _run(commission_pct: float, slippage_pct: float) -> Dict[str, Any]:
+        # Both engines report num_trades without returning the lot ledger.
+        # Building it on every bisection step also repeats the bar arithmetic.
         return run_strategy(
             df,
             signals,
             input_data.initial_capital,
             commission_pct=commission_pct,
             slippage_pct=slippage_pct,
-            include_trade_log=True,
+            include_trade_log=False,
             fill_price=input_data.fill_price,
             risk_free_rate=input_data.risk_free_rate,
             **strategy_financing_kwargs(input_data),

@@ -804,6 +804,39 @@ def _cluster_variance(covariance: np.ndarray, index: Sequence[int]) -> float:
     return float(weights @ sub @ weights)
 
 
+def _nearest_order(working: np.ndarray) -> List[int]:
+    """Single linkage on a finite symmetric matrix, diagonal masked to +inf.
+
+    Cache the first minimum of every row. The first row with the smallest
+    minimum gives exactly the row-major tie break of a flat argmin.
+    """
+    n = len(working)
+    members = [[i] for i in range(n)]
+    nearest = working.argmin(axis=1)
+    best = working[np.arange(n), nearest]
+    for _ in range(n - 1):
+        a = int(best.argmin())
+        b = int(nearest[a])
+        # Symmetry and the first-minimum rule imply a < b. Any row that
+        # chose b can now choose a at equal or smaller distance and with
+        # a lower column number. Other rows need only compare the new edge.
+        members[a].extend(members[b])
+        members[b].clear()
+        merged = working[a]
+        np.minimum(merged, working[b], out=merged)
+        merged[a] = merged[b] = np.inf
+        working[:, a] = merged
+        working[:, b] = np.inf
+        replace = (merged < best) | ((merged == best) & (nearest > a))
+        nearest[replace] = a
+        best[replace] = merged[replace]
+        best[b] = np.inf
+        # Only the surviving row has changed in more than two places.
+        nearest[a] = merged.argmin()
+        best[a] = merged[nearest[a]]
+    return members[0]
+
+
 def _quasi_diagonal_order(distance: np.ndarray) -> List[int]:
     """
     Single-linkage clustering, returning the leaf order.
@@ -820,10 +853,9 @@ def _quasi_diagonal_order(distance: np.ndarray) -> List[int]:
     whole HRP call. That work is redundant: single linkage satisfies
     `d(a u b, c) = min(d(a, c), d(b, c))`, so a merged cluster's distance
     to everything else is an elementwise minimum of two rows already
-    computed. Keeping a working matrix and applying that update makes each
-    merge O(n) instead of O(|a|*|b|*n), and the result is identical rather
-    than approximate -- it is the same algorithm with the arithmetic done
-    once instead of repeatedly.
+    computed. On large symmetric inputs a cached minimum per row also
+    reduces the search to O(n) per merge. Small matrices use a flat argmin
+    because the bookkeeping costs more than the search there.
 
     Tie-breaking is preserved: `argmin` returns the first minimum in
     row-major order over the active block, which is the order the nested
@@ -837,12 +869,16 @@ def _quasi_diagonal_order(distance: np.ndarray) -> List[int]:
     `np.ix_` each merge -- which was the cost, a fancy-indexed copy per merge.
     """
     n = distance.shape[0]
+    working = np.array(distance, dtype=float, copy=True, order="C")
+    cache = (
+        n >= 192 and np.isfinite(working).all() and np.array_equal(working, working.T)
+    )
+    np.fill_diagonal(working, np.inf)
+    if cache:
+        return _nearest_order(working)
+
     members = {i: [i] for i in range(n)}
     active: List[int] = list(range(n))
-
-    working = np.array(distance, dtype=float, copy=True)
-    np.fill_diagonal(working, np.inf)
-
     while len(active) > 1:
         a, b = divmod(int(np.argmin(working)), n)
         if a == b:
@@ -1938,8 +1974,11 @@ def portfolio_scenarios(
     rows: List[Dict[str, Any]] = []
     for name, shocks in scenarios.items():
         covered = [a for a in series.index if a in shocks]
-        uncovered = [a for a in series.index if a not in shocks]
-        impact = float(sum(series[a] * float(shocks[a]) for a in covered))
+        # Preserve the summation order and report the scenario by name even
+        # when the caller has configured NumPy to raise on overflow.
+        with np.errstate(over="ignore", invalid="ignore"):
+            contributions = [series[a] * float(shocks[a]) for a in covered]
+            impact = float(sum(contributions))
         if not math.isfinite(impact):
             raise ValidationError(
                 f"{who}: scenario {str(name)!r} moves the portfolio by more "
@@ -1951,7 +1990,7 @@ def portfolio_scenarios(
                 "scenario": str(name),
                 "portfolio_return": impact,
                 "n_positions_shocked": len(covered),
-                "n_positions_unchanged": len(uncovered),
+                "n_positions_unchanged": len(series) - len(covered),
                 "coverage": float(len(covered) / len(series)),
                 "sigma_move": (
                     float(impact / portfolio_volatility)
@@ -1959,10 +1998,7 @@ def portfolio_scenarios(
                     else None
                 ),
                 "largest_contributor": (
-                    max(
-                        ((a, float(series[a] * float(shocks[a]))) for a in covered),
-                        key=lambda pair: abs(pair[1]),
-                    )[0]
+                    max(zip(covered, contributions), key=lambda pair: abs(pair[1]))[0]
                     if covered
                     else None
                 ),

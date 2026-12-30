@@ -243,6 +243,29 @@ CAP = 0.5
 
 
 class TestTheCapRedistributesRatherThanTruncating:
+    def test_no_breach_preserves_nan_signed_zero_and_exact_threshold(self, monkeypatch):
+        limit = CAP + 1e-12
+        frame = pd.DataFrame([[np.nan, -0.0], [limit, -limit]])
+
+        def unexpected_iteration(*args):
+            pytest.fail("a panel below the cap needs no row iteration")
+
+        monkeypatch.setattr(pd.DataFrame, "iterrows", unexpected_iteration)
+        capped, summary = _cap_constructed_weights(frame, CAP)
+        assert summary == {"tickers": [], "n_dates": 0}
+        assert capped.to_numpy().tobytes() == frame.to_numpy().tobytes()
+
+    @pytest.mark.parametrize("direction", [-1, 1])
+    def test_one_ulp_beyond_the_cap_is_seen_even_with_missing_rows(self, direction):
+        breach = direction * np.nextafter(CAP + 1e-12, np.inf)
+        frame = pd.DataFrame({"A": [np.nan, breach], "B": [np.nan, 0.0]})
+        capped, summary = _cap_constructed_weights(frame, CAP)
+        assert capped.iloc[0].isna().all()
+        assert capped.iloc[1, 0] == direction * CAP
+        assert summary["n_dates"] == 1
+        assert summary["tickers"] == ["A"]
+        assert summary["shortfall"] == abs(breach) - CAP
+
     def test_a_planted_row_is_clipped_and_keeps_its_gross(self):
         frame = pd.DataFrame(
             {"AAPL": [0.9], "MSFT": [0.1]},

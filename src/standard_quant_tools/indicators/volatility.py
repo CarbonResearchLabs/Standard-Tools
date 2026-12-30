@@ -86,9 +86,8 @@ def bollinger_bands(
     # C++ failure), which would otherwise silently swallow a
     # ValidationError raised inside the try block and mask bad input
     # behind a confusing fallback instead of rejecting it.
-    refuse_infinities(series.to_numpy(dtype=np.float64), "series", "bollinger_bands")
-
     prices = series.to_numpy(dtype=np.float64)
+    refuse_infinities(prices, "series", "bollinger_bands")
     bands: Optional[np.ndarray] = None
 
     # ── C++ fast path ─────────────────────────────────────────────────────────
@@ -97,7 +96,8 @@ def bollinger_bands(
     # failure and silently answered from pandas instead.
     if HAS_CPP and _cpp_core is not None:
         try:
-            bands = np.array(_cpp_core.bollinger_bands(prices, period, num_std))
+            # The binding allocates a fresh writable ndarray on every call.
+            bands = _cpp_core.bollinger_bands(prices, period, num_std)
         except Exception as exc:
             logger.warning("[bollinger] C++ failed (%s) — using pandas", exc)
 

@@ -31,9 +31,8 @@ from standard_quant_tools.modeling.estimators.bounds import (
     ParamBound,
 )
 from standard_quant_tools.modeling.features.transforms import (
+    _ranks_and_counts,
     _refuse_infinite_training_values,
-    cross_sectional_counts,
-    rank_within_date,
     standardize_cross_sectional,
 )
 
@@ -283,8 +282,7 @@ class CrossSectionalRank(Preprocessor):
         if X.empty or X.shape[1] == 0:
             return X.copy()
         dates = np.asarray(ctx.dates)
-        ranks = rank_within_date(X, dates)
-        counts = cross_sectional_counts(X, dates)
+        ranks, counts = _ranks_and_counts(X, dates)
         with np.errstate(invalid="ignore", divide="ignore"):
             values = (ranks - 1.0) / (counts - 1.0) - 0.5
         return values.where(counts > 1)

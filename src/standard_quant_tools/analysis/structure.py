@@ -539,10 +539,20 @@ def granger_causality(
     p-value is computed from the F distribution's closed form rather than
     from scipy.
     """
+    cause_series = pd.Series(cause).astype(float)
+    effect_series = pd.Series(effect).astype(float)
+    # Keep pandas' historical order when aligning different calendars.
+    # Equal indexes already define the lag order, even if descending.
+    sort_dates = (
+        isinstance(cause_series.index, pd.DatetimeIndex)
+        and isinstance(effect_series.index, pd.DatetimeIndex)
+        and not cause_series.index.equals(effect_series.index)
+    )
     joined = pd.concat(
-        [pd.Series(cause).astype(float), pd.Series(effect).astype(float)],
+        [cause_series, effect_series],
         axis=1,
         keys=["cause", "effect"],
+        sort=sort_dates,
     ).dropna()
     if len(joined) < 10 * max_lag:
         raise ValidationError(
@@ -551,12 +561,14 @@ def granger_causality(
             "becomes meaningless when the design approaches the sample size."
         )
 
+    # The join above has already aligned the series and removed missing
+    # pairs. A lag of k therefore drops exactly the first k observations.
+    effect_values = joined["effect"].to_numpy(dtype=float)
+    cause_values = joined["cause"].to_numpy(dtype=float)
     results = []
     for lag in range(1, max_lag + 1):
-        restricted = _lagged_design(joined["effect"], [joined["effect"]], lag)
-        unrestricted = _lagged_design(
-            joined["effect"], [joined["effect"], joined["cause"]], lag
-        )
+        restricted = _lagged_design(effect_values, [effect_values], lag)
+        unrestricted = _lagged_design(effect_values, [effect_values, cause_values], lag)
         rss_r, n, k_r = restricted
         rss_u, _, k_u = unrestricted
         df_num = k_u - k_r
@@ -606,19 +618,23 @@ def granger_causality(
     }
 
 
-def _lagged_design(target: pd.Series, sources: Sequence[pd.Series], lag: int):
+def _lagged_design(target: np.ndarray, sources: Sequence[np.ndarray], lag: int):
     """Residual sum of squares of an OLS fit on lagged sources."""
-    columns = []
+    y = target[lag:]
+    # Preserve the layout of column_stack([intercept, shifted_frame]):
+    # a single lag column yields C order, multiple columns Fortran order.
+    # The order can affect the last bits of x @ beta.
+    width = len(sources) * lag
+    x = np.empty((len(y), width + 1), order="C" if width == 1 else "F")
+    x[:, 0] = 1.0
+    column = 1
     for source in sources:
         for shift in range(1, lag + 1):
-            columns.append(source.shift(shift))
-    design = pd.concat(columns, axis=1)
-    frame = pd.concat([target, design], axis=1).dropna()
-    y = frame.iloc[:, 0].to_numpy(dtype=float)
-    x = np.column_stack([np.ones(len(frame)), frame.iloc[:, 1:].to_numpy(dtype=float)])
+            x[:, column] = source[lag - shift : -shift]
+            column += 1
     beta, *_ = np.linalg.lstsq(x, y, rcond=None)
     residual = y - x @ beta
-    return float((residual**2).sum()), len(frame), x.shape[1]
+    return float((residual**2).sum()), len(y), x.shape[1]
 
 
 # See `_special`: this had 2 copies across the library, and the ones

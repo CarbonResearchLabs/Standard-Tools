@@ -232,6 +232,10 @@ bool standardize_by_date(const double* values,
  * the values that ARE there -- a date with one name absent ranks the rest
  * 1..n-1, exactly as pandas does.
  *
+ * A separate optional valid_counts buffer uses out_layout. Every row in
+ * a date receives its column's non-NaN count, even a missing row. Rows
+ * outside the date range receive NaN.
+ *
  * @return false if a working buffer could not be allocated.
  */
 bool rank_by_date(const double* values,
@@ -241,7 +245,8 @@ bool rank_by_date(const double* values,
                   const long long* date_codes,
                   std::size_t n_dates,
                   double* out,
-                  PanelLayout out_layout);
+                  PanelLayout out_layout,
+                  double* valid_counts = nullptr);
 
 
 /**

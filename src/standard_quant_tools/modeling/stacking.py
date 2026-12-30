@@ -53,7 +53,7 @@ from scipy.optimize import nnls
 
 from standard_quant_tools.error import ValidationError
 
-from .features.transforms import cross_sectional_counts, rank_within_date
+from .features.transforms import _ranks_and_counts
 
 #: Dates between refits when the caller names none: about a month.
 DEFAULT_REFIT_EVERY = 21
@@ -78,8 +78,7 @@ def centred_ranks(panel: pd.DataFrame) -> pd.DataFrame:
     and 1,000 dates looped, 22 ms in one call.
     """
     dates = panel.index.get_level_values(0).to_numpy()
-    ranks = rank_within_date(panel, dates)
-    counts = cross_sectional_counts(panel, dates)
+    ranks, counts = _ranks_and_counts(panel, dates)
     with np.errstate(invalid="ignore", divide="ignore"):
         centred = (ranks - 1.0) / (counts - 1.0) - 0.5
     return centred.where(counts > 1)

@@ -371,7 +371,7 @@ class TestLabelUniqueness:
             index = pd.date_range("2015-01-02", periods=n_bars, freq="B")
             ends = np.r_[
                 index[horizon:].to_numpy(),
-                np.repeat(np.datetime64("NaT"), min(horizon, n_bars)),
+                np.full(min(horizon, n_bars), "NaT", dtype=index.dtype),
             ][:n_bars]
             for i in range(n_bars):
                 rows.append((index[i], ends[i], f"E{entity}"))
@@ -425,7 +425,7 @@ class TestLabelUniqueness:
         for entity in range(200):
             freq = "B" if entity % 2 else "2B"
             index = pd.date_range("2015-01-02", periods=252, freq=freq)
-            ends = np.r_[index[5:].to_numpy(), np.repeat(np.datetime64("NaT"), 5)]
+            ends = np.r_[index[5:].to_numpy(), np.full(5, "NaT", dtype=index.dtype)]
             for i in range(252):
                 rows.append((index[i], ends[i], f"E{entity}"))
         frame = pd.DataFrame(rows, columns=["date", "end", "entity"])
@@ -445,7 +445,7 @@ class TestLabelUniqueness:
         dates = np.tile(
             pd.date_range("2015-01-02", periods=300, freq="B").to_numpy(), 200
         )
-        ends = np.full(n, np.datetime64("NaT"), dtype="datetime64[ns]")
+        ends = np.full(n, "NaT", dtype="datetime64[ns]")
         entities = np.repeat([f"E{i}" for i in range(200)], 300)
         out = weights_module.label_uniqueness_weights(dates, ends, entities)
         np.testing.assert_allclose(out, np.ones(n), rtol=0, atol=1e-12)
@@ -482,7 +482,7 @@ class TestLabelUniqueness:
             row_ends = np.where(
                 ahead < index.size,
                 index[np.minimum(ahead, index.size - 1)],
-                np.datetime64("NaT"),
+                np.datetime64("NaT", "ns"),
             ).astype("datetime64[ns]")
             dates.append(row_dates)
             ends.append(row_ends)
@@ -571,6 +571,23 @@ class TestRankWithinDate:
         dates = np.array([1, 0, 1, 0])
         ranked = rank_within_date(frame, dates)["m0"].to_numpy()
         assert ranked.tolist() == [1.0, 2.0, 2.0, 1.0]
+
+    @pytest.mark.parametrize("native", [True, False])
+    def test_paired_ranks_keep_missing_dates_and_labels(self, native, monkeypatch):
+        if not native:
+            monkeypatch.setattr(transforms, "HAS_CPP", False)
+        frame = pd.DataFrame(
+            {"x": [2.0, 1.0, np.nan, 2.0], "y": [np.nan, 3.0, 4.0, np.nan]},
+            index=pd.Index([3, 0, 5, 1], name="row"),
+        )
+        dates = np.array(["NaT", "2026-01-01", "2026-01-01", "NaT"], dtype="M8[D]")
+        ranks, counts = transforms._ranks_and_counts(frame, dates)
+        pd.testing.assert_frame_equal(
+            ranks, rank_within_date(frame, dates), check_exact=True
+        )
+        pd.testing.assert_frame_equal(
+            counts, cross_sectional_counts(frame, dates), check_exact=True
+        )
 
     def test_counts_match_pandas(self, kind="nan") -> None:
         frame, dates = self._panel(kind)
@@ -958,7 +975,7 @@ class TestNaTDates:
     def _panel():
         rng = np.random.default_rng(5)
         dates = np.repeat(pd.date_range("2021-01-04", periods=6).to_numpy(), 5)
-        dates[[3, 11, 12, 27]] = np.datetime64("NaT")
+        dates[[3, 11, 12, 27]] = "NaT"
         frame = pd.DataFrame(rng.normal(0, 1, (30, 3)), columns=["a", "b", "c"])
         return frame, dates
 
@@ -993,7 +1010,7 @@ class TestNaTDates:
 
         index = pd.date_range("2020-01-01", periods=12, freq="B").to_numpy()
         dates = np.tile(index, 2)
-        ends = np.tile(np.r_[index[3:], np.repeat(np.datetime64("NaT"), 3)], 2)
+        ends = np.tile(np.r_[index[3:], np.full(3, "NaT", dtype=index.dtype)], 2)
         entities = np.array(["A"] * 12 + [None] * 12, dtype=object)
         native = weights_module.label_uniqueness_weights(dates, ends, entities)
         monkeypatch.setattr(weights_module, "HAS_CPP", False)

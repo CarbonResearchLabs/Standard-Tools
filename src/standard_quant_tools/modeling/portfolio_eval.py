@@ -1083,7 +1083,7 @@ def mean_variance_weights(
     # Per-period volatility to annualized: sqrt(rebalances a year).
     annualize = math.sqrt(float(periods_per_year) / holding)
 
-    from standard_quant_tools.portfolio.covariance import estimate_covariance
+    from standard_quant_tools.portfolio.covariance import _covariance_for_assets
     from standard_quant_tools.portfolio.rebalance_optimizer import optimize_rebalance
 
     scores_on = score_panel.loc[schedule].to_numpy(dtype=float)
@@ -1170,21 +1170,19 @@ def mean_variance_weights(
         names_now = [names[i] for i in present]
         sample = window[:, present]
         volatility = sample.std(axis=0, ddof=1)
-        covariance = estimate_covariance(
+        covariance = _covariance_for_assets(
             pd.DataFrame(sample, columns=names_now),
+            names_now,
             method=optimizer.covariance,
             periods_per_year=1,
         )
-        matrix = covariance["matrix"]
+        per_bar = covariance["matrix"]
         record["shrinkage"] = covariance["shrinkage_intensity"]
         record["n_covariance_warnings"] = len(covariance["warnings"])
         if covariance["warnings"]:
             covariance_warnings = [
                 f"{pd.Timestamp(date).date()}: {w}" for w in covariance["warnings"]
             ]
-        per_bar = np.array(
-            [[matrix[a][b] for b in names_now] for a in names_now], dtype=float
-        )
         z = cross_sectional_z(prediction[present], optimizer.score)
         alpha = ic_used * volatility * z * horizon_scale
         start = previous[present]

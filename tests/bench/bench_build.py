@@ -279,13 +279,13 @@ def cases():
             True,
         ),
     )
-    x = rng.normal(0.0003, 0.012, 5_000)
-    means = np.quantile(x, np.linspace(0.1, 0.9, 4))
-    variances = np.full(4, x.var(ddof=1))
+    regime_returns = rng.normal(0.0003, 0.012, 5_000)
+    means = np.quantile(regime_returns, np.linspace(0.1, 0.9, 4))
+    variances = np.full(4, regime_returns.var(ddof=1))
     case(
         "regime_em 5000 x 4, 10 iterations",
         False,
-        lambda: c.regime_em(x, means, variances, np.full(4, 0.25), 10),
+        lambda: c.regime_em(regime_returns, means, variances, np.full(4, 0.25), 10),
     )
     n = 200_000
     actions = rng.choice([0, 0, 0, 1, 1, 2, 4], size=n).astype(np.int64)
@@ -305,6 +305,38 @@ def cases():
         False,
         lambda: c.order_lifetimes(orders, n, actions, snapshot, stamps),
     )
+    # A first difference removes the first observation for every name.
+    # One additional gap must put the same panel back on the pairwise path.
+    shared = returns.copy(order="F")
+    shared[0] = np.nan
+    mixed = shared.copy(order="F")
+    mixed[1, 0] = np.nan
+    case(
+        "pearson_correlation shared gap 2106 x 235",
+        True,
+        lambda: c.pearson_correlation(shared, 1),
+    )
+    case(
+        "pearson_correlation mixed gaps 2106 x 235",
+        True,
+        lambda: c.pearson_correlation(mixed, 1),
+    )
+    # Three forecast columns with ties and different coverage by date.
+    codes = np.repeat(np.arange(1000, dtype=np.int64), 300)
+    forecasts = np.asfortranarray(rng.normal(size=(codes.size, 3)).round(2))
+    forecasts[::17, 1] = np.nan
+    forecasts[::11, 2] = np.nan
+    case(
+        "rank_by_date 300k x 3",
+        True,
+        lambda: c.rank_by_date(forecasts, codes, 1000),
+    )
+    if hasattr(c, "_rank_and_counts"):
+        case(
+            "rank and counts 300k x 3",
+            True,
+            lambda: c._rank_and_counts(forecasts, codes, 1000),
+        )
     return out
 
 

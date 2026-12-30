@@ -418,6 +418,54 @@ class TestPartialCorrelation:
 
 
 class TestGranger:
+    def test_calendar_alignment_preserves_the_lag_order(self):
+        rng = np.random.default_rng(26)
+        cause = pd.Series(rng.normal(size=N), index=IDX[::-1])
+        effect = pd.Series(rng.normal(size=N), index=cause.index)
+        expected = granger_causality(cause.to_numpy(), effect.to_numpy())
+        assert granger_causality(cause, effect) == expected
+        shorter = cause.iloc[1:]
+        aligned = shorter.sort_index()
+        expected = granger_causality(aligned, effect.loc[aligned.index])
+        assert granger_causality(shorter, effect) == expected
+
+    @pytest.mark.parametrize("case", ["gaps", "duplicates", "collinear", "near"])
+    def test_array_design_matches_shifted_frames_exactly(self, monkeypatch, case):
+        from standard_quant_tools.analysis import structure
+
+        rng = np.random.default_rng(18)
+        cause = pd.Series(rng.normal(size=N), index=IDX)
+        effect = pd.Series(rng.normal(size=N), index=IDX)
+        if case == "gaps":
+            cause = cause.drop(IDX[::11])
+            effect.iloc[::13] = np.nan
+        elif case == "duplicates":
+            cause.index = effect.index = IDX[: N // 2].repeat(2)
+        elif case == "collinear":
+            effect = cause.copy()
+        else:
+            effect = cause + effect * 1e-10
+
+        def shifted_fit(target, sources, lag):
+            columns = [
+                pd.Series(source).shift(k)
+                for source in sources
+                for k in range(1, lag + 1)
+            ]
+            design = pd.concat(columns, axis=1)
+            frame = pd.concat([pd.Series(target), design], axis=1).dropna()
+            y = frame.iloc[:, 0].to_numpy(dtype=float)
+            x = np.column_stack(
+                [np.ones(len(frame)), frame.iloc[:, 1:].to_numpy(dtype=float)]
+            )
+            beta, *_ = np.linalg.lstsq(x, y, rcond=None)
+            residual = y - x @ beta
+            return float((residual**2).sum()), len(y), x.shape[1]
+
+        result = granger_causality(cause, effect, max_lag=5)
+        monkeypatch.setattr(structure, "_lagged_design", shifted_fit)
+        assert result == granger_causality(cause, effect, max_lag=5)
+
     @staticmethod
     def _lead_lag(lag=2, seed=0):
         rng = np.random.default_rng(seed)

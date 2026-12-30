@@ -158,12 +158,19 @@ def _forward_returns(returns: pd.DataFrame, horizon: int) -> pd.DataFrame:
     n = values.shape[0]
     if horizon >= n:
         return pd.DataFrame(np.nan, index=returns.index, columns=returns.columns)
-    growth = np.ones_like(values)
-    for k in range(1, horizon + 1):
-        shifted = np.full_like(values, np.nan)
-        shifted[: n - k] = values[k:]
-        growth = growth * (1.0 + shifted)
-    return pd.DataFrame(growth - 1.0, index=returns.index, columns=returns.columns)
+    # Add one once per bar. Only the first n - horizon rows have a full
+    # window. Multiply their factors in chronological order, including
+    # missing bars and total losses, with no division by a prior product.
+    factors = 1.0 + values[1:]
+    out = np.empty_like(values)
+    end = n - horizon
+    growth = out[:end]
+    growth[:] = factors[:end]
+    for offset in range(1, horizon):
+        growth *= factors[offset : offset + end]
+    growth -= 1.0
+    out[end:] = np.nan
+    return pd.DataFrame(out, index=returns.index, columns=returns.columns)
 
 
 def _align(
@@ -221,11 +228,18 @@ def _nw_test(values: np.ndarray, lag: int) -> Tuple[Optional[float], Optional[fl
 
 def _ic(score: np.ndarray, fwd: np.ndarray, method: str) -> np.ndarray:
     mask = np.isfinite(score) & np.isfinite(fwd)
+    return _ic_and_scores(score, fwd, method, mask)[0]
+
+
+def _ic_and_scores(
+    score: np.ndarray, fwd: np.ndarray, method: str, mask: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return IC and the paired scores used for it (ranks for Spearman)."""
     s = np.where(mask, score, np.nan)
     f = np.where(mask, fwd, np.nan)
     if method == "spearman":
         s, f = _row_ranks(s), _row_ranks(f)
-    return _row_corr(s, f)
+    return _row_corr(s, f), s
 
 
 def _spearman_1d(x: np.ndarray, y: np.ndarray) -> Optional[float]:
@@ -319,7 +333,7 @@ def evaluate_factor(
 
     valid = np.isfinite(score) & np.isfinite(fwd)
     counts = valid.sum(axis=1)
-    ic_all = _ic(score, fwd, method)
+    ic_all, paired_scores = _ic_and_scores(score, fwd, method, valid)
     enough = counts >= min_names
     evaluated = enough & np.isfinite(ic_all)
     n_thin = int((~enough & (counts > 0)).sum())
@@ -420,10 +434,13 @@ def evaluate_factor(
         )
 
     # quantile portfolios
-    s_eval = np.where(valid, score, np.nan)[evaluated]
-    f_eval = np.where(valid, fwd, np.nan)[evaluated]
-    ranks = _row_ranks(s_eval)
-    n_row = np.isfinite(s_eval).sum(axis=1)[:, None]
+    # Spearman already ranked the same eligible names on every date.
+    # A missing score has no bucket, so its return cannot enter a sum.
+    ranks = paired_scores[evaluated]
+    if method == "pearson":
+        ranks = _row_ranks(ranks)
+    f_eval = fwd[evaluated]
+    n_row = counts[evaluated, None]
     with np.errstate(invalid="ignore"):
         quantile = np.ceil(ranks * n_quantiles / n_row)
     quantile = np.clip(quantile, 1, n_quantiles)

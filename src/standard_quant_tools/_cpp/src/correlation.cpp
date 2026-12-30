@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <new>
 #include <vector>
 
 #ifdef _OPENMP
@@ -99,7 +100,7 @@ inline int thread_budget() {
 }  // namespace
 
 void pearson_correlation_into(const double* values,
-                              std::size_t n_rows,
+                              std::size_t total_rows,
                               std::size_t n_cols,
                               std::ptrdiff_t row_stride,
                               std::ptrdiff_t col_stride,
@@ -108,7 +109,12 @@ void pearson_correlation_into(const double* values,
     if (n_cols == 0) return;
     const char* fn = "pearson_correlation";
     const long long n_cols_ll = numerics::checked_narrow_to_ll(n_cols, fn);
-    const long long nobs_complete = numerics::checked_narrow_to_ll(n_rows, fn);
+    const long long input_rows = numerics::checked_narrow_to_ll(total_rows, fn);
+    if (input_rows < 2 || input_rows < min_periods) {
+        std::fill_n(out, numerics::checked_mul(n_cols, n_cols, fn),
+                    std::numeric_limits<double>::quiet_NaN());
+        return;
+    }
 
     // Which columns are finite on every row. A pair of two such columns sees
     // every row, which is what lets its Welford sequences be shared.
@@ -117,16 +123,46 @@ void pearson_correlation_into(const double* values,
     complete.reserve(n_cols);
     for (std::size_t k = 0; k < n_cols; ++k) {
         bool finite = true;
-        for (std::size_t i = 0; i < n_rows && finite; ++i)
+        for (std::size_t i = 0; i < total_rows && finite; ++i)
             finite = numerics::is_finite(element(values, row_stride, col_stride, i, k));
         if (finite) {
             is_complete[k] = 1;
             complete.push_back(k);
         }
     }
-    const std::size_t kc = complete.size();
+    // A first return can be missing for every asset. If every row is
+    // entirely finite or entirely absent, all pairs still see one shared
+    // sequence. Keep its original row indices for packing, so no copy of
+    // the input panel is needed. A single mixed row requires the original
+    // pairwise loop. Below one column block the extra packing rarely pays.
+    std::vector<std::size_t> retained;
+    const auto shared_rows = [&]() {
+        for (std::size_t i = 0; i < total_rows; ++i) {
+            const bool present = numerics::is_finite(
+                element(values, row_stride, col_stride, i, 0));
+            for (std::size_t k = 1; k < n_cols; ++k) {
+                if (numerics::is_finite(element(values, row_stride, col_stride, i, k))
+                    != present) {
+                    return false;
+                }
+            }
+            if (present) retained.push_back(i);
+        }
+        return true;
+    };
 
-    if (kc > 0) {
+    const auto run_blocked = [&](std::size_t n_rows) {
+        const long long nobs_complete = static_cast<long long>(n_rows);
+        if (nobs_complete < 2 || nobs_complete < min_periods) {
+            std::fill_n(out, numerics::checked_mul(n_cols, n_cols, fn),
+                        std::numeric_limits<double>::quiet_NaN());
+            return;
+        }
+        if (complete.empty()) {
+            for (std::size_t k = 0; k < n_cols; ++k) complete.push_back(k);
+        }
+        const std::size_t kc = complete.size();
+
         // D[i, a] = v - mean after row i's update and E[i, a] = v - mean
         // before it, for complete column a, packed by blocks of columns:
         // block k's row i is the 8 doubles at (k * n_rows + i) * 8, +0.0
@@ -142,6 +178,7 @@ void pearson_correlation_into(const double* values,
         double* const ssq_data = ssq.data();
         double* const acc_data = acc.data();
         const std::size_t* const complete_data = complete.data();
+        const std::size_t* const row_indices = retained.empty() ? nullptr : retained.data();
         const long long n_blocks_ll = numerics::checked_narrow_to_ll(n_blocks, fn);
 
         // Pass 1: each complete column's Welford recursion, once. Every row
@@ -168,7 +205,8 @@ void pearson_correlation_into(const double* values,
             }
             for (std::size_t i = 0; i < n_rows; ++i) {
                 const double inv = 1.0 / static_cast<double>(i + 1);
-                const double* row = values + static_cast<std::ptrdiff_t>(i) * row_stride;
+                const std::size_t src = row_indices ? row_indices[i] : i;
+                const double* row = values + static_cast<std::ptrdiff_t>(src) * row_stride;
                 double* d_row = d_data + (a0 * n_rows + i * kColumnBlock);
                 double* e_row = e_data + (a0 * n_rows + i * kColumnBlock);
                 for (std::size_t j = 0; j < width; ++j) {
@@ -247,14 +285,30 @@ void pearson_correlation_into(const double* values,
                 out[y * n_cols + x] = r;
             }
         }
+    };
+
+    if (!complete.empty()) {
+        run_blocked(total_rows);
+    } else if (n_cols >= kColumnBlock) {
+        try {
+            if (shared_rows()) {
+                run_blocked(retained.size());
+                return;
+            }
+        } catch (const std::bad_alloc&) {
+            // Shared gaps used to need no packing buffers. Keep the same
+            // pairwise calculation available under memory pressure.
+            complete.clear();
+        }
+        std::vector<std::size_t>().swap(retained);
     }
 
     // Every pair with a missing value in either column: pandas' loop as
     // written, over that pair's own complete rows.
-    if (kc < n_cols) {
+    if (complete.size() < n_cols) {
         const unsigned char* const complete_flag = is_complete.data();
         const omp_policy::parallel_call gapped_call(
-            n_cols, n_rows * n_cols / 2, omp_policy::cost::correlation_gapped_pairs);
+            n_cols, total_rows * n_cols / 2, omp_policy::cost::correlation_gapped_pairs);
 #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic, 1) \
             if (gapped_call.parallel()) \
@@ -265,7 +319,7 @@ void pearson_correlation_into(const double* values,
             for (std::size_t y = 0; y <= x; ++y) {
                 if (complete_flag[x] && complete_flag[y]) continue;
                 const double r =
-                    nancorr_pair(values, row_stride, col_stride, n_rows, x, y, min_periods);
+                    nancorr_pair(values, row_stride, col_stride, total_rows, x, y, min_periods);
                 out[x * n_cols + y] = r;
                 out[y * n_cols + x] = r;
             }

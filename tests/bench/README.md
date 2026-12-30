@@ -28,11 +28,11 @@ run by hand (or by a dedicated CI job), not as part of the suite.
     # SQT_PGO_GENERATE=ON extension; see Documentation/30_build_guide.md)
     python tests/bench/pgo_training.py
 
-The baseline these produced on 2026-08-21 is what
-[Documentation/16_performance.md](../../Documentation/16_performance.md)
-reports: every kernel and universe-scale figure there comes from
-`bench_kernels.py` or `bench_universe.py`, so a published number can be
-re-measured rather than taken on trust.
+The [performance guide](../../Documentation/16_performance.md) separates
+backend comparisons, build comparisons and daily market-data replays.
+The harnesses here generate their own inputs. They exercise the same code
+paths without requiring a data subscription. The guide gives the dates,
+coverage rules and timing method for the separate market-data results.
 
 `bench_options.py` backs the option-chain table in the same document.
 
@@ -44,6 +44,15 @@ Two builds can be measured side by side without rebuilding in between by
 copying `src/standard_quant_tools/` (extension included) to two directories
 and pointing `PYTHONPATH` at each: the copied C++ sources travel with the
 copy, so the import-time source check still matches.
+
+The current build has 27 cases. For Pearson correlation the same
+2,106 × 235 Fortran-ordered panel runs dense, with its first row missing,
+and with one extra missing value in a single column. The last case checks
+the pairwise path. Two more cases use 300,000 rows of three forecasts
+with ties and different missing values. One returns ranks alone and the
+other also returns counts. The combined case runs only on builds that
+provide it. The workflow comparison in the guide includes the cost of
+obtaining counts separately on the baseline.
 
 `bench_universe.py` measures per-unit costs on a small universe and multiplies
 out to 500/2,000 tickers. The multiplication is printed alongside the measured

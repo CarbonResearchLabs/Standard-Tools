@@ -52,6 +52,27 @@ def test_rank_by_date_is_pandas_rank(n_names):
     assert got.tobytes() == want.tobytes()
 
 
+@pytest.mark.parametrize("order", ["C", "F", "reversed"])
+@pytest.mark.parametrize("n_names", [1, 31, 257, 1031])
+def test_counts_share_the_ranking_mask_and_layout(order, n_names):
+    codes, values = _panel(6, n_names, 49)
+    values[codes == 3, 1] = np.nan
+    order_by_row = np.random.default_rng(4).permutation(len(values))
+    codes = codes[order_by_row]
+    values = values[order_by_row]
+    if order == "reversed":
+        codes, values = codes[::-1].copy(), values[::-1, ::-1]
+    else:
+        values = np.asarray(values, order=order)
+    values.flags.writeable = False
+    ranks, counts = _cpp._rank_and_counts(values, codes, 7)
+    expected = pd.DataFrame(values).groupby(codes).transform("count")
+    assert ranks.tobytes() == _cpp.rank_by_date(values, codes, 7).tobytes()
+    assert counts.tobytes() == expected.to_numpy(dtype=float).tobytes()
+    assert ranks.flags.f_contiguous == counts.flags.f_contiguous == (order == "F")
+    assert not np.shares_memory(ranks, counts)
+
+
 @pytest.mark.parametrize("n_names", [255, 256, 300, 4099])
 def test_spearman_is_pearson_of_pandas_ranks(n_names):
     codes, values = _panel(4, n_names, 100 + n_names)

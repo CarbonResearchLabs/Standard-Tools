@@ -225,10 +225,22 @@ class TestPortfolioScenarios:
             portfolio_scenarios({"A": 0.5, "B": 0.5}, {"crash": {"A": NAN}})
 
     def test_a_return_past_the_float_range_is_refused(self):
-        with pytest.raises(ValidationError, match="more than the float range"):
+        with (
+            np.errstate(over="raise", invalid="raise"),
+            pytest.raises(ValidationError, match="more than the float range"),
+        ):
             portfolio_scenarios(
                 {"A": 1e300, "B": 1e300}, {"up": {"A": 1e10, "B": 1e10}}
             )
+
+    def test_equal_absolute_contributions_keep_the_first_covered_asset(self):
+        result = portfolio_scenarios(
+            {"A": 0.5, "B": 0.25, "C": 0.25}, {"tie": {"C": -0.5, "B": 0.5}}
+        )
+        row = result["worst_scenario"]
+        assert row["largest_contributor"] == "B"
+        assert row["portfolio_return"] == 0.0
+        assert row["n_positions_unchanged"] == 1
 
     def test_a_repeated_weight_is_refused(self):
         with pytest.raises(ValidationError, match=r"\['A'\] appear more than once"):

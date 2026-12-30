@@ -850,7 +850,8 @@ bool rank_by_date(const double* values,
                   const long long* date_codes,
                   std::size_t n_dates,
                   double* out,
-                  PanelLayout out_layout) {
+                  PanelLayout out_layout,
+                  double* valid_counts) {
     if (out == nullptr || n_cols == 0) return true;
     if (n_rows == 0 || values == nullptr || date_codes == nullptr) return true;
 
@@ -864,6 +865,9 @@ bool rank_by_date(const double* values,
         return false;
     fill_rows_outside_dates(date_codes, n_rows, n_cols, n_dates,
                             offsets[n_dates], out, out_layout);
+    if (valid_counts)
+        fill_rows_outside_dates(date_codes, n_rows, n_cols, n_dates,
+                                offsets[n_dates], valid_counts, out_layout);
 
     bool alloc_error = false;
 
@@ -906,6 +910,11 @@ bool rank_by_date(const double* values,
                     ++n_valid;
                 }
                 out[out_layout.at(row, c)] = std::numeric_limits<double>::quiet_NaN();
+            }
+            if (valid_counts) {
+                for (std::size_t i = 0; i < n; ++i)
+                    valid_counts[out_layout.at(order[base + i], c)] =
+                        static_cast<double>(n_valid);
             }
             if (n_valid == 0) continue;
             // The per-date segments are small, so the parallel sort inside

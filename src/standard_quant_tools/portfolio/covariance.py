@@ -72,6 +72,52 @@ def estimate_covariance(
     1 means almost nothing in the sample estimate survived, which is itself
     a finding about the data rather than a failure of the method.
     """
+    result = _estimate_covariance_array(
+        returns, method=method, halflife=halflife, periods_per_year=periods_per_year
+    )
+    result["matrix"] = _named_matrix(result)
+    return result
+
+
+def _named_matrix(result: Dict[str, Any]) -> Dict[Any, Dict[Any, float]]:
+    # Box each row once at the public boundary.
+    assets = result["assets"]
+    return {
+        row: dict(zip(assets, values))
+        for row, values in zip(assets, result["matrix"].tolist())
+    }
+
+
+def _covariance_for_assets(
+    returns: pd.DataFrame,
+    assets: List[str],
+    *,
+    method: str,
+    periods_per_year: int,
+    halflife: Optional[float] = 60.0,
+) -> Dict[str, Any]:
+    """The estimate with a dense matrix in the caller's requested order."""
+    result = _estimate_covariance_array(
+        returns, method=method, halflife=halflife, periods_per_year=periods_per_year
+    )
+    if result["assets"] == assets and returns.columns.is_unique:
+        result["matrix"] = np.ascontiguousarray(result["matrix"], dtype=float)
+    else:
+        # Preserve name lookups (including a KeyError for a dropped asset)
+        # if the surviving columns do not match the consumer's order.
+        matrix = _named_matrix(result)
+        result["matrix"] = np.array([[matrix[a][b] for b in assets] for a in assets])
+        result["assets"] = list(assets)
+    return result
+
+
+def _estimate_covariance_array(
+    returns: pd.DataFrame,
+    *,
+    method: str,
+    halflife: Optional[float],
+    periods_per_year: int,
+) -> Dict[str, Any]:
     if method not in METHODS:
         raise ValidationError(
             f"unknown covariance method {method!r}; expected one of {list(METHODS)}"
@@ -138,18 +184,10 @@ def estimate_covariance(
     smallest = float(eigenvalues.min())
     condition = float(eigenvalues.max() / smallest) if smallest > 0 else float("inf")
 
-    # The names once and the rows as Python floats once. Iterating the
-    # column Index inside the comprehension and boxing `annual[i, j]` cell
-    # by cell was nearly half of a sample-covariance call at 235 assets,
-    # for the same dict: `tolist()` yields the same floats `float()` did.
-    assets = list(frame.columns)
     return {
         "method": method,
-        "matrix": {
-            row: dict(zip(assets, values))
-            for row, values in zip(assets, annual.tolist())
-        },
-        "assets": assets,
+        "matrix": annual,
+        "assets": list(frame.columns),
         "n_observations": int(n_obs),
         "n_assets": int(n_assets),
         "effective_observations": effective,

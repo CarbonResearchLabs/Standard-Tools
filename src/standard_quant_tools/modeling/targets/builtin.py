@@ -18,10 +18,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from standard_quant_tools.modeling.features.transforms import (
-    cross_sectional_counts,
-    rank_within_date,
-)
+from standard_quant_tools.modeling.features.transforms import _ranks_and_counts
 
 from .base import TargetDefinition
 from .registry import register_target
@@ -186,8 +183,8 @@ def _stage_rank(panel: pd.DataFrame, spec: Any, target_col: str) -> pd.DataFrame
     out = panel.copy()
     column = out[[target_col]]
     dates = out["date"].to_numpy()
-    ranks = rank_within_date(column, dates)[target_col]
-    counts = cross_sectional_counts(column, dates)[target_col]
+    ranked, counted = _ranks_and_counts(column, dates)
+    ranks, counts = ranked[target_col], counted[target_col]
     with np.errstate(invalid="ignore", divide="ignore"):
         values = (ranks - 1.0) / (counts - 1.0) - 0.5
     out[target_col] = values.where(counts > 1)

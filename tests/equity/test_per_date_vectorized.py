@@ -210,6 +210,43 @@ def test_row_ranks_match_pandas(native):
     np.testing.assert_array_equal(nz._row_ranks(values), expected)
 
 
+@pytest.mark.parametrize("order", ["F", "C"])
+@pytest.mark.parametrize("horizon", [1, 2, 21, 62, 63])
+def test_forward_returns_keep_window_order_and_gaps(order, horizon):
+    values = np.array(np.random.default_rng(7).normal(0, 0.03, (63, 16)), order=order)
+    values[8:11, 2] = np.nan
+    values[12, 4] = -1.0
+    values[20:23, 7] = -0.0
+    frame = pd.DataFrame(values, index=pd.bdate_range("2020-01-01", periods=63))
+    before = frame.copy()
+    expected = np.full_like(values, np.nan)
+    for i in range(len(values) - horizon):
+        product = np.ones(values.shape[1])
+        for row in values[i + 1 : i + 1 + horizon]:
+            product *= 1.0 + row
+        expected[i] = product - 1.0
+    actual = fe._forward_returns(frame, horizon)
+    pd.testing.assert_frame_equal(frame, before, check_exact=True)
+    pd.testing.assert_index_equal(actual.index, frame.index)
+    np.testing.assert_array_equal(actual.to_numpy().view("u8"), expected.view("u8"))
+
+
+def test_quantiles_use_scores_paired_with_valid_returns(native):
+    rng = np.random.default_rng(19)
+    dates = pd.bdate_range("2021-01-04", periods=60)
+    scores = pd.DataFrame(rng.integers(0, 7, (60, 30)), index=dates, dtype=float)
+    returns = pd.DataFrame(rng.normal(0, 0.01, scores.shape), index=dates)
+    scores.iloc[::3, :6] = np.nan
+    returns.iloc[::4, -5:] = np.nan
+    scores.iloc[10] = 1.0
+    returns.iloc[20] = np.nan
+    a = fe.evaluate_factor(scores, returns, horizon=2, method="spearman")
+    b = fe.evaluate_factor(scores, returns, horizon=2, method="pearson")
+    assert a["n_dates"] == b["n_dates"] > 0
+    for key in ("quantile_returns", "long_short_mean", "top_quantile_turnover"):
+        assert a[key] == b[key]
+
+
 @pytest.mark.parametrize("ties", [False, True])
 def test_spearman_ic_matches_ranking_each_date(native, ties):
     score = _panel(3, ties=ties)

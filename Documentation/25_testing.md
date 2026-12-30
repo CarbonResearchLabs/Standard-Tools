@@ -144,13 +144,23 @@ rather than skips, whenever the extension in use does not match the
 checkout — with the rebuild command in the failure. See
 [the build guide](30_build_guide.md#was-it-built-from-these-sources).
 
-**It found nothing wrong, which is the useful result.** Zero failures. On
-the run that introduced it, 6,514 passed and 519 skipped — the extra skips
-are the parity and benchmark tests that `importorskip` the extension,
-correctly — and it took 11:22 against 6:54, which is the compiled path's
-contribution measured at suite scale rather than per kernel. The suite is
-19,256 tests now (19,084 passed, 94 skipped with the extension and `SQT_EXPECT_NATIVE=1`, in 10:39 to 26:52 on the same machine depending on its load), so
-that pair of clocks is a ratio to re-measure, not a figure to quote.
+The first fallback run passed 6,514 tests and skipped 519 in 11:22,
+compared with 6:54 for the compiled run. The suite has grown since then.
+
+### December 2026 verification
+
+On Windows with Python 3.12 and `SQT_EXPECT_NATIVE=1`, pytest collected
+**20,789 tests**. The standard selection excludes 1,923 integration, slow
+and benchmark cases. The seven-process run passed 18,797 tests and skipped
+68. One subsequent portfolio regression case also passed, bringing the
+verified total to **18,798 passes and 68 skips**.
+
+A focused run with `SQT_DISABLE_NATIVE=1` passed 781 tests and skipped
+159. All 85 portfolio reference and validation cases passed on both
+backends with runtime warnings treated as errors. These checks overlap
+the standard selection. The native build also passed all 20 CTest targets,
+which reported 124,498 checks including 50,663 in the cointegration fuzz
+harness.
 
 ### Why this is a testing concern and not a packaging one
 

@@ -94,6 +94,29 @@ def universe():
     return {"AAA": _bars(1), "BBB": _bars(2), "CCC": _bars(3)}
 
 
+@pytest.mark.parametrize("order", ["aligned", "reversed", "ragged"])
+def test_stack_uses_common_index_and_preserves_volume(order):
+    a, b = _bars(1), _bars(2)
+    if order == "reversed":
+        b = b.iloc[::-1]
+    elif order == "ragged":
+        b = b.iloc[11:]
+    frames = {"A": a, "B": b}
+    idx, *values = panel_module._stack_panel(frames, list(frames), need_volume=True)
+    expected = a.index.intersection(b.index)
+    pd.testing.assert_index_equal(idx, expected)
+    for field, got in zip(("High", "Low", "Close", "Volume"), values):
+        want = np.vstack([df.loc[expected, field].to_numpy() for df in (a, b)])
+        np.testing.assert_array_equal(got.view(np.uint64), want.view(np.uint64))
+
+
+def test_stack_keeps_duplicate_label_lookup():
+    frame = _bars(1)
+    frame.index = frame.index[:1].append(frame.index[:-1])
+    with pytest.raises(ValueError, match="broadcast"):
+        panel_module._stack_panel({"A": frame}, ["A"])
+
+
 #: indicator -> (callable on one frame, field name or None). The callable
 #: takes the frame the panel was computed from, so the comparison is against
 #: the wrapper's own answer rather than a reimplementation of it.
@@ -556,6 +579,42 @@ def _with(universe, ticker, column, bar, value):
     frame = universe[ticker].copy()
     frame.iloc[bar, frame.columns.get_loc(column)] = value
     return {**universe, ticker: frame}
+
+
+@pytest.mark.parametrize(
+    "indicator,options,expected",
+    [
+        ("rsi", {"rsi_period": 0}, "period must be > 0"),
+        ("atr", {"atr_period": -1}, "period must be > 0"),
+        ("adx", {"adx_period": 0}, "period must be > 0"),
+        ("bollinger_bands", {"bollinger_num_std": np.inf}, "num_std must be finite"),
+        ("bollinger_bands", {"bollinger_num_std": np.nan}, "num_std must be finite"),
+        ("stochastic_oscillator", {"stoch_k_period": 0}, "k_period must be > 0"),
+        ("stochastic_oscillator", {"stoch_d_period": 0}, "d_period must be > 0"),
+    ],
+)
+def test_invalid_indicator_parameters_match_wrappers(
+    universe, panel_backend, indicator, options, expected
+):
+    with pytest.raises(ValidationError, match=expected):
+        technical_indicators_panel(universe, [indicator], **options)
+
+
+def test_empty_required_history_uses_wrapper_error_order(universe, panel_backend):
+    bad = _with(universe, "AAA", "Low", slice(None), np.nan)
+    with pytest.raises(ValidationError, match="wilder_atr contains no observations"):
+        technical_indicators_panel(bad, ["adx", "atr"], adx_period=0)
+    # RSI reads only Close. An unused Low and unused period must not matter.
+    result = technical_indicators_panel(bad, ["rsi"], adx_period=0)
+    assert np.isfinite(result["rsi"]["AAA"].iloc[-1])
+
+
+def test_a_missing_close_history_is_refused_even_after_a_valid_ticker(
+    universe, panel_backend
+):
+    bad = _with(universe, "BBB", "Close", slice(None), np.nan)
+    with pytest.raises(ValidationError, match="rsi contains no observations"):
+        technical_indicators_panel(bad, ["rsi"])
 
 
 class TestAnInfinityIsRefusedOnBothPaths:

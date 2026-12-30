@@ -288,6 +288,21 @@ def rank_within_date(frame: pd.DataFrame, dates: np.ndarray) -> pd.DataFrame:
     return grouped.rank(method="average")
 
 
+def _ranks_and_counts(
+    frame: pd.DataFrame, dates: np.ndarray
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Share date codes and the count already computed while ranking."""
+    if HAS_CPP and hasattr(_cpp_core, "_rank_and_counts"):
+        matrix = _native_matrix(frame)
+        if matrix is not None:
+            codes, n_dates = _date_codes(dates)
+            ranks, counts = _cpp_core._rank_and_counts(
+                matrix, np.ascontiguousarray(codes), n_dates
+            )
+            return _native_frame(ranks, frame), _native_frame(counts, frame)
+    return rank_within_date(frame, dates), cross_sectional_counts(frame, dates)
+
+
 def cross_sectional_counts(frame: pd.DataFrame, dates: np.ndarray) -> pd.DataFrame:
     """
     How many entities carried a value for each column on each date.

@@ -145,6 +145,7 @@ def jobs():
     cs = np.round(rng.normal(0, 1, (codes.size, 3)), 1)  # rounded: ties to rank
     add("standardize_by_date", lambda: c.standardize_by_date(cs, codes, n_dates, 3.0))
     add("rank_by_date", lambda: c.rank_by_date(cs, codes, n_dates))
+    add("rank_and_counts", lambda: c._rank_and_counts(cs, codes, n_dates))
     # The same four on Fortran-ordered panels, a DataFrame's own layout,
     # read and written in place; apply splits each column into blocks of
     # 8,192 rows, so this one is tall enough for several.

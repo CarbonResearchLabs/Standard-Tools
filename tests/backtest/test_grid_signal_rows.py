@@ -4,6 +4,7 @@ computed once per distinct value. The rows, and so the whole results table,
 must equal calling the registry function once per combination.
 """
 
+from functools import wraps
 from itertools import product
 
 import numpy as np
@@ -70,7 +71,12 @@ def test_rows_equal_the_per_combination_call(name, gap):
     keys = list(grid)
     params = [dict(zip(keys, combo)) for combo in product(*grid.values())]
     rows = STRATEGY_REGISTRY[name].grid_signal_rows(frame, params)
+    matrix = STRATEGY_REGISTRY[name].grid_signal_rows._matrix(frame, params)
     expected = _reference_rows(name, frame, grid)
+    assert matrix.dtype == np.float64 and matrix.flags.c_contiguous
+    np.testing.assert_array_equal(
+        matrix.view(np.uint64), np.vstack(expected).view(np.uint64)
+    )
     assert len(rows) == len(expected)
     for got, want in zip(rows, expected):
         assert got.dtype == np.float64
@@ -110,6 +116,26 @@ def test_a_replaced_registry_entry_is_still_called_per_combination(monkeypatch):
     assert len(calls) == len(list(product(*grid.values())))
 
 
+def test_decorated_grid_rows_take_precedence_over_copied_matrix(monkeypatch):
+    from standard_quant_tools.backtest import engine
+
+    if not engine.HAS_CPP:
+        pytest.skip("Only the native batch uses the grid row hook")
+    name = "macd_crossover"
+    strategy = STRATEGY_REGISTRY[name]
+    calls = []
+
+    @wraps(strategy.grid_signal_rows)
+    def flat_rows(frame, params):
+        calls.append(len(params))
+        return [np.zeros(len(frame)) for _ in params]
+
+    monkeypatch.setattr(strategy, "grid_signal_rows", flat_rows)
+    result = backtest_grid(_frame(gap=False), name, GRIDS[name], n_workers=1)
+    assert calls == [len(result)]
+    assert (result["total_return"] == 0.0).all()
+
+
 def test_a_bad_value_raises_as_the_registry_does():
     frame = _frame(gap=False)
     params = [{"period": 14}, {"period": -3}]
@@ -135,6 +161,42 @@ def test_each_indicator_is_computed_once_per_distinct_value(monkeypatch):
     params = [dict(zip(keys, combo)) for combo in product(*grid.values())]
     STRATEGY_REGISTRY["rsi_mean_reversion"].grid_signal_rows(frame, params)
     assert sorted(periods) == sorted(grid["period"])
+
+
+def test_macd_grid_reuses_close_emas_within_each_frame(monkeypatch):
+    periods = []
+    real = strategies_mod.ema
+
+    def counting_ema(series, period):
+        if period in (5, 8, 13):
+            periods.append(period)
+        return real(series, period)
+
+    monkeypatch.setattr(strategies_mod, "ema", counting_ema)
+    name = "macd_crossover"
+    # Revisit the same pair after a different pair to exercise cache eviction.
+    grid = {"signal": [2, 4], "slow": [13], "fast": [5, 8]}
+    params = [dict(zip(grid, combo)) for combo in product(*grid.values())]
+    for seed in (3, 4):
+        frame = _frame(seed=seed, gap=False)
+        matrix = STRATEGY_REGISTRY[name].grid_signal_rows._matrix(frame, params)
+        np.testing.assert_array_equal(matrix, _reference_rows(name, frame, grid))
+        assert sorted(periods) == [5, 8, 13]
+        periods.clear()
+
+
+@pytest.mark.parametrize("bad_close", [None, np.nan, np.inf])
+def test_macd_grid_preserves_input_and_inverted_pair_errors(bad_close):
+    frame = _frame(gap=False)
+    if bad_close is not None:
+        frame["Close"] = bad_close
+    fn = STRATEGY_REGISTRY["macd_crossover"]
+    params = {"fast": 20, "slow": 10}
+    with pytest.raises(ValidationError) as single:
+        fn(frame, **params)
+    with pytest.raises(ValidationError) as grid:
+        fn.grid_signal_rows._matrix(frame, [params])
+    assert str(grid.value) == str(single.value)
 
 
 class TestStateMachineDispatch:

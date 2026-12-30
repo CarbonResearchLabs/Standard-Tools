@@ -210,6 +210,53 @@ class TestEstimateTradeCost:
 
 
 class TestCompareCostModels:
+    @pytest.mark.parametrize("fill_price", ["close", "next_open", "hl2_exploratory"])
+    @pytest.mark.parametrize("flat", [False, True])
+    def test_sweep_matches_logged_runs_including_every_probe(
+        self, monkeypatch, stub_provider, fill_price, flat
+    ):
+        from standard_quant_tools.agent.runtimes.backtest import tools
+
+        if flat:
+            stub_provider[["Open", "High", "Low", "Close"]] = 100.0
+        request = tools.CompareCostModelsInput(
+            symbol="TEST",
+            start_date="2021-01-01",
+            end_date="2022-08-01",
+            strategy_type="sma_crossover",
+            parameters={"fast_period": 5, "slow_period": 20},
+            scenarios=[
+                {"label": "free", "commission_pct": 0.0, "slippage_pct": 0.0},
+                {"label": "retail", "commission_pct": 0.001},
+            ],
+            fill_price=fill_price,
+            cash_rate=0.03 if flat else 0.0,
+        )
+        run = tools.run_strategy
+        probes = []
+
+        def traced(*args, **kwargs):
+            assert not kwargs.get("include_trade_log", False)
+            probes.append((kwargs["commission_pct"], kwargs["slippage_pct"]))
+            kwargs["include_trade_log"] = logged
+            return run(*args, **kwargs)
+
+        monkeypatch.setattr(tools, "run_strategy", traced)
+        logged = False
+        actual = tools.compare_cost_models(request)
+        tried = probes.copy()
+        probes.clear()
+        logged = True
+        reference = tools.compare_cost_models(request)
+        assert actual.model_dump_json() == reference.model_dump_json()
+        assert probes == tried
+        if flat:
+            assert actual.scenarios[0].n_trades == 0
+            assert actual.breakeven_commission_pct is None
+            assert any("inside the bracket" in note for note in actual.notes)
+        else:
+            assert actual.breakeven_commission_pct is not None
+
     def test_costs_are_monotone_in_the_commission_rate(self, stub_provider):
         """The property the breakeven bisection depends on. Signals come
         from prices, never from equity, so a higher rate cannot change

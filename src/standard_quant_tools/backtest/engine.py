@@ -24,7 +24,10 @@ from standard_quant_tools.backtest.screens import (  # noqa: F401
     require_sorted_unique_index,
     split_screen_warnings,
 )
-from standard_quant_tools.backtest.strategies import STRATEGY_REGISTRY
+from standard_quant_tools.backtest.strategies import (
+    _BUILTIN_GRID_ROWS,
+    STRATEGY_REGISTRY,
+)
 from standard_quant_tools.data.adjustment import return_basis_of, split_adjusted_of
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.indicators.trend import sma
@@ -1931,16 +1934,23 @@ def backtest_grid(
                 # per-combination call gives); anything else is called per
                 # combination.
                 grid_rows = getattr(signal_fn, "grid_signal_rows", None)
-                if grid_rows is not None:
-                    sig_rows = grid_rows(price_data, param_dicts)
+                if (
+                    grid_rows is not None
+                    and grid_rows is _BUILTIN_GRID_ROWS.get(strategy_label)
+                    and param_dicts
+                ):
+                    signals_mat = grid_rows._matrix(price_data, param_dicts)
                 else:
-                    sig_rows = [
-                        signal_fn(price_data, **params).to_numpy(dtype=np.float64)
-                        for params in param_dicts
-                    ]
-                signals_mat = np.ascontiguousarray(
-                    np.vstack(sig_rows), dtype=np.float64
-                )  # shape: (num_combos, n_bars)
+                    if grid_rows is not None:
+                        sig_rows = grid_rows(price_data, param_dicts)
+                    else:
+                        sig_rows = [
+                            signal_fn(price_data, **params).to_numpy(dtype=np.float64)
+                            for params in param_dicts
+                        ]
+                    signals_mat = np.ascontiguousarray(
+                        np.vstack(sig_rows), dtype=np.float64
+                    )
                 require_finite_array(signals_mat, "signals", "batch_run_strategy")
                 if spec is not None:
                     for row in signals_mat:

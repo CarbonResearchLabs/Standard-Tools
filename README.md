@@ -26,7 +26,7 @@ Maintained by [Karan Vora](mailto:kv2154@nyu.edu). Source: [github.com/CarbonRes
   <img src="Documentation/assets/glance-light.svg" alt="At a glance: 274× for rolling Hurst with the C++ extension; 1.7 min to test all 1,999,000 pairs of 2,000 names for cointegration at 500 bars; ~58× for the backtest kernel; 13 runtimes; 9 test layers; 21 of 21 planted mutations killed" width="100%">
 </picture>
 
-The speedups are from [Documentation/16_performance.md](Documentation/16_performance.md), each measured by toggling the same module's `HAS_CPP` flag and timing both paths back to back. The test layers and the mutations are in [Documentation/25_testing.md](Documentation/25_testing.md).
+The [performance guide](Documentation/16_performance.md) gives the workload and baseline for each speedup. The [testing guide](Documentation/25_testing.md) explains the nine layers and the mutation checks.
 
 ## <img src="Documentation/assets/chip-02.svg" height="22" alt=""> How it works
 
@@ -64,7 +64,7 @@ The runtimes and the references between them are in [Documentation/19_runtimes.m
 | `meta` | 25 | 25 KB | what does this library hold, and what did this session do |
 | `feature_lab` | 11 | 51 KB | what each feature measures and predicts, before fitting |
 
-- **Tested in nine layers, and the layers earn their place** — correctness against PLANTED answers rather than recorded outputs (second-order greeks against central finite differences, put-call parity against the model's own prices, risk parity against its closed form); whole-surface invariants that catch a tool registered halfway; schema-synthesized adversarial fuzzing that found six real bugs on its first run; metamorphic relations that catch a function which is *consistently* wrong; determinism checks that catch a `seed` being silently ignored; a second oracle for every C++ kernel, because a parity test cannot catch two backends agreeing on the wrong answer and one of them did not; generated documentation that cannot go stale; a whole-suite run with the compiled extension switched off, because a fallback that only exists behind a monkeypatch is not covered and is easily mistaken for dead code; and mutation testing, because a passing suite proves the tests RUN and not that they would notice. 19,256 tests; 21 of 21 mutations killed. See [Documentation/25_testing.md](Documentation/25_testing.md).
+- **Tested in nine layers, and the layers earn their place** — correctness against PLANTED answers rather than recorded outputs (second-order greeks against central finite differences, put-call parity against the model's own prices, risk parity against its closed form); whole-surface invariants that catch a tool registered halfway; schema-synthesized adversarial fuzzing that found six real bugs on its first run; metamorphic relations that catch a function which is *consistently* wrong; determinism checks that catch a `seed` being silently ignored; a second oracle for every C++ kernel, because a parity test cannot catch two backends agreeing on the wrong answer and one of them did not; generated documentation that cannot go stale; a whole-suite run with the compiled extension switched off, because a fallback that only exists behind a monkeypatch is not covered and is easily mistaken for dead code; and mutation testing, because a passing suite proves the tests RUN and not that they would notice. 20,789 Python tests across nine layers. The mutation suite caught all 21 planted defects. See [Documentation/25_testing.md](Documentation/25_testing.md).
 - **Point-in-time by declaration, not by hope** — a source says what it can tell you about *when* its facts became knowable, and `describe_temporal_contract` answers that before anything is fetched. A quarterly filing describes 30 September and is published on 25 October; joining it on the quarter end is three weeks of hindsight per row, and the contract refuses rather than degrading silently.
 - **Comprehensive coverage** — 14 indicators, 14 risk/return metrics + 5 backtest diagnostics, 16 analysis functions plus Black-Scholes-Merton pricing/Greeks/implied volatility, portfolio analysis and optimization (Markowitz mean-variance, risk parity, Black-Litterman), a stock screener, 8 backtest strategies with parameter grid search, a shared-cash portfolio simulation engine with pluggable cost and constraint models, a pairs backtest, and walk-forward/robustness diagnostics. Grid search and the signal-panel backtester also accept your own signal-generating callable or matrix, not just the built-in strategies. See the [module map](#-module-map).
 - **Robust infrastructure** — retry with exponential backoff, TTL + Parquet caching, a custom exception hierarchy, the `@validate_series` decorator, a hash-chained decision-record audit trail with the `sqt` CLI, and graceful degradation when C++/scipy/numba are absent.
@@ -150,10 +150,13 @@ editable install keeps after the code moves on — is refused at import with a
 warning naming the file and the command that rebuilds it, so it cannot answer
 with old kernels.
 
-Every published figure is measured rather than projected, by toggling the same
-module's own `HAS_CPP` flag and timing both paths back-to-back. The tables are
-kept out of this file because they are long, and because they include the ports
-that were not worth doing:
+On 939 daily bars for 331 symbols, the December update cut median time for a
+21-day factor report from **112 to 59 ms**. A 250-combination MACD backtest on
+one symbol fell from **169 to 25 ms**. Pearson correlation with a shared
+missing first row fell from **146 to 5.7 ms**. Dense panels and irregular gaps
+showed no clear change. These measurements compare two builds with the
+extension enabled. The [performance guide](Documentation/16_performance.md)
+also covers the Python fallback and the cost of individual kernels.
 
 | Where | What is there |
 |---|---|
@@ -234,7 +237,7 @@ ctest --test-dir build --config Release -V
 # Linux / macOS: ./build/tests/cpp/bench_hurst
 
 # Performance harnesses — minutes to run, so not part of the suite.
-# Every optimization figure in the CHANGELOG comes from one of these.
+python tests/bench/bench_build.py --cold 5              # native kernels, warm and cold
 SQT_NUM_THREADS=1 python tests/bench/bench_kernels.py   # per-kernel scaling, serial
 python tests/bench/bench_kernels.py                     # ... and parallel
 python tests/bench/bench_universe.py                    # 2,000-ticker shapes
@@ -243,11 +246,17 @@ python tests/bench/bench_universe.py                    # 2,000-ticker shapes
 pytest tests/ -m "not integration" --cov=src/standard_quant_tools
 ```
 
-**19,256 Python tests total.** With `_sqt_core` built and `SQT_EXPECT_NATIVE=1`, `-m "not integration"` gives **19,084 passing, 94 skipped** in 12 to 27 minutes depending on the machine's load; without `SQT_EXPECT_NATIVE`, the three tests that hold the extension to being required skip as well. The 78 deselected are the integration tests, which need network; the skips are environmental — failure paths the input under test does not trigger, and optional dependencies that are not installed. Without the C++ extension the `tests/cpp_bindings/` files skip instead (they are gated on the extension being importable), and the rest still pass: every C++ path has a Python fallback, and both are held to the same contract (see [Documentation/17_correctness.md](Documentation/17_correctness.md)).
+**20,789 Python tests collected** on Windows with Python 3.12 and the native
+extension. The standard selection above covers 18,866 tests. Across the
+December run and the final portfolio regression check, **18,798 passed and
+68 skipped**. The other 1,923 carry integration, slow or benchmark markers.
+Set `SQT_EXPECT_NATIVE=1` to require the extension. To exercise the Python
+fallback, start a fresh process with `SQT_DISABLE_NATIVE=1`. See the
+[testing guide](Documentation/25_testing.md) for the scope of each run.
 
 `tests/` mirrors `src/standard_quant_tools/` — one directory per package (`agent/`, `allocation/`, `analysis/`, `audit/`, `backtest/`, `backtesting/`, `data/`, `delta_one/`, `equity/`, `finance/`, `indicators/`, `mcp/`, `metrics/`, `modeling/`, `portfolio/`, `screener/`), plus `core/` for cross-cutting suites, `surface/` for the whole-surface layers (invariants, adversarial fuzzing, metamorphic relations, determinism), `docs/` for the generated-documentation checks, `bench/` for the performance harnesses, `cpp/` for the C++ gtest sources CMake compiles, and `cpp_bindings/` for the Python-side backend-parity tests. Run one group with `pytest tests/backtest`.
 
-**20 C++ test executables** run via `ctest` (Hurst and its portable four-lane path, panel statistics, the OpenMP policy, indicators, cointegration, backtest, Monte Carlo, the GARCH recursion and the GARCH fit, signal state machines, rolling regression, options, CUSUM, Pearson correlation, order events, regime EM, the reality check's bootstrap, the rolling price factors, plus a randomized-input cointegration fuzz harness) — **124,471** assertion-level checks between them, 50,663 of which come from the fuzz harness alone.
+**20 C++ test executables** run via `ctest` (Hurst and its portable four-lane path, panel statistics, the OpenMP policy, indicators, cointegration, backtest, Monte Carlo, the GARCH recursion and the GARCH fit, signal state machines, rolling regression, options, CUSUM, Pearson correlation, order events, regime EM, the reality check's bootstrap, the rolling price factors, plus a randomized-input cointegration fuzz harness) — **124,498** assertion-level checks between them, 50,663 of which come from the fuzz harness alone.
 
 Note what the fuzz harness does *not* generate: non-finite inputs. Every shape it builds is
 finite, which is why a NaN-handling defect once survived it alongside every other suite. The

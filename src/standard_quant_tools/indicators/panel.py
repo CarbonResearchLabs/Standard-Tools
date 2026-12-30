@@ -129,7 +129,12 @@ def _stack_panel(
     close = np.empty_like(high)
     volume = np.empty_like(high) if need_volume else None
     for i, t in enumerate(tickers):
-        frame = ohlcv_by_ticker[t].loc[index]
+        frame = ohlcv_by_ticker[t]
+        # A label lookup on an already aligned, unique index would gather
+        # every column just to read a few of them. Duplicates can expand
+        # under .loc, so preserve that path even if the labels compare equal.
+        if not (frame.index.is_unique and frame.index.equals(index)):
+            frame = frame.loc[index]
         columns: List[tuple] = [("High", high), ("Low", low), ("Close", close)]
         if volume is not None:
             columns.append(("Volume", volume))
@@ -186,6 +191,12 @@ def _refuse_infinities(tickers: Sequence[str], **columns: Optional[np.ndarray]) 
         )
 
 
+def _has_empty_history(values: np.ndarray) -> bool:
+    """Check only tickers that have no price at either end of the panel."""
+    candidates = np.flatnonzero(np.isnan(values[:, 0]) & np.isnan(values[:, -1]))
+    return any(np.isnan(values[i]).all() for i in candidates)
+
+
 def technical_indicators_panel(
     ohlcv_by_ticker: Mapping[str, pd.DataFrame],
     indicators: Sequence[str],
@@ -232,9 +243,10 @@ def technical_indicators_panel(
     Raises:
         ValidationError: on an unknown indicator name, an empty universe, a
             missing OHLC(V) column, tickers with no bars in common, a
-            +/-inf value on the shared bars, or a Bollinger period below 2
-            when "bollinger_bands" is requested. NaN is not refused by that
-            check: it marks a missing bar, which rsi, atr, adx,
+            +/-inf value on the shared bars, an entirely missing required
+            series, a nonpositive period or invalid Bollinger parameters
+            for a requested indicator. An isolated NaN marks a missing bar,
+            which rsi, atr, adx,
             bollinger_bands and stochastic_oscillator treat as a gap on
             either backend (see `indicators/_missing.py`).
 
@@ -269,16 +281,36 @@ def technical_indicators_panel(
     _refuse_infinities(tickers, high=high, low=low, close=close, volume=volume)
     native_wanted = wanted & _NATIVE_INDICATORS
     looped_wanted = wanted - _NATIVE_INDICATORS
+    # On invalid inputs the kernel can return blank or infinite columns
+    # where the wrappers raise. Let the wrappers issue their own errors in
+    # ticker and indicator order, considering only the requested inputs.
+    use_native = bool(native_wanted and HAS_CPP and _cpp_core is not None)
+    if use_native:
+        use_native = not (
+            ("rsi" in wanted and rsi_period <= 0)
+            or ("atr" in wanted and atr_period <= 0)
+            or ("adx" in wanted and adx_period <= 0)
+            or ("bollinger_bands" in wanted and not np.isfinite(bollinger_num_std))
+            or (
+                "stochastic_oscillator" in wanted
+                and (stoch_k_period <= 0 or stoch_d_period <= 0)
+            )
+            or _has_empty_history(close)
+            or (
+                native_wanted.intersection(("atr", "adx", "stochastic_oscillator"))
+                and (_has_empty_history(high) or _has_empty_history(low))
+            )
+        )
     logger.debug(
         "[panel] tickers=%d  bars=%d  indicators=%s  path=%s",
         len(tickers),
         len(index),
         sorted(wanted),
-        "C++" if (HAS_CPP and _cpp_core is not None) else "per-ticker",
+        "C++" if use_native else "per-ticker",
     )
 
     raw: Dict[str, np.ndarray] = {}
-    if native_wanted and HAS_CPP and _cpp_core is not None:
+    if use_native:
         raw.update(
             _cpp_core.technical_indicators_panel(
                 high,
@@ -302,7 +334,7 @@ def technical_indicators_panel(
             # The per-ticker wrapper sets the bands to the price on a flat
             # window; the panel column must be the wrapper's answer.
             raw["bollinger_bands"] = collapse_flat_windows(
-                close, np.array(raw["bollinger_bands"]), bollinger_period
+                close, raw["bollinger_bands"], bollinger_period
             )
     elif native_wanted:
         raw.update(

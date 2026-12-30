@@ -256,6 +256,42 @@ static void test_matches_the_reference_loop_bit_for_bit() {
     CHECK(all_same(kernel(tiny, 300, 12), reference(tiny, 300, 12, 1)));
 }
 
+static void test_shared_missing_rows() {
+    // Retaining 257 rows crosses a 256-row tile boundary. A constant
+    // column and a partial final block exercise the diagonal and tails.
+    constexpr std::size_t rows = 262, cols = 19;
+    auto m = noise(rows, cols, 41);
+    for (double& v : m) v += 1e8;
+    for (std::size_t i = 0; i < rows; ++i) {
+        m[i * cols + 1] = -0.0;
+        if (i == 0 || i == 2 || i == 127 || i == 255 || i == rows - 1)
+            for (std::size_t k = 0; k < cols; ++k)
+                m[i * cols + k] = k % 3 == 0 ? kNaN : (k % 3 == 1 ? kInf : -kInf);
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) sqt::force_isa_features_for_testing({false, false});
+        for (long long minp : {0, 256, 257, 258}) {
+            const auto expected = reference(m, rows, cols, minp);
+            CHECK(all_same(kernel(m, rows, cols, minp), expected));
+            CHECK(all_same(kernel_fortran(m, rows, cols, minp), expected));
+        }
+    }
+    sqt::reset_isa_features_override_for_testing();
+    // The last cell alone breaks the mask after many rows were retained.
+    // Only the last diagonal has enough observations to survive.
+    m.back() = 1.0;
+    const auto r = kernel(m, rows, cols, 258);
+    CHECK(!std::isnan(r.back()));
+    CHECK(std::isnan(r.front()));
+    CHECK(all_same(r, reference(m, rows, cols, 258)));
+    CHECK(all_same(kernel(m, rows, cols), reference(m, rows, cols, 1)));
+
+    std::vector<double> sparse(rows * cols, kNaN);
+    CHECK(all_same(kernel(sparse, rows, cols, 0), reference(sparse, rows, cols, 0)));
+    for (std::size_t k = 0; k < cols; ++k) sparse[cols + k] = 1.0;
+    CHECK(all_same(kernel(sparse, rows, cols), reference(sparse, rows, cols, 1)));
+}
+
 static void test_the_result_is_exactly_symmetric() {
     std::vector<double> m = noise(120, 21, 7);
     for (std::size_t i = 0; i < 120; i += 9) m[i * 21 + 4] = kNaN;
@@ -317,6 +353,7 @@ int main() {
     test_infinity_is_a_missing_value();
     test_min_periods_counts_the_pairs_complete_rows();
     test_matches_the_reference_loop_bit_for_bit();
+    test_shared_missing_rows();
     test_the_result_is_exactly_symmetric();
     test_one_thread_and_many_give_the_same_bits();
     test_the_pair_tiles_are_the_reference_on_either_isa_path();

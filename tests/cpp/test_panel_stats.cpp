@@ -503,6 +503,22 @@ static void test_rank_does_not_need_sorted_dates() {
     expect_near(out[3], 1.0, 0.0, "interleaved dates rank within themselves");
 }
 
+static void test_rank_counts_follow_columns_and_dates() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double values[] = {1., nan, nan, 4., 1., nan, 0., 0.};
+    const long long codes[] = {1, 0, 1, -1};
+    double ranks[8], counts[8];
+    const auto layout = sqt::PanelLayout::row_major(2);
+    expect(sqt::rank_by_date(values, 4, 2, layout, codes, 2, ranks, layout, counts),
+           "rank and count together");
+    expect(counts[0] == 2 && counts[4] == 2 && ranks[0] == 1.5,
+           "ties share ranks but both count");
+    expect(counts[1] == 0 && counts[5] == 0 && std::isnan(ranks[1]),
+           "all missing in one column of a date");
+    expect(counts[2] == 0 && counts[3] == 1, "a separate singleton date");
+    expect(std::isnan(counts[6]) && std::isnan(counts[7]), "outside any date");
+}
+
 static void test_rank_all_nan_date_is_all_nan() {
     std::printf("test_rank_all_nan_date_is_all_nan\n");
     const double values[] = {kNaN, kNaN};
@@ -1225,6 +1241,7 @@ int main() {
     test_rank_is_one_based_and_averages_ties();
     test_rank_skips_nan_and_preserves_it();
     test_rank_is_per_date_and_per_column();
+    test_rank_counts_follow_columns_and_dates();
     test_rank_does_not_need_sorted_dates();
     test_rank_all_nan_date_is_all_nan();
     test_rank_empty_panel_is_a_no_op();
