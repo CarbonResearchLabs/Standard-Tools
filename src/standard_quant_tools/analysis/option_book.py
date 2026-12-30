@@ -412,27 +412,29 @@ def aggregate_option_book(
         approx_by_line = (
             g["delta"][:, None] * dS + 0.5 * g["gamma"][:, None] * dS * dS
         ) * size[:, None]
-        for i, x in enumerate(lines):
-            n = size[i]
-            line_rows.append(
-                {
-                    **x,
-                    "spot": float(S[i]),
-                    "price": float(g["price"][i]),
-                    "delta": float(g["delta"][i]),
-                    "gamma": float(g["gamma"][i]),
-                    "vega": float(g["vega"][i]),
-                    "theta": float(g["theta"][i]),
-                    "rho": float(g["rho"][i]),
-                    "delta_units": float(g["delta"][i] * n),
-                    "dollar_delta": float(g["delta"][i] * S[i] * n),
-                    "dollar_gamma": float(g["gamma"][i] * S[i] * S[i] / 100.0 * n),
-                    "dollar_vega": float(g["vega"][i] * n),
-                    "dollar_theta": float(g["theta"][i] * n),
-                    "dollar_rho": float(g["rho"][i] * n),
-                    "market_value": float(g["price"][i] * n),
-                }
-            )
+        # Each column is the per-line product, in the same order of
+        # operations, taken for every line at once and read back as floats.
+        columns = {
+            "spot": S,
+            "price": g["price"],
+            "delta": g["delta"],
+            "gamma": g["gamma"],
+            "vega": g["vega"],
+            "theta": g["theta"],
+            "rho": g["rho"],
+            "delta_units": g["delta"] * size,
+            "dollar_delta": g["delta"] * S * size,
+            "dollar_gamma": g["gamma"] * S * S / 100.0 * size,
+            "dollar_vega": g["vega"] * size,
+            "dollar_theta": g["theta"] * size,
+            "dollar_rho": g["rho"] * size,
+            "market_value": g["price"] * size,
+        }
+        names = list(columns)
+        for x, values in zip(
+            lines, zip(*(np.asarray(v, dtype=float).tolist() for v in columns.values()))
+        ):
+            line_rows.append({**x, **dict(zip(names, values))})
 
     def scenario_rows(full: np.ndarray, approx: np.ndarray) -> List[Dict[str, Any]]:
         rows = []
@@ -456,11 +458,20 @@ def aggregate_option_book(
         spot = spot_map[u]
         held_units = units.get(u, 0.0)
         stock_pnl = held_units * (spot * (1.0 + shock_array) - spot)
+        # One list of line P&Ls per shock; fsum is exactly rounded, so the
+        # sums do not depend on how the terms are gathered.
+        stock = stock_pnl.tolist()
         full = np.array(
-            [_fsum([*full_by_line[idx, j], stock_pnl[j]]) for j in range(len(shocks))]
+            [
+                math.fsum(column + [stock[j]])
+                for j, column in enumerate(full_by_line[idx].T.tolist())
+            ]
         )
         approx = np.array(
-            [_fsum([*approx_by_line[idx, j], stock_pnl[j]]) for j in range(len(shocks))]
+            [
+                math.fsum(column + [stock[j]])
+                for j, column in enumerate(approx_by_line[idx].T.tolist())
+            ]
         )
         dollar_delta = _fsum([r["dollar_delta"] for r in rows] + [held_units * spot])
         beta = beta_map[u] if beta_map is not None else float("nan")
