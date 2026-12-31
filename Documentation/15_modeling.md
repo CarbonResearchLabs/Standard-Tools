@@ -7,19 +7,19 @@
 
 # <img src="assets/chip-15.svg" height="28" alt=""> Modeling Runtime (`standard_quant_tools.modeling`)
 
-A second, independent runtime alongside the 232-tool
+A second, independent runtime alongside the 233-tool
 `standard_quant_tools.agent` analysis/backtest surface — not tool #233.
 This document explains why that split exists, what is built, and what is
 deliberately deferred.
 
 ---
 
-## Why a separate runtime, not a 233rd tool
+## Why a separate runtime, not a 234th tool
 
 `agent/tools.py`'s `TOOL_CATEGORY` router and `Multi_Agent_Implementation/`'s
 worker split (see
 [Documentation/13_agent_orchestration.md](13_agent_orchestration.md))
-exist specifically because handing an LLM 232 similarly-shaped tools on
+exist specifically because handing an LLM 233 similarly-shaped tools on
 every call causes selection ambiguity. Fitting/validating/registering a
 statistical model doesn't fit that surface's shape at all — it isn't a
 point-in-time snapshot (`analyze_stock_risk`) or a single backtest run
@@ -41,7 +41,7 @@ core stays one thing; only the agent-facing vocabulary is separate.
            ┌──────────────┴──────────────┐
            │                              │
      agent.get_agent_tools()      modeling.agent.get_modeling_tools()
-    (232 tools, 11 runtimes)     (39 tools, one pipeline)
+    (233 tools, 11 runtimes)     (39 tools, one pipeline)
            │                              │
            └──────────────┬───────────────┘
                           │
@@ -51,6 +51,238 @@ core stays one thing; only the agent-facing vocabulary is separate.
 
 ---
 
+## Choosing and validating a model
+
+The [generated reference](29_modeling_reference.md) lists 65 features, 36
+task and estimator combinations (28 built in and 8 optional), 12
+preprocessing steps, 9 targets derived from bars and 12 external labels.
+Start with the time when a position could actually change. Choose the
+outcome and validation split before comparing architectures.
+
+### Match a prediction to a decision
+
+| Question | Target | Last observation required |
+|---|---|---|
+| Return from the next open for five complete bars | `next_open_return:5` | Open six bars after the decision |
+| Return from the next open through the fifth close | `next_open_to_close_return:5` | Close five bars after the decision |
+| Mean squared log return over the next five bars | `future_realized_variance:5` | Close five bars after the decision |
+| Did an order fill while observed? | `fill_probability` | Observed fill, terminal outcome or complete horizon |
+| How long was the order at risk? | `time_to_fill` | Observed fill or censoring time |
+
+The first target has a five-bar **holding period** and a six-bar **label
+span**. The former sets the IC horizon. The latter determines when a label
+can be used in a fit. Training a joint model waits for the latest label
+end on each row. The deployment cutoff is the latest information consumed
+by training, including labels. A scoring request must be later than that
+cutoff. Intraday timestamps retain the time and offset. A stale feature
+bar before the cutoff is rejected even when the request comes later.
+
+Each model records a `prediction_contract` with the task, target, role,
+horizon, direction, probability threshold and validation method. Scored
+and out-of-sample prediction frames carry that contract. Rank combinations
+of directional forecasts produce rank scores. A probability threshold
+does not apply to those scores. A variance or execution forecast cannot
+become a directional position through a reference conversion or ensemble.
+Trading paths reject validation methods that can train on later dates.
+
+### A reproducible model specification
+
+Use a panel with one row per decision time and entity. The following
+configuration uses three trailing variance scales and two series of lags.
+Supply a provider and symbols appropriate for the dataset.
+
+```python
+from standard_quant_tools.modeling import (
+    ConformalSpec, DatasetSpec, FeatureSpec, ModelSpec, TargetSpec,
+    ValidationSpec, build_dataset, run_experiment,
+)
+
+inputs = [
+    FeatureSpec(id="risk.realized_variance", params={"window": n}, alias=f"rv{n}")
+    for n in (1, 5, 22)
+]
+inputs += [
+    FeatureSpec(id="market.intraday_return", lags=[1, 2, 3]),
+    FeatureSpec(id="market.overnight_gap", lags=[1, 2, 3]),
+    FeatureSpec(id="risk.realized_volatility"),
+    FeatureSpec(id="market.momentum"),
+    FeatureSpec(id="breadth.return_dispersion"),
+]
+
+def build_panel(symbols, provider, start, end):
+    spec = DatasetSpec(
+        universe=symbols, provider=provider, start=start, end=end,
+        features=inputs, calendar="XNYS", return_alignment="aligned",
+        target=TargetSpec(type="next_open_return", horizons=[1, 5]),
+    )
+    data = build_dataset(spec)
+    data["dataset_spec"] = spec.model_dump()
+    return data
+
+split = ValidationSpec(train_window=300, test_window=80, embargo=6)
+joint = ModelSpec(
+    task="regression",
+    estimator={"type": "reduced_rank", "params": {"rank": 1, "alpha": 1.0}},
+    auxiliary_targets=["h5"], validation=split,
+)
+
+def train_joint(data, dataset_id):
+    return run_experiment(data, joint, dataset_id=dataset_id)
+```
+
+Here `prediction` is the one-bar outcome and `prediction__h5` is the
+five-bar outcome. Check `mae__h5` alongside the primary metrics. Balance
+targets to avoid letting the larger numerical scale determine the shared
+subspace. At full output rank the solution agrees with independent
+ridge fits. A reduced rank forces the outputs to share directions.
+A second horizon can hurt the first one. Evaluate the same complete rows
+and hold the split fixed.
+
+### What to compare
+
+| Estimator | Useful control | What changes |
+|---|---|---|
+| `listnet_linear` | Ridge scored by rank IC and NDCG | One softmax loss per decision date. No quadratic pair table. Set `ranking.ndcg_at` and use `search.scoring="ndcg"` for the first cutoff. |
+| `variance_log_link` | `risk.ewma_variance`, trailing 5- and 22-bar mean squares | Positive variance forecast. Compare lower QLIKE or maximize `neg_qlike` inside search. Check the realized-to-forecast ratio against 1. |
+| `spline` | Ridge or logistic regression | Additive nonlinear response curves. Fit the knots inside training partitions. Bound the expanded design using the experiment plan. |
+| `regime_mixture` | One ridge on the same columns | Two ridge fits with a smooth gate. Name the post-transform gate feature explicitly. A constant gate collapses to the shared solution. |
+| `causal_conv` | Linear model on identical lag columns | A learned temporal kernel over explicit lags. Give each lagged channel the same contiguous lag depths beginning at one. Current-only columns remain available. |
+| `discrete_hazard` | Cox model, when installed | Time bins learned from the training data, optional time-varying effects and right censoring. Set `risk_horizon` in the units of the duration label. |
+| `reduced_rank` | Single-horizon and full-rank ridge | Shared linear subspace across up to five responses with sample weights and unpenalized intercepts. |
+
+A graph can augment any tabular model. For each date, `graph_aggregate`
+standardizes the similarity coordinates across available entities, removes
+self edges and sorts ties by entity. Weights decay with squared distance.
+It appends peer means or the difference between the asset and its peers.
+A singleton contributes zero. Supply finite inputs or place `impute` first.
+Keep the scoring universe fixed. Test an ordinary model on the same
+columns without the graph before attributing a gain to the graph.
+
+```python
+peer_model = ModelSpec(
+    task="regression",
+    estimator={"type": "regime_mixture",
+               "params": {"gate_feature": "breadth.return_dispersion"}},
+    validation=split,
+    preprocessing={"steps": [
+        {"type": "graph_aggregate", "params": {
+            "on": ["risk.realized_volatility", "market.momentum"],
+            "signals": ["market.intraday_return"], "neighbors": 4,
+            "output": "difference",
+        }},
+        {"type": "zscore"},
+    ]},
+)
+```
+
+For `run_feature_ablation`, pass a dictionary such as
+`families={"variance": ["rv1", "rv5", "rv22"]}`. The baseline includes
+all feature columns. Each family is removed together on the same rows.
+Families may overlap, so their contributions need not add up. Keep any
+column required by an interval scale, gate or graph in the model. The
+ablation budgets search candidates, nested fits and interval calibration,
+and skips deployment fits. Use `metric="qlike"` for variance and
+`metric="interval_score"` for calibrated bands. Both losses favor smaller
+values.
+
+### Intervals and volatility groups
+
+```python
+bands = ModelSpec(
+    task="regression",
+    estimator={"type": "quantile_gradient_boosting",
+               "params": {"n_estimators": 16, "max_depth": 2}},
+    validation=split,
+    intervals=ConformalSpec(
+        method="cqr", alpha=0.10, calibration_folds=2,
+        diagnostic_feature="risk.realized_volatility",
+        calibration_bins=5, min_bin_rows=50,
+    ),
+)
+```
+
+The endpoint models use levels 0.05 and 0.95. The correction is the
+finite-sample quantile of the larger endpoint miss, floored at zero. It
+can only widen the raw band. The default reorders crossed endpoints for
+the interval while retaining the original quantile columns. Use
+`crossing="raise"` to reject crossings. With two calibration folds the
+plan counts seven fits per outer window before any hyperparameter search,
+including the point fit, two endpoints and two endpoint fits on each
+held-out block.
+
+For a cheaper alternative use `method="scaled"` and
+`scale_feature="risk.realized_volatility"` with a regressor such as ridge.
+The absolute errors are divided by the raw feature floored at
+`scale_floor`. The score-time band uses that same raw scale. The scale
+must be finite and nonnegative before preprocessing.
+
+With multiple bins the grouping uses each decision date's mid-ranks of
+the observable diagnostic feature. A tied cross-section, singleton or
+underpopulated bin uses the pooled correction. Every stored bin includes
+its count and radius. Grouping changes the dependence on the scoring
+universe. Report coverage, width, interval score, mean shortfall and both
+tails of the diagnostic feature. A calibrated average can hide an
+unreliable tail.
+
+### Historical inputs and execution
+
+- `return_alignment="aligned"` keeps a shared timeline for peer features.
+  Missing bars break returns across the gap. Set an exchange calendar for
+  daily session alignment. With `membership`, supply an event history for
+  every symbol using `entity`, `effective_time`, `available_time` and
+  `member`. Both times must have arrived before a change takes effect.
+  A future removal does not erase an earlier decision. Re-entry begins a
+  new eligibility period.
+- Use `market.range_shock` and `market.distance_to_high` to compare with
+  strictly prior ranges and highs. `risk.downside_variance_share` measures
+  the share of squared returns from negative bars. Downside beta and
+  correlation require enough negative benchmark observations. Roll and
+  Corwin?Schultz spreads are bar-based proxies. Neither observes a fill.
+- To measure an earnings surprise, give `estimate_source` a registered
+  event panel with `entity`, `period_end`, `event_time`, `available_time`
+  and `consensus_eps`. The earnings inputs come from `pit_source`.
+  `fundamental.eps_surprise` uses the first filing and the last available
+  pre-release estimate for the same period. Later restatements affect
+  `fundamental.eps_revision`. `fundamental.eps_estimate_revision` tracks
+  changes in observed consensus. `fundamental.release_age_days` measures
+  elapsed time since the version became usable.
+- Order feeds can be converted with [execution labels](22_microstructure.md#order-outcomes-for-modeling).
+  Options require a [maturity-matched observation schedule](21_derivatives.md#implied-and-realized-variance).
+  Netting several models into one account uses [sleeve replay](31_allocation.md#one-account-for-several-models).
+
+### Using a variance forecast in a portfolio
+
+Register a separate `variance_log_link` on
+`TargetSpec(type="future_realized_variance", horizon=5)` for a five-bar
+directional model. Set the directional model's transform as follows.
+
+```python
+from standard_quant_tools.modeling import PredictionTransformSpec
+
+def forecast_weighting(variance_model_id):
+    return PredictionTransformSpec(
+        method="mean_variance", rebalance_frequency="weekly",
+        max_position_weight=0.07,
+        optimizer={
+            "risk_lookback": 32,
+            "variance_forecast": {
+                "model_id": variance_model_id, "blend": 0.5, "missing": "raise"
+            },
+        },
+    )
+```
+
+The risk input must be a verified walk-forward prediction artifact with
+the same forecast horizon and compatible bar calendar. Each tradable
+name needs its exact decision timestamp. No interpolation is used.
+`missing="historical"` permits individual gaps and records the number of
+fallbacks. The optimizer blends the two marginal variances, preserves
+trailing correlations and leaves expected returns unchanged. Per-bar
+squared log returns approximate simple-return variance here. Check
+turnover, costs, predicted and realized volatility, drawdown and forecast
+coverage together. Optimizer cost assumptions are distinct from the
+commissions and impact actually charged at fills.
+
 ## The 39 modeling tools
 
 The runtime is one ordered pipeline: **describe → build → check → fit →
@@ -59,7 +291,7 @@ because the order is the point.
 
 | Tool | Input → Output |
 |---|---|
-| `list_modeling_capabilities` | → tasks (split into `fitted` and `no_estimator_installed`, so a task whose only estimators are optional libraries this install lacks is not advertised as fittable), estimators and what each supports (sample weights, probabilities, query groups, coefficients, importances), what one fit of each costs (`fit_cost`: low/medium/high) and what sets its cores (`threads`: one/budget/openmp), features, validation schemes, preprocessing, weighting, and which optional libraries are installed. `targets` splits into **`buildable`** (the six `build_model_dataset` can derive from a Close series) and **`external_only`** (the twelve that are functions of the book, of orders or of fills, and arrive through `register_external_panel`) — it used to list all eighteen flat, which is a worse place to overstate than a tool is, since an agent reads this INSTEAD of trying things. Each target's detail also says whether it is `censored` (a survival label that needs an `event_column` on `register_external_panel`) and `cross_sectional` (defined against the date's other entities, so degenerate on a one-name universe), what columns it `requires`, and its `param_schema`. A `calibration` section names the three methods and says the per-estimator importance flags describe the UNCALIBRATED estimator: calibration wraps the model in `CalibratedClassifierCV`, which exposes neither coefficients nor importances, and the run warns when that makes `feature_importance_summary` NaN |
+| `list_modeling_capabilities` | → tasks (split into `fitted` and `no_estimator_installed`, so a task whose only estimators are optional libraries this install lacks is not advertised as fittable), estimators and what each supports (sample weights, probabilities, query groups, coefficients, importances), what one fit of each costs (`fit_cost`: low/medium/high) and what sets its cores (`threads`: one/budget/openmp), features, validation schemes, preprocessing, weighting, and which optional libraries are installed. `targets` splits into **`buildable`** (the nine `build_model_dataset` can derive from bars) and **`external_only`** (the twelve that are functions of the book, of orders or of fills, and arrive through `register_external_panel`) — it used to list all labels together, which is a worse place to overstate than a tool is, since an agent reads this INSTEAD of trying things. Each target's detail also says whether it is `censored` (a survival label that needs an `event_column` on `register_external_panel`) and `cross_sectional` (defined against the date's other entities, so degenerate on a one-name universe), what columns it `requires`, and its `param_schema`. A `calibration` section names the three methods and says the per-estimator importance flags describe the UNCALIBRATED estimator: calibration wraps the model in `CalibratedClassifierCV`, which exposes neither coefficients nor importances, and the run warns when that makes `feature_importance_summary` NaN |
 | `list_features` | optional category filter → the feature catalog (id, description, params, temporal_support, scope, lookback, and for a point-in-time feature the `frame_kind` and `fields` it reads, which is how an agent learns that `fundamental.*` needs `provider="polygon"` or a `pit_source` event panel) |
 | `check_leakage` | a feature set → whether it is temporally safe to fit on, from each feature's declared temporal support, answered **before** a dataset is built with it; with a `dataset_id`, the empirical lead-lag screen also runs on the built panel, and `scope` says which of the two `safe` rests on. With a `dataset_id` the names are read through the dataset: a column name (an alias such as `mom_126`) is checked under the catalog id its spec records and screened as itself, a catalog id is screened through every column built from it, and omitting `feature_ids` checks the dataset's own features. An external panel's columns declare nothing, so it is screened only and `scope` is `empirical_only`. `feature_ids=[]` is refused, with or without a `dataset_id`: an empty set passes every check vacuously, and used to come back `safe: true`. Without a `dataset_id`, omit it to check the whole registry |
 | `build_model_dataset` | `DatasetSpec` → fetches OHLCV, computes features + target, persists a Parquet panel, returns a `dataset_id` |
@@ -163,7 +395,7 @@ own worker for the same reason.
 
 `Implementation/{Anthropic,OpenAI,Gemini}/Agent_Model_Builder.py` runs the
 whole pipeline as a single agent, on all three providers. It is the one
-example script that does not use the 232-tool surface: it passes
+example script that does not use the 233-tool surface: it passes
 `registry="modeling"` to `run_agent()`, which loads all thirty-eight
 schemas and `modeling_dispatch` together.
 
@@ -1550,7 +1782,7 @@ no arbitrary `sklearn` import, no `exec()`. An LLM builds a declarative
 (`register_estimator(..., cost=EstimatorCost(fit_cost, threads))`) and
 explained once under `estimator_cost`. The classes come from one default
 fit on a 15,030-row, 8-feature window of a daily equity panel on 16
-logical cores, the OpenMP estimators on one thread: **low** under 0.05 s
+logical cores, with one OpenMP thread. **Low** means under 0.05 s
 (linear, ridge, lasso, elastic_net, huber, logistic, sgd), **medium**
 0.1–1 s (hist_gradient_boosting, lightgbm, xgboost, the rankers, cox_ph,
 the xgboost survival models, the regression mlp), **high** 2–11 s
@@ -2391,13 +2623,15 @@ selections, and `inspect_model(view="summary")` shows `estimator_params`,
 matters more than the estimator does, and the default is the simplest rather
 than the best.
 
-These six are the ones `build_model_dataset` can derive from a Close
-series. The other twelve arrive through `register_external_panel`; the
+The builder derives these nine labels from market bars. The other twelve arrive through `register_external_panel`; the
 whole set, with the tasks each declares, is the generated [target
-table](29_modeling_reference.md#targets-6-buildable-from-prices-12-external-only).
+table](29_modeling_reference.md#targets-9-buildable-from-prices-12-external-only).
 
 | Type | Task | What it is |
 |---|---|---|
+| `next_open_return` | regression, ranking | `open[t+h+1] / open[t+1] - 1` |
+| `next_open_to_close_return` | regression, ranking | `close[t+h] / open[t+1] - 1` |
+| `future_realized_variance` | regression, ranking | mean of squared one-bar log close returns from t+1 through t+h |
 | `forward_return` (default) | regression, ranking | `(close[t+h] - close[t]) / close[t]` |
 | `forward_return_vol_scaled` | regression, ranking | that return over the entity's own trailing volatility, scaled to the horizon |
 | `forward_return_rank` | regression, ranking | the return's rank within its date's cross-section, mapped to `[-0.5, 0.5]` |
@@ -2456,14 +2690,14 @@ not counted.
 
 ### Labels this library records but cannot build
 
-Six of the eighteen target types are computed from a Close series.
-**Twelve are not, and could not be.** A markout is measured from a fill, a
+Nine of the 21 target types can be computed from OHLCV bars.
+The other twelve require external observations. A markout is measured from a fill, a
 fill probability needs queue position and cancellations, a spread forecast
 needs the book, an order-flow imbalance needs book updates. No column of
 closing prices contains any of them.
 
 Every one of the twelve, with its tasks and what it measures, is in the
-generated [target table](29_modeling_reference.md#targets-6-buildable-from-prices-12-external-only);
+generated [target table](29_modeling_reference.md#targets-9-buildable-from-prices-12-external-only);
 `time_to_fill` is the one with a shape of its own, **censored by
 construction** — an order that never fills has no time, so the panel
 declares an `event_column` beside it and the [survival
@@ -3575,10 +3809,8 @@ without anyone updating a table:
  "allowed_params": ["colsample_bytree", "learning_rate", ...]}
 ```
 
-`optional_dependencies` is the part an agent cannot infer: lightgbm and
-xgboost are not declared dependencies, so ranking and the fast boosters
-exist on one machine and not another. An estimator list that is silently
-shorter is much harder to act on than a stated absence.
+The base install includes `listnet_linear` for ranking and `discrete_hazard` for survival.
+Check `optional_dependencies` for additional boosted estimators.
 
 ---
 
@@ -4694,18 +4926,13 @@ sklearn quantile regressors that is already the median, for a booster it
 is the mean, and the test pins that a point-only run and a quantile run
 agree on it bitwise.
 
-**`intervals`** is a split-conformal band around any regressor's point
-prediction. Inside each training window the estimator is refit without
-each of `calibration_folds` contiguous date blocks — embargoed and purged
-by the same `label_overlap_mask` every other split here uses, because a
-residual read on a row whose label the refit had already seen is too
-small in the direction that flatters — and the absolute residuals on the
-held-out blocks are collected. Their `(1 − alpha)` quantile, with the
-finite-sample correction, is the radius; `lower`/`upper` are the
-prediction ∓ radius. For exchangeable rows that covers a new outcome with
-probability at least `1 − alpha`. A return panel is not exchangeable
-across regimes, so the OOS coverage is reported as the check rather than
-taken from the theory.
+**`intervals`** offers a common residual radius (`split`), residuals scaled by
+a raw observable (`scaled`) or conditional endpoints plus a nonnegative
+correction (`cqr`). All three refit preprocessing and weights inside each
+purged calibration block. By default split uses blocked cross-fitting and
+the others use forward calibration. A parameter search reuses the selected
+outer training parameters for calibration. The held-out calibration rows
+participated in that selection. Coverage must be checked on later data.
 
 **What is reported**, beside the point metrics, per fold and averaged:
 
@@ -4714,7 +4941,10 @@ taken from the theory.
 | `pinball_q05`, `pinball_q50`, … | the proper score for a quantile; at 0.5 it is half the MAE |
 | `quantile_crossing_rate` | rows where a higher level was predicted below a lower one |
 | `quantile_coverage_90`, `quantile_width_90` | for each symmetric pair such as 0.05/0.95 |
-| `interval_coverage`, `interval_width`, `interval_nominal_coverage` | the conformal band against what it claimed |
+| `interval_coverage`, `interval_width`, `interval_nominal_coverage` | observed coverage, mean width and requested coverage |
+| `interval_width_std`, `interval_shortfall` | pooled standard deviation of widths and mean distance outside the band |
+| `interval_score` | mean width plus twice the mean shortfall divided by alpha |
+| `interval_coverage_low`, `interval_coverage_high` | coverage in the two within-date tails of the diagnostic feature |
 
 Planted on a Gaussian panel, both the 0.05/0.95 pair and the `alpha=0.1`
 band cover between 87% and 93% of out-of-sample outcomes at a width
@@ -4753,7 +4983,7 @@ three-block calibration make one "fit" of the spec cost seven.
 `run_model_experiment` answers "how did this model do out-of-sample."
 It doesn't answer "does this work as a trading strategy" — that requires
 an actual backtest, and this codebase already has one
-(`run_signal_panel_backtest`, in the *other* 232-tool surface).
+(`run_signal_panel_backtest`, in the *other* 233-tool surface).
 `modeling.bridge.oos_predictions_to_signal_panel` connects the two, and
 `backtest_model_signal` is the tool over it: given a `model_id` and
 nothing else about the task, it publishes a `signal_panel` reference that
@@ -5318,13 +5548,13 @@ own `ValidationError`).
 
 Every modeling tool call routed through
 `modeling.agent.modeling_dispatch` writes a `DecisionRecord`, using the
-same `audit._run_and_record` the 232-tool surface uses — no parallel audit
+same `audit._run_and_record` the 233-tool surface uses — no parallel audit
 implementation.
 
 `audit.verify_replay` covers **both** surfaces: it resolves a record's tool
 against the agent registry and then the modeling registry. (Each is looked
 up lazily, since both tool packages import the audit package, and the
-modeling runtime is deliberately independent of the 232-tool surface rather
+modeling runtime is deliberately independent of the 233-tool surface rather
 than importable from it.)
 
 Replay comparison for modeling is **semantic**, not literal. Modeling mints
@@ -5456,7 +5686,7 @@ every size and is not gated.
 Not built here, and not accidentally half-built either:
 
 - **Semantic feature search** — `list_features` is a plain catalog
-  lookup. A catalog of forty-one entries doesn't need ranking; revisited
+  lookup. A catalog of 65 entries doesn't need ranking; revisited
   only if the catalog grows large enough that it does.
 - **Point-in-time fundamentals beyond Polygon** — Polygon's quarterly and
   annual financials are the shipped point-in-time source, and a registered

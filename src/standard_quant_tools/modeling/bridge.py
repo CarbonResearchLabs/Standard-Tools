@@ -64,6 +64,7 @@ regardless of the model's prediction scale, the same reasoning
 SCORE.
 """
 
+import warnings
 from pathlib import Path
 from typing import Any, Dict, Literal
 
@@ -75,6 +76,7 @@ from standard_quant_tools.modeling.specs import SCORE_TASKS, TASKS, Task
 
 from . import artifacts as _artifacts
 from .assets import is_qualified
+from .prediction_contract import trading_contract
 from .registry.model_registry import load_manifest, resolve_model_artifact
 
 
@@ -89,6 +91,11 @@ def _refuse_cpcv(manifest: Any, where: str) -> None:
     by name rather than by averaging across paths, which would produce a
     curve nobody validated.
     """
+    if getattr(manifest, "validation_method", None) == "purged_kfold":
+        raise ValidationError(
+            f"{where}: purged_kfold can train on dates after the prediction. "
+            "Use walk_forward predictions for a trading simulation."
+        )
     if getattr(manifest, "validation_method", None) == "cpcv":
         raise ValidationError(
             f"{where}: model {manifest.model_id!r} was validated with "
@@ -123,6 +130,10 @@ def _validate_predictions_frame(df: "pd.DataFrame", source: str) -> None:
     if not pd.api.types.is_datetime64_any_dtype(df["date"]):
         raise ValidationError(
             f"{source}: 'date' column must be datetime64, got {df['date'].dtype}."
+        )
+    if df["date"].isna().any() or df["entity"].isna().any():
+        raise ValidationError(
+            f"{source}: prediction dates and entities cannot be missing."
         )
     predictions = df["prediction"].to_numpy(dtype=float)
     if not np.isfinite(predictions).all():
@@ -220,6 +231,10 @@ def oos_predictions_to_signal_panel(
     deadband: float = 0.0,
     long_only: bool = True,
     model_id: "str | None" = None,
+    *,
+    score_direction: Literal["auto", "higher", "lower"] = "auto",
+    ranking_mode: Literal["auto", "relative", "signed"] = "auto",
+    target_id: "str | None" = None,
 ) -> Dict[str, Dict[str, float]]:
     """
     Load a walk-forward out-of-sample predictions artifact (columns
@@ -253,6 +268,13 @@ def oos_predictions_to_signal_panel(
             a classifier's "not predicted up" class isn't necessarily
             short-worthy); with long_only=False, symmetric: 1.0 above
             proba_threshold, -1.0 below (1 - proba_threshold), else 0.0.
+        score_direction: 'lower' reverses the direction. Survival models need
+            an explicit choice of 'higher' or 'lower' to identify event polarity.
+        ranking_mode: 'relative' compares each name with that date's median.
+            'signed' preserves an external ranker's explicit zero boundary.
+            'auto' uses relative scores for registered models, signed scores
+            for legacy artifacts without metadata.
+        target_id: economic target for a raw artifact, for example forward_return:5.
         deadband: regression only. |prediction| <= deadband -> flat (0.0),
             avoiding a leveraged position on a near-zero, likely-noise
             prediction.
@@ -364,20 +386,55 @@ def oos_predictions_to_signal_panel(
             "the wrong series. Use evaluate_model_portfolio, which resolves each "
             "entity's fetch symbol, or train on bare symbols."
         )
-    dates = predictions_df["date"].dt.strftime("%Y-%m-%d")
+    stored = predictions_df.attrs.get("prediction_contract")
+    if model_id is not None:
+        stored = getattr(manifest, "prediction_contract", None) or stored
+        registered_id = getattr(manifest, "target_id", None)
+        if target_id is not None and registered_id and target_id != registered_id:
+            raise ValidationError("target_id conflicts with the registered model.")
+        target_id = registered_id or target_id
+    contract = trading_contract(
+        task,
+        target_id=target_id,
+        recorded=stored,
+        score_direction=score_direction,
+        proba_threshold=proba_threshold,
+        where="oos_predictions_to_signal_panel",
+    )
+    if ranking_mode not in ("auto", "relative", "signed"):
+        raise ValidationError("ranking_mode must be 'auto', 'relative' or 'signed'.")
     raw = predictions_df["prediction"].to_numpy(dtype=float)
-
+    invert = contract["score_direction"] == "lower"
     if task in SCORE_TASKS:
-        # A RANKER lands here too, and did not used to. Its prediction is a
-        # relative score, the same shape a regressor's magnitude is, so the
-        # sign says which side and the deadband suppresses the noise around
-        # zero identically. Refusing it meant a ranking model -- which
-        # ModelSpec makes first-class, and which the library documents as
-        # the right task for a cross-sectional problem -- could be trained
-        # and then never turned into a position.
-        direction = np.sign(raw)
+        relative = task == "survival" or (
+            task == "ranking"
+            and (
+                ranking_mode == "relative"
+                or (
+                    ranking_mode == "auto"
+                    and (model_id is not None or bool(stored) or bool(target_id))
+                )
+            )
+        )
+        if relative:
+            raw = raw - predictions_df.groupby("date")["prediction"].transform(
+                "median"
+            ).to_numpy(dtype=float)
+        elif task == "ranking" and ranking_mode == "auto":
+            warnings.warn(
+                "Unlabelled ranking scores retain their legacy zero boundary. "
+                "Set ranking_mode='relative' for a cross-sectional ordering or "
+                "ranking_mode='signed' for an explicit zero boundary.",
+                UserWarning,
+                stacklevel=2,
+            )
+        direction = np.sign(-raw if invert else raw)
         direction[np.abs(raw) <= deadband] = 0.0
     else:
+        if np.any((raw < 0) | (raw > 1)):
+            raise ValidationError("classification probabilities must be in [0, 1].")
+        if invert:
+            raw = 1.0 - raw
         if long_only:
             direction = np.where(raw > proba_threshold, 1.0, 0.0)
         else:
@@ -390,9 +447,14 @@ def oos_predictions_to_signal_panel(
     all_dates = pd.DatetimeIndex(sorted(predictions_df["date"].unique()))
     _assert_continuous_calendar(all_dates, str(oos_predictions_uri), skipped_folds)
 
+    # Keep the day-only spelling for plain daily data. The complete instant
+    # (including the UTC offset through a DST fold) keys intraday data.
+    days_only = all_dates.tz is None and all_dates.equals(all_dates.normalize())
+    calendar = [d.date().isoformat() if days_only else d.isoformat() for d in all_dates]
+    dates = all_dates.get_indexer(predictions_df["date"])
     signal_panel: Dict[str, Dict[str, float]] = {}
     for entity, date, value in zip(predictions_df["entity"], dates, direction):
-        signal_panel.setdefault(entity, {})[date] = float(value)
+        signal_panel.setdefault(entity, {})[calendar[date]] = float(value)
 
     # Densify every entity onto the panel's shared calendar, flat (0.0)
     # where that entity has no prediction.
@@ -407,7 +469,6 @@ def oos_predictions_to_signal_panel(
     #
     # 0.0 is the honest fill: the model expressed no view for that entity on
     # that date, and DIRECTION's 0.0 means exactly "flat".
-    calendar = [d.strftime("%Y-%m-%d") for d in all_dates]
     for entity, series in signal_panel.items():
         for date_str in calendar:
             series.setdefault(date_str, 0.0)

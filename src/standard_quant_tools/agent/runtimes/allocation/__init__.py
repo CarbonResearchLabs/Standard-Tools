@@ -28,6 +28,7 @@ from . import (
     book_return_tools,
     leverage_tools,
     model_sleeve_tools,
+    replay_tools,
     selection_tools,
     sleeve_tools,
 )
@@ -39,6 +40,7 @@ from .leverage_tools import (
     get_strategy_capacity_curve,
 )
 from .model_sleeve_tools import build_model_sleeves
+from .replay_tools import replay_model_sleeves
 from .selection_tools import select_allocation_rule
 from .sleeve_tools import (
     allocate_across_sleeves,
@@ -55,6 +57,7 @@ _MODULES: tuple = (
     attribution_tools,
     book_return_tools,
     model_sleeve_tools,
+    replay_tools,
     selection_tools,
 )
 
@@ -80,5 +83,6 @@ __all__ = [
     "get_kelly_report",
     "get_strategy_capacity_curve",
     "measure_book_returns",
+    "replay_model_sleeves",
     "select_allocation_rule",
 ]

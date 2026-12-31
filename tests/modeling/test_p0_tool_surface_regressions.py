@@ -34,7 +34,6 @@ from standard_quant_tools.modeling.agent.tools import (
     score_model,
     validate_model_spec,
 )
-from standard_quant_tools.modeling.estimators.registry import ESTIMATOR_REGISTRY
 from standard_quant_tools.modeling.specs import (
     DatasetSpec,
     EstimatorSpec,
@@ -46,11 +45,6 @@ from standard_quant_tools.modeling.specs import (
 )
 
 from .test_scoring import _dataset_spec, _train_a_model_with_spec
-
-RANKERS = [name for task, name in ESTIMATOR_REGISTRY if task == "ranking"]
-requires_ranker = pytest.mark.skipif(
-    not RANKERS, reason="neither lightgbm nor xgboost is installed"
-)
 
 UNIVERSE = ["AAA", "BBB", "CCC"]
 
@@ -95,14 +89,13 @@ class TestScoringGoesThroughTheAdapter:
     model trained, validated and then failed inside scoring.
     """
 
-    @requires_ranker
     def test_a_ranking_model_scores(self, patched_multi_factory):
         model_id = _train_a_model_with_spec(
             _dataset_spec(),
             dataset_id="ds_rank_scoring",
             model_spec=ModelSpec(
                 task="ranking",
-                estimator=EstimatorSpec(type=RANKERS[0], params={"n_estimators": 20}),
+                estimator=EstimatorSpec(type="listnet_linear"),
                 validation=ValidationSpec(train_window=150, test_window=30, embargo=5),
                 random_seed=1,
             ),

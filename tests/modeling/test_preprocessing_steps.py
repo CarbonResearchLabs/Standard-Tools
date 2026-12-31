@@ -331,7 +331,7 @@ class TestTheEngineLabelsByThePipelineOutput:
 
 
 class TestTheCatalog:
-    def test_all_eleven_steps_are_registered_with_their_flags(self):
+    def test_all_steps_are_registered_with_their_flags(self):
         reported = {
             e["id"]: e for e in modeling_capabilities()["preprocessing"]["steps"]
         }
@@ -354,7 +354,10 @@ class TestTheCatalog:
             "pca_whiten",
             # The equity runtime's per-date residualize, on the long panel.
             "residualize",
+            "graph_aggregate",
         }
+        assert reported["graph_aggregate"]["stateless"] is True
+        assert reported["graph_aggregate"]["column_wise"] is False
         assert reported["pca_whiten"]["column_wise"] is False
         assert reported["residualize"]["stateless"] is True
         assert reported["residualize"]["column_wise"] is False

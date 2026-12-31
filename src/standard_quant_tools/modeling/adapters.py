@@ -314,7 +314,12 @@ class RegressionAdapter(ModelAdapter):
     headline_series = "cs_rank_ic"
 
     def metrics(self, model_spec, estimator, X, y_true, score, dates, train_y):
-        return regression_metrics(y_true, score, dates=dates, train_y=train_y)
+        metrics = regression_metrics(y_true, score, dates=dates, train_y=train_y)
+        if getattr(estimator, "predicts_variance", False):
+            from .validation.variance import variance_metrics
+
+            metrics.update(variance_metrics(y_true, score, train_y=train_y))
+        return metrics
 
 
 class ClassificationAdapter(ModelAdapter):
@@ -360,7 +365,7 @@ class RankingAdapter(ModelAdapter):
         """
         Reorder and re-label a training fold for a learning-to-rank fit.
 
-        Three things must be true before either ranker trains correctly, and
+        Three things must be true before a ranker trains correctly, and
         only the first raises if you get it wrong:
 
           1. the LABEL must be integer relevance grades. Both libraries
@@ -388,11 +393,31 @@ class RankingAdapter(ModelAdapter):
         """
         order = np.lexsort((index.entities, index.dates))
         reordered = index.take(order)
+        groups = group_sizes(reordered.dates)
+        ordered_weights = None if weights is None else weights[order]
+        # XGBRanker consumes one weight per query, unlike ListNet and
+        # LightGBM. Time decay is constant within each date. An entity-
+        # specific weighting cannot be represented by a single scalar.
+        if (
+            ordered_weights is not None
+            and len(groups)
+            and getattr(getattr(model_spec, "estimator", None), "type", None)
+            == "xgboost_ranker"
+        ):
+            starts = np.r_[0, np.cumsum(groups[:-1])]
+            per_query = ordered_weights[starts]
+            if not np.array_equal(ordered_weights, np.repeat(per_query, groups)):
+                raise ValidationError(
+                    "xgboost_ranker needs one weight per date. These sample "
+                    "weights vary within a date. Use time_decay or a ranker "
+                    "that accepts per-row weights such as listnet_linear."
+                )
+            ordered_weights = per_query
         return FitArrays(
             X=X.to_numpy()[order],
             y=relevance_grades(y[order], reordered.dates, model_spec.ranking.n_grades),
-            sample_weight=None if weights is None else weights[order],
-            group=group_sizes(reordered.dates),
+            sample_weight=ordered_weights,
+            group=groups,
             index=reordered,
             columns=list(X.columns),
         )

@@ -95,10 +95,9 @@ def _task_report() -> Dict[str, Any]:
             "THIS install. A task under `no_estimator_installed` has an "
             "adapter and a spec that validates its shape, and nothing to "
             "fit: `validate_model_spec` refuses it with `Available for "
-            "<task>: []`. The usual cause is an optional library -- every "
-            "ranker comes from lightgbm or xgboost, so `ranking` is fitted "
-            "on one machine and not on another; `optional_dependencies` "
-            "says which case this is."
+            "<task>: []`. The built-in listnet_linear ranker and discrete_hazard "
+            "survival estimator work with the base installation. See "
+            "`optional_dependencies` for additional choices."
         ),
     }
 
@@ -110,7 +109,7 @@ ESTIMATOR_COST_NOTE = (
     "`fit_cost` is the time one fit takes, by class, measured at each "
     "estimator's defaults on a 15,030-row, 8-feature training window of a "
     "daily equity panel on 16 logical cores, the OpenMP estimators on one "
-    "thread: low under 0.05 s, medium 0.1 to 1 s, high 2 to 11 s. A "
+    "thread: low under 0.05 s, medium 0.05 to 1 s, high above 1 s. A "
     "walk-forward experiment makes one fit per fold and one on the whole "
     "panel, so a high-cost estimator over 8 folds of that size spends from "
     "20 s to two minutes fitting at budget.max_parallelism=1. `threads` is "

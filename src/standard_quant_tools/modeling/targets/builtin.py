@@ -1,5 +1,5 @@
 """
-The built-in labels: six prices can produce, twelve they cannot.
+Built-in labels derived from bars and labels that need an external source.
 
 The arithmetic is the arithmetic `dataset/target.py` had, moved rather
 than rewritten; that module is now the dispatcher over this registry and
@@ -7,8 +7,7 @@ re-exports the same names. The tests that pinned each label's numbers --
 the vol-scaled denominator using no future bar, the barrier walk on a
 known path, the rank centred on zero -- run unchanged against these.
 
-Every buildable label takes the entity's full OHLCV and reads what it
-needs; every builder here needs only Close, which `requires` says.
+Every buildable label declares which OHLCV fields it reads.
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ import pandas as pd
 from standard_quant_tools.modeling.features.transforms import _ranks_and_counts
 
 from .base import TargetDefinition
-from .registry import register_target
+from .registry import register_target, target_label_span
 
 
 def _forward_return(close: pd.Series, spec: Any) -> pd.Series:
@@ -118,28 +117,25 @@ def _triple_barrier(close: pd.Series, spec: Any) -> pd.Series:
 
 def horizon_label_end(ohlcv: pd.DataFrame, spec: Any, context: Any = None) -> pd.Series:
     """
-    The date of the LAST bar each row's target observes: `horizon` bars
-    ahead on THIS ENTITY'S OWN calendar.
+    The date of the last bar each row observes on the entity's own
+    calendar, including any delayed start of the holding horizon.
 
     Returned as an explicit per-row timestamp rather than inferred from an
     integer offset, because with missing trading days or entities on
     different calendars, t+horizon entity bars is not generally t+horizon
     global panel dates, and purging on an integer embargo under-purges
-    exactly there. The final `horizon` rows have no label end and are NaT.
+    exactly there. Rows with no observed end are NaT.
     The default `label_end_builder` for every registered label.
     """
-    close = ohlcv["Close"]
+    index = ohlcv.index
+    span = target_label_span(getattr(spec, "type", ""), spec.horizon)
     # Allocated in the index's own dtype: a tz-aware index assigned into a
     # naive `datetime64[ns]` series raised on every live Databento build
     # (D2), and a label end must be on the same clock as its bars.
-    dtype = (
-        close.index.dtype
-        if isinstance(close.index, pd.DatetimeIndex)
-        else "datetime64[ns]"
-    )
-    end_dates = pd.Series(pd.NaT, index=close.index, dtype=dtype)
-    if spec.horizon < len(close):
-        end_dates.iloc[: len(close) - spec.horizon] = close.index[spec.horizon :]
+    dtype = index.dtype if isinstance(index, pd.DatetimeIndex) else "datetime64[ns]"
+    end_dates = pd.Series(pd.NaT, index=index, dtype=dtype)
+    if span < len(index):
+        end_dates.iloc[: len(index) - span] = index[span:]
     return end_dates
 
 
@@ -148,6 +144,27 @@ def horizon_label_end(ohlcv: pd.DataFrame, spec: Any, context: Any = None) -> pd
 
 def _build_forward_return(ohlcv, spec, context=None):
     return _forward_return(ohlcv["Close"], spec)
+
+
+def _positive_price(series: pd.Series) -> pd.Series:
+    return series.where((series > 0) & np.isfinite(series)).astype(float)
+
+
+def _build_next_open_return(ohlcv, spec, context=None):
+    opens = _positive_price(ohlcv["Open"])
+    return opens.shift(-(spec.horizon + 1)) / opens.shift(-1) - 1.0
+
+
+def _build_next_open_to_close_return(ohlcv, spec, context=None):
+    entry = _positive_price(ohlcv["Open"]).shift(-1)
+    exit_price = _positive_price(ohlcv["Close"]).shift(-spec.horizon)
+    return exit_price / entry - 1.0
+
+
+def _build_future_realized_variance(ohlcv, spec, context=None):
+    """Mean squared one-bar log returns in decimal units, without annualization."""
+    log_returns = np.log(_positive_price(ohlcv["Close"])).diff()
+    return log_returns.pow(2).rolling(spec.horizon).mean().shift(-spec.horizon)
 
 
 def _build_forward_direction(ohlcv, spec, context=None):
@@ -219,6 +236,39 @@ register_target(
         buildable=True,
         continuous=True,
         builder=_build_forward_return,
+    )
+)
+register_target(
+    TargetDefinition(
+        id="next_open_return",
+        description="Decide after bar t. Enter at Open[t+1] and exit at Open[t+h+1] after h open-to-open periods.",
+        tasks=_CONTINUOUS,
+        buildable=True,
+        continuous=True,
+        requires=["Open"],
+        builder=_build_next_open_return,
+        label_delay=1,
+    )
+)
+register_target(
+    TargetDefinition(
+        id="next_open_to_close_return",
+        description="Decide after bar t. Enter at Open[t+1] and exit at Close[t+h], including exactly h trading bars.",
+        tasks=_CONTINUOUS,
+        buildable=True,
+        continuous=True,
+        requires=["Open", "Close"],
+        builder=_build_next_open_to_close_return,
+    )
+)
+register_target(
+    TargetDefinition(
+        id="future_realized_variance",
+        description="Mean squared one-bar log close returns over t+1 through t+h in decimal return units squared, without annualization.",
+        tasks=_CONTINUOUS,
+        buildable=True,
+        continuous=True,
+        builder=_build_future_realized_variance,
     )
 )
 register_target(

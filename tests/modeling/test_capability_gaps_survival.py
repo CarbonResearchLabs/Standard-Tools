@@ -77,6 +77,7 @@ PLANTED_LOG_HAZARD = (1.6, -0.9)
 #: not the answer.
 SCORE_MODEL_RESULT_KEYS = {
     "model_id",
+    "prediction_contract",
     "as_of",
     "features_uri",
     "effective_score_date",

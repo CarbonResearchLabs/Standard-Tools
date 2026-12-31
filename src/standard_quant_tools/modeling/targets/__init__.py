@@ -17,6 +17,7 @@ from .registry import (
     get_target,
     list_targets,
     register_target,
+    target_label_span,
     targets_for_task,
     validate_target_params,
 )
@@ -32,6 +33,7 @@ __all__ = [
     "horizon_label_end",
     "list_targets",
     "register_target",
+    "target_label_span",
     "targets_for_task",
     "validate_target_params",
 ]

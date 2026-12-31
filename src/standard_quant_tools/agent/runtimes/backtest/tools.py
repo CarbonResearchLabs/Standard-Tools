@@ -1316,6 +1316,33 @@ def run_custom_signal_backtest(input_data: CustomSignalBacktestInput) -> Backtes
     return _run_backtest(bt_input, df, signal_series)
 
 
+def _panel_signals(values: Dict[str, float], price_index: pd.Index) -> pd.Series:
+    """Parse instants independently so a daylight-saving transition survives."""
+    stamps = [pd.Timestamp(value) for value in values]
+    if any(pd.isna(stamp) for stamp in stamps):
+        raise ValidationError("Signal timestamps cannot be missing.")
+    aware = {stamp.tz is not None for stamp in stamps}
+    if len(aware) > 1:
+        raise ValidationError("Signal timestamps mix timezone-aware and naive values.")
+    if aware == {True}:
+        if getattr(price_index, "tz", None) is None:
+            raise ValidationError(
+                "Timezone-aware signals need timezone-aware price bars."
+            )
+        dates = pd.to_datetime(stamps, utc=True).tz_convert(price_index.tz)
+    else:
+        dates = pd.DatetimeIndex(stamps)
+        if getattr(price_index, "tz", None) is not None:
+            dates = dates.tz_localize(price_index.tz)
+    if dates.has_duplicates:
+        raise ValidationError("Different signal keys identify the same timestamp.")
+    if len(dates) and not dates.isin(price_index).any():
+        raise ValidationError(
+            "No signal timestamps match the fetched price bars. Check source, interval and timezone."
+        )
+    return pd.Series(list(values.values()), index=dates, dtype=float).sort_index()
+
+
 def run_signal_panel_backtest(
     input_data: SignalPanelBacktestInput,
 ) -> SignalPanelBacktestResult:
@@ -1334,8 +1361,14 @@ def run_signal_panel_backtest(
         resolved_panel = handoff.resolve(
             input_data.signal_panel_ref, expect="signal_panel"
         )
-        input_data = input_data.model_copy(
-            update={"signal_panel": resolved_panel, "signal_panel_ref": None}
+        # A model_copy update bypasses validation. Resolve before checking
+        # ticker coverage, direction/weight limits and the portfolio budget.
+        input_data = SignalPanelBacktestInput.model_validate(
+            {
+                **input_data.model_dump(),
+                "signal_panel": resolved_panel,
+                "signal_panel_ref": None,
+            }
         )
     logger.debug(
         "[signal_panel_backtest] tickers=%d  %s → %s",
@@ -1350,16 +1383,19 @@ def run_signal_panel_backtest(
     # even started. Needs the full OHLCV panel (Volume/High/Low, not just
     # Close-derived returns), hence fetch_ohlcv_panel_sync rather than the
     # cheaper fetch_returns_sync other multi-ticker tools in this module use.
+    fetch_args = {}
+    if input_data.interval != FETCH_INTERVAL:
+        fetch_args["interval"] = input_data.interval
+    if input_data.source is not None:
+        fetch_args["provider"] = DataFactory.get_provider(input_data.source)
     price_data = fetch_ohlcv_panel_sync(
-        input_data.tickers, input_data.start_date, input_data.end_date
+        input_data.tickers, input_data.start_date, input_data.end_date, **fetch_args
     )
 
     signal_panel = pd.DataFrame(
         {
             t: _apply_signal_fill_policy(
-                pd.Series(
-                    {pd.Timestamp(d): v for d, v in input_data.signal_panel[t].items()}
-                ).sort_index(),
+                _panel_signals(input_data.signal_panel[t], price_data[t].index),
                 price_data[t].index,
                 input_data.signal_fill_policy,
             )
@@ -1369,8 +1405,12 @@ def run_signal_panel_backtest(
 
     bench_returns = None
     if input_data.benchmark:
-        bench_df = DataFactory.get_provider().get_ohlcv(
-            input_data.benchmark, input_data.start_date, input_data.end_date
+        bench_provider = fetch_args.get("provider") or DataFactory.get_provider()
+        bench_df = bench_provider.get_ohlcv(
+            input_data.benchmark,
+            input_data.start_date,
+            input_data.end_date,
+            **({"interval": input_data.interval} if "interval" in fetch_args else {}),
         )
         bench_returns = bench_df["Close"].pct_change(fill_method=None).dropna()
 
@@ -1388,7 +1428,8 @@ def run_signal_panel_backtest(
         fill_price=input_data.fill_price,
         risk_free_rate=input_data.risk_free_rate,
         **strategy_financing_kwargs(input_data),
-        interval=FETCH_INTERVAL,
+        interval=input_data.interval,
+        periods_per_year=input_data.periods_per_year,
     )
 
     per_ticker: Dict[str, BacktestResult] = {}

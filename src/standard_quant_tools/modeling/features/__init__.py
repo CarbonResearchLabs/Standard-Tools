@@ -7,11 +7,15 @@ from . import (  # noqa: F401  (registration side effect)
     conditional,
     factors,
     fundamental,
+    liquidity,
     market,
     network,
+    peers,
+    releases,
     risk,
     statistical,
     technical,
+    variation,
     volume,
 )
 from .base import FeatureContext, FeatureDefinition, FeatureScope, TemporalSupport

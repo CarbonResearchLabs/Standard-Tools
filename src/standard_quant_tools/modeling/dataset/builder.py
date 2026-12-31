@@ -51,11 +51,12 @@ from .coverage import (
     missing_policy_warnings,
     provider_guarantee_warnings,
 )
-from .derived import apply_derived, derived_output_names
+from .derived import apply_derived
 from .fetch import fetch_universe_ohlcv
 from .integrity import DATA_HASH_VERSION, build_environment, panel_data_hash
 from .lags import expand_lags, expanded_feature_ids, lags_by_output_name
 from .leakage import check_point_in_time_safety
+from .membership import aligned_returns
 from .missing import forward_fill_bounded
 from .panel_features import compute_panel_features
 from .pit_features import (
@@ -358,6 +359,21 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
         contract_getter=_provider_contract,
         purpose="build_model_dataset",
     )
+    estimate_source = None
+    estimate_fields = {f for d in feature_defs for f in d.estimate_fields}
+    if estimate_fields:
+        if not spec.estimate_source:
+            raise ValidationError(
+                "EPS expectation features require DatasetSpec.estimate_source, "
+                "a registered event_panel of dated consensus estimates."
+            )
+        estimate_source = EventPanelRecords(spec.estimate_source)
+        missing_estimates = sorted(estimate_fields.difference(estimate_source.columns))
+        if missing_estimates:
+            raise ValidationError(
+                f"estimate_source is missing required columns {missing_estimates}."
+            )
+        pit_contracts["estimates"] = estimate_source.get_temporal_contract("estimates")
     # Each entity's fetch symbol: the string itself for a bare symbol, the
     # symbol alone for a venue- or class-qualified key. Two keys that
     # fetch as one symbol are refused here rather than blended into one
@@ -453,14 +469,20 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
     # interval carried into the context so a feature that ANNUALIZES scales
     # by the right constant instead of assuming daily bars -- see
     # features/risk.py::_annualization.
+    close_by_entity = {symbol: df["Close"] for symbol, df in ohlcv_by_entity.items()}
+    aligned = spec.return_alignment == "aligned" or bool(spec.membership)
+    periods = None
+    if aligned:
+        returns_panel, periods = aligned_returns(close_by_entity, spec)
+    else:
+        returns_panel = build_returns_panel(close_by_entity)
     context = FeatureContext(
         benchmark_close=benchmark_df["Close"],
         interval=spec.interval,
         calendar=spec.calendar,
+        membership_periods=periods,
+        pit_date_stamps=spec.pit_date_stamps,
     )
-
-    close_by_entity = {symbol: df["Close"] for symbol, df in ohlcv_by_entity.items()}
-    returns_panel = build_returns_panel(close_by_entity)
 
     # ── Coverage / provenance diagnostics ─────────────────────────────────
     # Collected here, once the data is in hand but before any of it is
@@ -475,9 +497,22 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
     warnings.extend(provider_guarantee_warnings(metadata))
     warnings.extend(return_basis_warnings)
     warnings.extend(entity_coverage_warnings(ohlcv_by_entity, spec.start, spec.end))
-    warnings.extend(
-        intersection_warnings(ohlcv_by_entity, returns_panel, has_universe_scope)
-    )
+    dense = returns_panel
+    if aligned:
+        needs_complete = any(
+            d.scope == FeatureScope.UNIVERSE and not d.accepts_ragged
+            for d in feature_defs
+        )
+        if needs_complete:
+            dense = returns_panel.dropna(how="any")
+        if has_universe_scope:
+            warnings.append(
+                "Aligned returns use observed prices without gap filling. "
+                f"{len(returns_panel)} grid bars, "
+                f"{int(returns_panel.notna().all(axis=1).sum())} complete."
+            )
+        has_universe_scope = needs_complete
+    warnings.extend(intersection_warnings(ohlcv_by_entity, dense, has_universe_scope))
 
     # ── What this data can and cannot support, as one verdict ─────────────
     # The panel is collected into a DataBundle and validated as a UNIT. A
@@ -531,11 +566,12 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
     universe_outputs: Dict[str, pd.DataFrame] = {}
     for fs, definition, params in zip(spec.features, feature_defs, resolved_params):
         if definition.scope == FeatureScope.UNIVERSE:
+            inputs = returns_panel if definition.accepts_ragged else dense
             universe_outputs[fs.output_name] = _check_universe_output(
-                definition.fn(returns_panel, context, **params),
+                definition.fn(inputs, context, **params),
                 fs.output_name,
                 definition.id,
-                returns_panel,
+                inputs,
             )
 
     per_entity_features: Dict[str, pd.DataFrame] = {}
@@ -618,21 +654,33 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
             # The bounded forward fill runs first, for the same reason and
             # one more: a lag of a filled value should be the filled value,
             # which it is only if the fill precedes the shift.
-            entity_frame = pd.DataFrame(columns)
-            if spec.missing.policy == "forward_fill_bounded":
-                entity_frame, filled = forward_fill_bounded(
-                    entity_frame, spec.missing.features, spec.missing.max_staleness_bars
-                )
-                for name, count in filled.items():
-                    fill_counts[name] = fill_counts.get(name, 0) + count
-            # DERIVED FEATURES HERE: after the fill, before the lags. After
-            # the fill so a lag of a derived column is a lag of the filled
-            # inputs, which is the same reason the fill precedes the shift
-            # above; before the lags so a derived column can itself be
-            # lagged like any other. Still inside one entity's frame, so
-            # nothing reaches another symbol's rows.
-            entity_frame = apply_derived(entity_frame, spec.derived)
-            per_entity_features[symbol] = expand_lags(entity_frame, lags_requested)
+            # A universe grid can contain dates this symbol never traded.
+            # A record-only request still needs every observed bar to join on.
+            entity_frame = pd.DataFrame(
+                columns, index=ohlcv.index if aligned or not columns else None
+            )
+            if periods is None:
+                segments = [entity_frame]
+            else:
+                # Only decision eligibility is masked. Historical public
+                # prices may warm up a signal before entry. Lags and bounded
+                # fills must not cross an absence or reach another episode.
+                codes = periods[symbol].reindex(entity_frame.index, fill_value=0)
+                active = entity_frame.loc[codes > 0]
+                segments = [g for _, g in active.groupby(codes, sort=False)] or [active]
+            expanded = []
+            for segment in segments:
+                if spec.missing.policy == "forward_fill_bounded":
+                    segment, filled = forward_fill_bounded(
+                        segment, spec.missing.features, spec.missing.max_staleness_bars
+                    )
+                    for name, count in filled.items():
+                        fill_counts[name] = fill_counts.get(name, 0) + count
+                segment = apply_derived(segment, spec.derived)
+                expanded.append(expand_lags(segment, lags_requested))
+            per_entity_features[symbol] = (
+                expanded[0] if len(expanded) == 1 else pd.concat(expanded)
+            )
             if include_target:
                 # The FULL frame and the feature context, not Close alone:
                 # a registered label may read High and Low, or the
@@ -669,6 +717,13 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
                     )
 
     keep_missing = spec.missing.policy == "keep"
+    if periods is not None:
+        before = sum(len(df) for df in ohlcv_by_entity.values())
+        eligible = sum(len(df) for df in per_entity_features.values())
+        warnings.append(
+            f"Historical membership allowed {eligible} of {before} observed "
+            "decision rows. Later removals do not censor realized outcomes."
+        )
     if include_target:
         long_panel, drop_attribution = stack_long(
             per_entity_features,
@@ -686,6 +741,13 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
         # the panel keeps its "no NaN targets" contract.
         if spec.target.type in CROSS_SECTIONAL_TARGETS:
             long_panel = apply_cross_sectional_target(long_panel, spec.target)
+            for horizon, name in zip(spec.target.horizons or [], extra_targets):
+                at_horizon = spec.target.model_copy(
+                    update={"horizon": horizon, "horizons": [horizon]}
+                )
+                long_panel = apply_cross_sectional_target(
+                    long_panel, at_horizon, target_col=f"target__{name}"
+                )
             n_before = len(long_panel)
             long_panel = long_panel[long_panel["target"].notna()]
             n_dropped = n_before - len(long_panel)
@@ -718,6 +780,7 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
                 pit_contracts,
                 context,
                 keep_missing=keep_missing,
+                estimate_source=estimate_source,
             )
         )
         warnings.extend(pit_warnings)
@@ -735,7 +798,8 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
                 frame_kind,
                 entry["records"],
                 entry["contract"],
-                source=(
+                source=entry.get("source")
+                or (
                     spec.provider
                     if spec.pit_source is None
                     else f"event_panel:{spec.pit_source}"

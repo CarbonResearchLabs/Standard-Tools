@@ -7,9 +7,9 @@
 
 # <img src="assets/chip-13.svg" height="28" alt=""> Agent Orchestration
 
-`get_agent_tools()` returns 232 LLM-callable tools (see
+`get_agent_tools()` returns 233 LLM-callable tools (see
 [07_agent_tools.md](07_agent_tools.md) /
-[09_advanced_agent_tools.md](09_advanced_agent_tools.md)). Handing all 232 to
+[09_advanced_agent_tools.md](09_advanced_agent_tools.md)). Handing all 233 to
 one model on every call — the default behavior of every single-agent script
 in `Implementation/{Anthropic,OpenAI,Gemini}/` — is the largest untreated
 source of tool-selection error: similarly-named or similarly-scoped tools
@@ -23,7 +23,7 @@ This page covers three mechanisms, in increasing order of strictness:
    single cheap classification call that narrows the tool list before the
    real completion call, without spinning up a separate agent session.
    Used by every `Implementation/*/Agent_*.py` script that draws on the
-   232-tool surface.
+   233-tool surface.
 2. **The multi-agent orchestrator** (`Multi_Agent_Implementation/`) — a lead
    agent that delegates each sub-task to one of 20 specialist worker agents,
    each with its own independent session and system prompt scoped to a
@@ -43,17 +43,17 @@ categorization only ever needs to be correct in one place.
 
 ## Three registries, thirteen runtimes
 
-Everything above concerns the 232-tool analysis and backtest surface. There
+Everything above concerns the 233-tool analysis and backtest surface. There
 are two more: `standard_quant_tools.modeling.agent`, 39 tools, and the
 11-tool `feature_lab` runtime — neither of which the library merges into the
-first, see [15_modeling.md](15_modeling.md) for why. 232 + 39 + 11 is the
-282-tool whole surface. The example implementations keep the same
+first, see [15_modeling.md](15_modeling.md) for why. 233 + 39 + 11 is the
+283-tool whole surface. The example implementations keep the same
 separation, and it shows up in three places:
 
 | | Analysis registry | Modeling registry |
 |---|---|---|
 | Module | `standard_quant_tools.agent` | `standard_quant_tools.modeling.agent` |
-| Size | 232 tools, 17 categories, 11 runtimes | 39 tools, one ordered pipeline |
+| Size | 233 tools, 17 categories, 11 runtimes | 39 tools, one ordered pipeline |
 | Narrowing | `route_request()` → `categories=` | nothing to narrow — the pipeline runs in sequence |
 | Single-agent script | `Agent_*.py` (eleven of the thirteen, spanning `research`, `backtest`, `portfolio` and `meta`; the other runtimes have no script of their own yet) | `Agent_Model_Builder.py`; `Agent_Model_Backtester.py` spans both |
 | Workers | 17 | 2 (`model_research`, `model_builder`), plus `feature_lab` on its own runtime |
@@ -63,7 +63,7 @@ schemas **and** its dispatch function together:
 
 ```python
 run_agent(..., registry="modeling")     # 39 tools, modeling_dispatch
-run_agent(..., registry="analysis")     # 232 tools, dispatch  (the default)
+run_agent(..., registry="analysis")     # 233 tools, dispatch  (the default)
 ```
 
 `registry=` also accepts a RUNTIME name, and that is the safer choice:
@@ -118,7 +118,7 @@ silently did not is worse off than one who gets an error.
 ## The category taxonomy (`TOOL_CATEGORY`)
 
 `standard_quant_tools.agent.tools.TOOL_CATEGORY: Dict[str, str]` is the
-single source of truth: every one of the 232 tool names mapped to exactly
+single source of truth: every one of the 233 tool names mapped to exactly
 one of 17 category keys. Each category belongs to exactly one runtime.
 
 | Category | Tools | Runtime | Covers |
@@ -130,7 +130,7 @@ one of 17 category keys. Each category belongs to exactly one runtime.
 | `backtest_validation` | 21 | `backtest` | Optimize/validate/diagnose — grid search, walk-forward, regime-adaptive, robustness, Monte Carlo, cost sweep, drawdown table, and the overfitting layer (deflated Sharpe, PBO, purged combinatorial CV, reality check) |
 | `custom_signal` | 2 | `backtest` | Backtest a signal computed outside this library |
 | `portfolio_risk` | 23 | `portfolio` | Covariance estimation, optimization (mean-variance, efficient frontier, Black-Litterman, risk parity, HRP, maximum diversification, and an exact constrained optimizer under sector, factor-exposure and risk limits), weights from scores, risk decomposition (including factor/specific and component ES/VaR), factor budgets, concentration, scenarios and stress windows, liquidity-adjusted VaR, sizing, capacity, rebalancing, trade cost |
-| `allocation` | 10 | `allocation` | Capital across strategies, sleeves or models from their return streams: build sleeves from registered models, align them, allocate with bootstrap weight bands, walk a rule forward against equal weight, choose among rules out of sample, Kelly leverage, volatility-target and CPPI overlays, capacity under impact, Brinson attribution, time- against money-weighted returns |
+| `allocation` | 11 | `allocation` | Capital across strategies, sleeves or models from their return streams: build sleeves from registered models, align them, allocate with bootstrap weight bands, walk a rule forward against equal weight, choose among rules out of sample, Kelly leverage, volatility-target and CPPI overlays, capacity under impact, Brinson attribution, time- against money-weighted returns |
 | `finance` | 9 | `finance` | Financing, borrow and cash drag on positions, Reg T and FINRA 4210 margin and the runway to a call, currency exposure after hedges, carry, the FX forward hedge, and NPV, IRR, duration, cost of capital and DCF, every rate the caller's |
 | `stock_selection` | 8 | `equity` | Price factors and relative strength per date, sector maps, winsorizing, neutralizing and combining score panels with each name's contribution, factor IC and quantile spreads, Fama-MacBeth, and event studies around dates the user supplies |
 | `fundamentals` | 7 | `equity` | One company's statements in a canonical vocabulary, 25 fundamental ratios, Piotroski F, Altman Z, Beneish M and Sloan accruals, a comparison with named peers, dividends, splits, earnings dates and a one-page tearsheet -- all today's restated figures |

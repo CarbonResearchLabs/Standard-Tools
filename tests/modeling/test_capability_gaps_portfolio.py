@@ -173,7 +173,7 @@ class TestTheSimulatorTakesAReference:
         result = evaluate_predictions_portfolio(
             EvaluatePredictionsPortfolioInput(
                 predictions_ref=ensemble.ref,
-                task="regression",
+                task=ensemble.task,
                 dataset_id=trained["dataset_id"],
                 transform=PredictionTransformSpec(
                     method="cross_sectional_rank",

@@ -76,6 +76,9 @@ def _predictions_to_signal_panel(input_data, source):
         deadband=input_data.deadband,
         proba_threshold=input_data.proba_threshold,
         long_only=input_data.long_only,
+        score_direction=input_data.score_direction,
+        ranking_mode=input_data.ranking_mode,
+        target_id=input_data.target_type,
     )
     notes = [
         "Magnitude is discarded on purpose: a signal panel's value is read "
@@ -113,13 +116,26 @@ def _predictions_to_score_panel(input_data, source):
     # direction. Two of the three sizers downstream recentre and hide it;
     # `vol_scaled` does not, and neither does any consumer that reads the
     # sign directly.
+    from standard_quant_tools.modeling.prediction_contract import trading_contract
+
+    stored = frame.attrs.get("prediction_contract")
+    task = input_data.task or (stored or {}).get("task")
+    contract = trading_contract(
+        task or "regression",
+        recorded=stored,
+        target_id=input_data.target_type,
+        score_direction=input_data.score_direction,
+        proba_threshold=input_data.proba_threshold,
+        where="convert_reference",
+    )
+    inverse = contract["score_direction"] == "lower"
     offset = 0.0
     notes = [
         "Scores are the raw predictions, unscaled. They are only meaningful "
         "cross-sectionally unless the model was trained to a calibrated "
         "target."
     ]
-    if input_data.task == "classification":
+    if task == "classification":
         offset = float(input_data.proba_threshold)
         notes.append(
             f"Classification: probabilities recentred by subtracting "
@@ -128,7 +144,7 @@ def _predictions_to_score_panel(input_data, source):
             "reads as an all-long book to any consumer that does not "
             "recentre cross-sectionally."
         )
-    elif input_data.task is None:
+    elif task is None:
         notes.append(
             "`task` was not given, so the predictions are passed through "
             "unchanged. If these came from a CLASSIFIER they are "
@@ -147,10 +163,24 @@ def _predictions_to_score_panel(input_data, source):
     # messages the simulator gives.
     wide = predictions_to_score_panel(
         frame,
-        input_data.task,
+        task,
         input_data.ref,
-        proba_threshold=float(input_data.proba_threshold),
+        proba_threshold=(
+            1.0 - input_data.proba_threshold if inverse else input_data.proba_threshold
+        ),
     )
+    if inverse:
+        wide = -wide
+        notes.append("Lower predictions favor long positions, as requested.")
+    if task == "survival" or (
+        task == "ranking"
+        and (
+            input_data.ranking_mode == "relative"
+            or (input_data.ranking_mode == "auto" and stored)
+        )
+    ):
+        wide = wide.sub(wide.median(axis=1), axis=0)
+        notes.append("Relative scores are centered on each date's median.")
     # NaN is dropped rather than emitted: the pivot materializes every
     # (entity, date) pair, and a pair the model said nothing about is
     # absent from a score panel, not scored as missing. The same

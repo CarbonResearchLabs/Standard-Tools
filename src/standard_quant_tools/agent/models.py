@@ -3749,6 +3749,19 @@ class SignalPanelBacktestInput(BaseModel):
     )
     start_date: str = Field(..., description="Start date YYYY-MM-DD.")
     end_date: str = Field(..., description="End date YYYY-MM-DD.")
+    source: Optional[ProviderName] = Field(
+        None, description="Provider for the signal bars and benchmark."
+    )
+    interval: str = Field(
+        "1d",
+        min_length=1,
+        description="Price bar interval for the submitted timestamps.",
+    )
+    periods_per_year: Optional[int] = Field(
+        None,
+        gt=0,
+        description="Explicit annualization for venue-specific intraday bars.",
+    )
     signal_panel: Optional[Dict[str, Dict[str, float]]] = Field(
         None,
         description=(
@@ -7820,6 +7833,19 @@ class ConvertReferenceInput(BaseModel):
         ),
     )
     name: str = Field(..., description="Artifact name for the converted value.")
+    score_direction: Literal["auto", "higher", "lower"] = Field(
+        "auto",
+        description="Which scores favor a long position. Explicit for survival predictions.",
+    )
+    ranking_mode: Literal["auto", "relative", "signed"] = Field(
+        "auto",
+        description="Ranked signal panels use the per-date median under relative and an explicit zero boundary under signed.",
+    )
+    target_type: Optional[str] = Field(
+        None,
+        min_length=1,
+        description="Economic target for predictions without metadata.",
+    )
     deadband: float = Field(
         0.0,
         ge=0.0,
@@ -7853,9 +7879,9 @@ class ConvertReferenceInput(BaseModel):
             None,
             description=(
                 "predictions -> signal_panel: how to read the prediction "
-                "column. 'regression', 'ranking' and 'survival' are read as "
-                "continuous scores by sign (a survival score is a risk: higher "
-                "means the event sooner); 'classification' against "
+                "column. Regression uses sign, ranking uses ranking_mode, and "
+                "survival needs event polarity via score_direction. "
+                "Classification compares probabilities against "
                 "proba_threshold. REQUIRED for to_kind='signal_panel' -- a "
                 "regression prediction thresholded as a probability makes a "
                 "nonsensical but valid-looking panel, so it refuses rather "

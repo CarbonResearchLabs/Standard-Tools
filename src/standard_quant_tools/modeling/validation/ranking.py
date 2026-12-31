@@ -169,7 +169,9 @@ def _ndcg_by_k(
     codes, score, grade = codes[order], score[order], grade[order]
     bounds = np.flatnonzero(np.r_[True, codes[1:] != codes[:-1], True])
 
-    deepest = max(ks)
+    # An arbitrarily deep cutoff means the entire cross-section. It
+    # must not allocate a discount vector larger than the largest query.
+    deepest = min(max(ks), int(np.max(np.diff(bounds))))
     discount = 1.0 / np.log2(np.arange(2, deepest + 2))
     values: Dict[int, List[float]] = {k: [] for k in ks}
     for start, stop in zip(bounds[:-1], bounds[1:]):

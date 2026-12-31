@@ -39,7 +39,17 @@ logger = logging.getLogger(__name__)
 #: without this feature" flips. Getting this wrong would rank the most
 #: important feature as the least, which is the kind of error that reads as
 #: a plausible result.
-_LOWER_IS_BETTER = ("mae", "mse", "rmse", "log_loss", "brier")
+_LOWER_IS_BETTER = (
+    "mae",
+    "mse",
+    "rmse",
+    "log_loss",
+    "brier",
+    "qlike",
+    "interval_score",
+    "interval_shortfall",
+    "quantile_crossing_rate",
+)
 
 
 def estimate_ablation_fits(n_features: int, n_folds: int) -> int:
@@ -60,7 +70,9 @@ def estimate_ablation_fits(n_features: int, n_folds: int) -> int:
 
 def _lower_is_better(metric: str) -> bool:
     name = metric.lower()
-    return any(name == m or name.endswith(f"_{m}") for m in _LOWER_IS_BETTER)
+    return name.startswith(("pinball_q", "mae__")) or any(
+        name == m or name.endswith(f"_{m}") for m in _LOWER_IS_BETTER
+    )
 
 
 def _metric_value(metrics: Dict[str, Any], metric: str) -> float:

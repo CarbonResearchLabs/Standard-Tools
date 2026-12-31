@@ -239,7 +239,7 @@ def load_external_panel(
     # one, a row whose event was never seen would be read as an event at
     # the horizon -- the bias the survival task exists to remove -- so the
     # registration is refused rather than the label quietly fitted wrong.
-    from ..targets.registry import TARGET_REGISTRY
+    from ..targets.registry import TARGET_REGISTRY, target_label_span
 
     for target in targets:
         definition = TARGET_REGISTRY.get(str(target.get("target_type") or ""))
@@ -301,14 +301,15 @@ def load_external_panel(
             panel[events] = values.astype(float)
 
     # A fixed-horizon label without a label-end column: the end is the
-    # date `horizon` rows ahead on the entity's own calendar, NaT where the
+    # date at the end of the holding horizon plus any entry delay, NaT where the
     # panel ends first -- the rule the built-in labels use -- so the
     # engine's purge has the column it reads.
     for target in targets:
         ends = label_end_column_for(target["name"])
         horizon = target.get("horizon")
         if ends not in panel.columns and horizon:
-            panel[ends] = _label_end_from_horizon(panel, int(horizon))
+            span = target_label_span(str(target.get("target_type") or ""), int(horizon))
+            panel[ends] = _label_end_from_horizon(panel, span)
 
     # The primary is duplicated onto the plain names, so a multi-horizon
     # panel still reads as an ordinary one to every consumer that has
@@ -362,6 +363,12 @@ def load_external_panel(
                 "horizon costs its own rows and not the shorter ones'."
             )
 
+    # A single session may hold thousands of distinct decision times.
+    # Truncating both endpoints to the day made such a dataset invalid.
+    # Preserve the pair's clock together, including any UTC offsets.
+    first = pd.Timestamp(panel[PANEL_DATE].iloc[0])
+    last = pd.Timestamp(panel[PANEL_DATE].iloc[-1])
+    intraday = first != first.normalize() or last != last.normalize()
     return {
         "panel": panel,
         "handle": handle,
@@ -369,8 +376,8 @@ def load_external_panel(
         "targets": targets,
         "feature_ids": features,
         "entities": entities,
-        "start": str(panel[PANEL_DATE].iloc[0].date()),
-        "end": str(panel[PANEL_DATE].iloc[-1].date()),
+        "start": first.isoformat() if intraday else str(first.date()),
+        "end": last.isoformat() if intraday else str(last.date()),
         "warnings": warnings,
     }
 

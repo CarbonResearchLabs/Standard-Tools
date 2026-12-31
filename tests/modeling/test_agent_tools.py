@@ -70,6 +70,13 @@ class TestListFeatures:
             "risk.garch_volatility",
             "risk.hmm_stress_probability",
             "risk.kalman_beta",
+            "risk.residual_momentum",
+            "risk.realized_variance",
+            "risk.downside_variance_share",
+            "risk.ewma_variance",
+            "risk.volatility_of_volatility",
+            "risk.downside_correlation",
+            "risk.downside_beta",
         }
 
 

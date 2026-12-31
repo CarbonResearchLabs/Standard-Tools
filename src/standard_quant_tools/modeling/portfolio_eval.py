@@ -84,13 +84,27 @@ from .bridge import (
     _validate_predictions_frame,
 )
 from .dataset.fetch import fetch_universe_ohlcv
+from .dataset.membership import membership_periods
 from .features.base import periods_per_year_for_interval
+from .portfolio_controls import (
+    check_names,
+    execution_inputs,
+    exposure_constraints,
+    timestamp_string,
+    trade_limits,
+)
+from .prediction_contract import trading_contract
 from .registry.model_registry import (
     load_dataset_spec,
     load_manifest,
     resolve_model_artifact,
 )
-from .specs import MeanVarianceSpec, PortfolioSimSpec, PredictionTransformSpec
+from .specs import (
+    DatasetSpec,
+    MeanVarianceSpec,
+    PortfolioSimSpec,
+    PredictionTransformSpec,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +195,10 @@ def predictions_to_score_panel(
     panel = panel.sort_index()
     panel.columns.name = None
     if task == "classification":
+        if not 0 < proba_threshold < 1:
+            raise ValidationError("proba_threshold must be in (0, 1).")
+        if ((panel < 0) | (panel > 1)).to_numpy().any():
+            raise ValidationError("classification probabilities must be in [0, 1].")
         panel = panel - float(proba_threshold)
     return panel
 
@@ -198,21 +216,54 @@ def select_rebalance_dates(dates: pd.DatetimeIndex, frequency: str) -> pd.Dateti
     knowable once the month has ended, so a schedule built that way cannot
     be reproduced live without waiting. First-of-period can.
     """
+    dates = pd.DatetimeIndex(dates).sort_values()
+    if frequency == "bar":
+        return dates
     if frequency == "daily":
-        return pd.DatetimeIndex(dates)
+        return dates[~dates.normalize().duplicated()]
     freq_code = {"weekly": "W", "monthly": "M"}.get(frequency)
     if freq_code is None:
         raise ValidationError(
-            f"rebalance_frequency must be one of daily/weekly/monthly, got "
+            f"rebalance_frequency must be one of bar/daily/weekly/monthly, got "
             f"{frequency!r}"
         )
     frame = pd.DataFrame({"date": pd.DatetimeIndex(dates)})
-    periods = frame["date"].dt.to_period(freq_code)
+    periods = frame["date"].dt.tz_localize(None).dt.to_period(freq_code)
     firsts = frame.groupby(periods, sort=True)["date"].min()
     return pd.DatetimeIndex(firsts.to_numpy())
 
 
 # ── Exposure targeting and position capping ─────────────────────────────
+
+
+def _membership_exit_dates(
+    dates: pd.DatetimeIndex,
+    market: pd.DatetimeIndex,
+    columns: pd.Index,
+    dataset: DatasetSpec,
+    fill_price: str,
+    warnings: List[str],
+) -> Dict[pd.Timestamp, np.ndarray]:
+    """Find the first decision bar on which a held membership can expire.
+
+    Compare episode IDs, including departures followed by re-entry between
+    prints. A normal scheduled target on that bar supersedes the old book.
+    """
+    live = market[market >= dates[0]]
+    episodes = membership_periods(live, dataset)[columns].to_numpy()
+    ended = (episodes[:-1] > 0) & (episodes[:-1] != episodes[1:])
+    events = {}
+    for pos in np.flatnonzero(ended.any(axis=1)):
+        date = live[pos + 1]
+        if date in dates:
+            continue
+        if fill_price == "next_open" and date == market[-1]:
+            warnings.append(
+                "Membership changed on the final bar. No following open is available for an exit."
+            )
+            continue
+        events[date] = ended[pos]
+    return events
 
 
 def _cap_book(
@@ -450,17 +501,20 @@ def transform_predictions_to_weights(
     score_panel: pd.DataFrame,
     spec: PredictionTransformSpec,
     returns_df: Optional[pd.DataFrame] = None,
+    *,
+    _membership_exits: Optional[Dict[pd.Timestamp, np.ndarray]] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
     Convert a wide (date x entity) score panel into target weights the
     portfolio simulator can consume.
 
-    Every date is transformed INDEPENDENTLY of every other date. That is
+    Each raw book is transformed independently of other dates. That is
     what makes the result point-in-time: no rescaling, ranking or
     standardization step ever looks across dates, so a weight for date t
     could have been computed on date t with nothing but that day's
-    cross-section. (The one exception is `volatility_scale`, which uses a
-    TRAILING return window — backward-looking by construction.)
+    cross-section. Volatility scaling uses trailing returns. A turnover
+    limit then blends each book with its preceding target after reserving
+    turnover for mandatory exits from names with no current score.
 
     Sparse cross-sections are handled by grouping dates that share the same
     set of available entities and running the sizing function once per
@@ -557,46 +611,57 @@ def transform_predictions_to_weights(
         )
         per_date.append(diag)
 
-    # TURNOVER DAMPING, after the books are built and before anything is
-    # measured off them. A blend toward the previous row: every name moves
-    # the same fraction of its own distance, so the target's ordering
-    # survives exactly and what is given up is the speed of adjustment.
-    #
-    # It is applied here, sequentially, because each row's starting point
-    # is the row before it AFTER damping -- not the undamped target, which
-    # would let the book drift arbitrarily far from where it actually is.
+    # A missing score makes a name ineligible. Interpolating the whole
+    # row would give it back some of yesterday's weight. Reserve turnover
+    # for those exits before spreading the remaining budget across trades.
     n_damped = 0
     realized_turnover: List[float] = []
-    if spec.max_turnover is not None:
-        cap = float(spec.max_turnover)
+    if spec.max_turnover is not None or _membership_exits:
+        cap = float(spec.max_turnover) if spec.max_turnover is not None else math.inf
         previous = np.zeros(final.shape[1])
-        for i in range(final.shape[0]):
-            target = np.nan_to_num(final[i])
-            move = float(np.abs(target - previous).sum())
-            if i > 0 and move > cap > 0.0:
-                final[i] = previous + (cap / move) * (target - previous)
-                n_damped += 1
-                move = cap
+        keep = np.ones(len(final), dtype=bool)
+        for i, date in enumerate(score_panel.index):
+            removed = _membership_exits.get(date) if _membership_exits else None
+            if removed is not None:
+                # Between scheduled dates there is no new allocation.
+                # Only issue a target when a holding actually leaves.
+                if not np.any(previous[removed]):
+                    keep[i] = False
+                    continue
+                target = np.where(removed, 0.0, previous)
             else:
-                final[i] = target
-            realized_turnover.append(move)
+                removed = ~mask[i]
+                target = np.nan_to_num(final[i])
+            forced = float(np.abs(previous[removed]).sum())
+            if forced > cap + 1e-10:
+                raise ValidationError(
+                    f"{date}: forced exits require turnover {forced:.8g}, exceeding max_turnover={cap}. "
+                    "The complete trade is infeasible."
+                )
+            move = float(np.abs(target - previous).sum())
+            if i > 0 and move > cap and move > forced:
+                start = np.where(removed, 0.0, previous)
+                scale = max(0.0, cap - forced) / (move - forced)
+                target = start + scale * (target - start)
+                n_damped += 1
+                move = float(np.abs(target - previous).sum())
+            final[i] = target
+            if spec.max_turnover is not None:
+                realized_turnover.append(move)
             previous = final[i]
-
-    out = pd.DataFrame(final, index=score_panel.index, columns=score_panel.columns)
-
-    if spec.max_turnover is not None:
-        # The books moved, so the exposures must be re-measured from the
-        # rows that will actually be traded rather than from the targets
-        # they were damped away from.
-        damped = out.to_numpy(dtype=float)
+        final = final[keep]
+        availability = availability.iloc[keep]
         per_date = [
             {
-                **diag,
                 "realized_gross": float(np.abs(row).sum()),
                 "realized_net": float(row.sum()),
+                "n_long": int((row > _EPS).sum()),
+                "n_short": int((row < -_EPS).sum()),
             }
-            for diag, row in zip(per_date, damped)
+            for row in final
         ]
+
+    out = pd.DataFrame(final, index=availability.index, columns=score_panel.columns)
 
     realized_gross = np.array([d["realized_gross"] for d in per_date])
     shortfall = realized_gross < spec.gross_exposure - 1e-6
@@ -647,10 +712,8 @@ def transform_predictions_to_weights(
             f"the requested gross exposure of {spec.gross_exposure:.2f} "
             f"(mean realized {realized_gross.mean():.4f}), and mean net was "
             f"{mean_net:+.4f} against a target of {spec.net_exposure:+.2f}. "
-            "One book could not be filled. The usual cause is a sizing "
-            "method that does not recentre -- volatility_scale=True divides "
-            "by volatility and normalizes gross without recentring, so "
-            "one-sided scores yield no short book."
+            "One book could not be filled. One-sided scores, position caps, "
+            "mandatory exits or a turnover limit can all reduce exposure."
         )
     if int(empty_dates.sum()):
         notes.append(f"{int(empty_dates.sum())} dates hold no position at all.")
@@ -671,7 +734,7 @@ def transform_predictions_to_weights(
 # the costs the simulation will charge for it.
 
 #: Rebalances a year under each schedule `select_rebalance_dates` builds
-#: other than daily (which rebalances every bar). With the interval's bars
+#: other than daily and bar. With the interval's bars
 #: a year this gives the holding period in bars, from the configuration
 #: alone, so it is the same number at every date of a run.
 _REBALANCES_PER_YEAR = {"weekly": 52.0, "monthly": 12.0}
@@ -698,23 +761,25 @@ _NEAR_CERTIFIED = 1e-6
 
 def holding_period_bars(frequency: str, periods_per_year: float) -> float:
     """
-    Bars between two rebalances under a schedule: 1 for daily, and the
+    Bars between rebalances. One for bar, one session for daily, and the
     interval's bars a year over 52 or 12 rebalances for weekly or monthly.
 
     Read from the configuration, not measured off the schedule, so a
     weight dated t never depends on how many dates came after it.
     """
-    if frequency == "daily":
-        return 1.0
-    per_year = _REBALANCES_PER_YEAR.get(frequency)
-    if per_year is None:
-        raise ValidationError(
-            f"rebalance_frequency must be one of daily/weekly/monthly, got "
-            f"{frequency!r}"
-        )
     if not (math.isfinite(periods_per_year) and periods_per_year > 0):
         raise ValidationError(
             f"periods_per_year={periods_per_year!r} must be finite and positive."
+        )
+    if frequency == "bar":
+        return 1.0
+    if frequency == "daily":
+        return max(1.0, float(periods_per_year) / 252.0)
+    per_year = _REBALANCES_PER_YEAR.get(frequency)
+    if per_year is None:
+        raise ValidationError(
+            f"rebalance_frequency must be one of bar/daily/weekly/monthly, got "
+            f"{frequency!r}"
         )
     return max(1.0, float(periods_per_year) / per_year)
 
@@ -766,7 +831,12 @@ def _rank_correlation(left: np.ndarray, right: np.ndarray) -> float:
 
 
 def realized_rank_ic(
-    score_panel: pd.DataFrame, closes: pd.DataFrame, horizon: int
+    score_panel: pd.DataFrame,
+    closes: pd.DataFrame,
+    horizon: int,
+    *,
+    opens: Optional[pd.DataFrame] = None,
+    target_type: Optional[str] = None,
 ) -> pd.DataFrame:
     """
     The model's realized cross-sectional rank IC, one row per prediction
@@ -779,6 +849,10 @@ def realized_rank_ic(
     trailing estimate point in time: the OOS predictions carry no labels,
     and the returns they are scored against are read off the same prices
     the simulation runs on.
+
+    For next_open_return the entry is the next open and the exit is
+    horizon bars later at that open. For next_open_to_close_return the exit
+    is the close at s+horizon. Each IC becomes usable only at its exit.
 
     A prediction date off the price calendar, a window that runs past its
     end, or fewer than three names with both a prediction and a return
@@ -795,13 +869,30 @@ def realized_rank_ic(
     calendar = pd.DatetimeIndex(closes.index)
     positions = calendar.get_indexer(pd.DatetimeIndex(score_panel.index))
     prices = closes[list(score_panel.columns)].to_numpy(dtype=float)
+    from_open = target_type in ("next_open_return", "next_open_to_close_return")
+    exit_lag = horizon + int(target_type == "next_open_return")
+    if from_open:
+        if (
+            opens is None
+            or not opens.index.equals(closes.index)
+            or set(score_panel.columns) - set(opens)
+        ):
+            raise ValidationError(
+                f"{target_type} needs opens on the same calendar for each entity."
+            )
+        entries = opens[list(score_panel.columns)].to_numpy(dtype=float)
+    else:
+        entries = prices
+    exits = entries if target_type == "next_open_return" else prices
     predictions = score_panel.to_numpy(dtype=float)
     rows: List[Tuple[Any, int, int, float, int]] = []
     for k, position in enumerate(positions):
-        if position < 0 or position + horizon >= len(calendar):
+        if position < 0 or position + exit_lag >= len(calendar):
             continue
         with np.errstate(divide="ignore", invalid="ignore"):
-            forward = prices[position + horizon] / prices[position] - 1.0
+            forward = (
+                exits[position + exit_lag] / entries[position + int(from_open)] - 1.0
+            )
         usable = np.isfinite(forward) & np.isfinite(predictions[k])
         if int(usable.sum()) < _MIN_IC_NAMES:
             continue
@@ -812,7 +903,7 @@ def realized_rank_ic(
             (
                 score_panel.index[k],
                 int(position),
-                int(position + horizon),
+                int(position + exit_lag),
                 ic,
                 int(usable.sum()),
             )
@@ -915,6 +1006,11 @@ def mean_variance_weights(
     fill_price: str,
     opens: Optional[pd.DataFrame] = None,
     target_horizon: Optional[int] = None,
+    asset_cost_pct: Optional[Dict[str, float]] = None,
+    target_type: Optional[str] = None,
+    bar_interval: Optional[str] = None,
+    exchange_calendar: Optional[str] = None,
+    _membership_exits: Optional[Dict[pd.Timestamp, np.ndarray]] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any], pd.DataFrame]:
     """
     Target weights from the exact cost-aware optimizer, one trade per
@@ -1018,9 +1114,32 @@ def mean_variance_weights(
         horizon, horizon_source = max(1, int(round(holding))), "rebalance_interval"
 
     names = list(score_panel.columns)
+    extra = asset_cost_pct or {}
+    check_names(spec, names, extra)
+    cost_rates = np.array([linear_cost + extra.get(name, 0.0) for name in names])
+
+    def trade_cost(changes: np.ndarray, turnover: float) -> float:
+        return (
+            float(cost_rates @ np.abs(changes))
+            if extra
+            else float(linear_cost) * turnover
+        )
+
     prices = _closes_on_calendar(closes, names, "mean_variance_weights")
     calendar = pd.DatetimeIndex(prices.index)
     schedule = pd.DatetimeIndex(rebalance_dates)
+    forecast_risk = None
+    if optimizer.variance_forecast is not None:
+        from .risk_forecast import load_forecast_risk
+
+        forecast_risk = load_forecast_risk(
+            optimizer.variance_forecast,
+            schedule,
+            names,
+            horizon=horizon,
+            interval=bar_interval,
+            calendar=exchange_calendar,
+        )
     rebalance_positions = calendar.get_indexer(schedule)
     if (rebalance_positions < 0).any():
         absent = [str(d.date()) for d in schedule[rebalance_positions < 0][:3]]
@@ -1054,7 +1173,11 @@ def mean_variance_weights(
         bar_returns[1:] = price_values[1:] / price_values[:-1] - 1.0
 
     ic_frame = (
-        realized_rank_ic(score_panel, prices, horizon) if optimizer.ic is None else None
+        realized_rank_ic(
+            score_panel, prices, horizon, opens=opens, target_type=target_type
+        )
+        if optimizer.ic is None
+        else None
     )
     horizon_scale = min(holding, float(horizon)) / math.sqrt(float(horizon))
     lookback = int(optimizer.risk_lookback)
@@ -1088,6 +1211,7 @@ def mean_variance_weights(
 
     scores_on = score_panel.loc[schedule].to_numpy(dtype=float)
     weights = np.zeros((len(schedule), len(names)))
+    keep = np.ones(len(schedule), dtype=bool)
     # The last target, the prices it filled at, and the cost the fill
     # paid as a fraction of the equity it was sized from.
     target = np.zeros(len(names))
@@ -1130,18 +1254,62 @@ def mean_variance_weights(
             tradable &= np.isfinite(window).all(axis=0)
         else:
             tradable[:] = False
+        removed = _membership_exits.get(date) if _membership_exits else None
+        if removed is not None:
+            if not np.any(target[removed]):
+                keep[row] = False
+                continue
+            tradable = ~removed
         present = np.flatnonzero(tradable)
         exits = (~tradable) & (previous != 0.0)
         record["n_forced_exits"] = int(exits.sum())
         record["n_names"] = int(present.size)
+        forced = float(np.abs(previous[exits]).sum())
+        record["forced_turnover"] = forced
+        turnover_cap = spec.max_turnover if np.any(previous != 0.0) else None
+        if turnover_cap is not None:
+            if forced > turnover_cap + 1e-10:
+                raise ValidationError(
+                    f"{date}: forced exits require turnover {forced:.8g}, exceeding max_turnover={turnover_cap}. "
+                    "The complete trade is infeasible."
+                )
+            turnover_cap = max(1e-12, turnover_cap - forced)
+        if spec.max_trade_weight:
+            for i in np.flatnonzero(exits):
+                if (
+                    abs(previous[i])
+                    > spec.max_trade_weight.get(names[i], math.inf) + 1e-10
+                ):
+                    raise ValidationError(
+                        f"{date}: forced exit of {names[i]} exceeds max_trade_weight."
+                    )
 
-        if present.size < 2:
-            record["status"] = "no_risk_model" if window is None else "too_few_names"
-            new = previous.copy()
-            new[exits] = 0.0
-            record["turnover"] = float(np.abs(new - previous).sum())
+        if removed is not None or present.size < 2:
+            if removed is None:
+                record["status"] = (
+                    "no_risk_model" if window is None else "too_few_names"
+                )
+                new = np.where(exits, 0.0, previous)
+            else:
+                record["status"] = "membership_exit"
+                new = np.where(removed, 0.0, target)
+            trades = np.abs(new - previous)
+            record["turnover"] = float(trades.sum())
+            if (
+                spec.max_turnover is not None
+                and record["turnover"] > spec.max_turnover + 1e-7
+            ):
+                raise ValidationError(
+                    f"{date}: total trade including forced exits exceeds max_turnover."
+                )
+            if spec.max_trade_weight:
+                for i, name in enumerate(names):
+                    if trades[i] > spec.max_trade_weight.get(name, math.inf) + 1e-10:
+                        raise ValidationError(
+                            f"{date}: trade of {name} exceeds max_trade_weight."
+                        )
             weights[row] = new
-            target, fill_cost = new, float(linear_cost) * record["turnover"]
+            target, fill_cost = new, trade_cost(new - previous, record["turnover"])
             filled_at = _fill_prices(fill_price, price_values, open_values, position)
             records.append(record)
             continue
@@ -1177,6 +1345,10 @@ def mean_variance_weights(
             periods_per_year=1,
         )
         per_bar = covariance["matrix"]
+        if forecast_risk is not None:
+            per_bar, record["n_variance_forecasts"] = forecast_risk.covariance(
+                per_bar, row, present, date, names_now
+            )
         record["shrinkage"] = covariance["shrinkage_intensity"]
         record["n_covariance_warnings"] = len(covariance["warnings"])
         if covariance["warnings"]:
@@ -1186,7 +1358,17 @@ def mean_variance_weights(
         z = cross_sectional_z(prediction[present], optimizer.score)
         alpha = ic_used * volatility * z * horizon_scale
         start = previous[present]
-        turnover_cap = spec.max_turnover if np.any(previous != 0.0) else None
+        bounds = trade_limits(spec, names_now, start, lower, upper)
+        actual_kappa = (
+            cost_rates[present] * optimizer.cost_multiplier
+            if extra and optimizer.cost_aware
+            else kappa
+        )
+        actual_eta = (
+            np.array([spec.asset_quadratic_cost.get(name, eta) for name in names_now])
+            if spec.asset_quadratic_cost
+            else eta
+        )
 
         clock = time.perf_counter()
         try:
@@ -1195,10 +1377,11 @@ def mean_variance_weights(
                 expected_returns=alpha,
                 current_weights=start,
                 risk_aversion=risk_aversion,
-                linear_cost=kappa,
-                quadratic_cost=eta,
-                lower_bounds=lower,
-                upper_bounds=upper,
+                linear_cost=actual_kappa,
+                quadratic_cost=actual_eta,
+                lower_bounds=bounds[0],
+                upper_bounds=bounds[1],
+                **exposure_constraints(spec, names_now),
                 budget=net,
                 budget_type="equal",
                 max_turnover=turnover_cap,
@@ -1268,12 +1451,20 @@ def mean_variance_weights(
             turnover_cap_binding=any("turnover" in k for k in kinds),
         )
         weights[row] = new
-        target, fill_cost = new, float(linear_cost) * record["turnover"]
+        if (
+            spec.max_turnover is not None
+            and turnover_cap is not None
+            and record["turnover"] > spec.max_turnover + 1e-7
+        ):
+            raise ValidationError(
+                f"{date}: total trade including forced exits exceeds max_turnover."
+            )
+        target, fill_cost = new, trade_cost(new - previous, record["turnover"])
         filled_at = _fill_prices(fill_price, price_values, open_values, position)
         records.append(record)
 
-    index = score_panel.loc[schedule].rename_axis(index=None).index
-    out = pd.DataFrame(weights, index=index, columns=score_panel.columns)
+    index = score_panel.loc[schedule[keep]].rename_axis(index=None).index
+    out = pd.DataFrame(weights[keep], index=index, columns=score_panel.columns)
     per_date = pd.DataFrame(records, index=index)
     diagnostics = _mean_variance_diagnostics(
         out,
@@ -1287,6 +1478,15 @@ def mean_variance_weights(
         solve_seconds=solve_seconds,
         covariance_warnings=covariance_warnings,
     )
+    if forecast_risk is not None:
+        diagnostics["variance_forecast"] = forecast_risk.diagnostics()
+        diagnostics["warnings"].append(
+            "Risk uses squared log returns per bar as a local approximation to simple-return variance. The historical correlations and alpha calculation are unchanged."
+        )
+        if forecast_risk.missing:
+            diagnostics["warnings"].append(
+                f"Retained trailing variances for {forecast_risk.missing} uncovered asset decisions."
+            )
     return out, diagnostics, per_date
 
 
@@ -1403,6 +1603,10 @@ def _mean_variance_diagnostics(
             per_date.loc[solved, "share_held"]
         ),
         "n_forced_exits": int(per_date["n_forced_exits"].sum()),
+        "forced_turnover": float(per_date["forced_turnover"].sum()),
+        "discretionary_turnover": float(
+            (per_date["turnover"] - per_date["forced_turnover"]).sum()
+        ),
         "mean_effective_risk_aversion": _mean_or_none(
             per_date.loc[solved, "effective_risk_aversion"]
         ),
@@ -1607,6 +1811,56 @@ def _summarize_simulation(
     return metrics
 
 
+def _active_window(
+    simulation: Dict[str, Any],
+    schedule: pd.DatetimeIndex,
+    portfolio: PortfolioSimSpec,
+    periods_per_year: int,
+    horizon: Optional[int],
+) -> Dict[str, Any]:
+    """Evaluate the same equity path from the first scheduled fill.
+
+    Use the immediately preceding account balance as the opening capital
+    so the first fill's costs are included. Stop after the last forecast's
+    horizon, retaining at least its fill. No liquidation is assumed.
+    """
+    equity = simulation["equity_curve"]
+    delay = int(portfolio.fill_price == "next_open")
+    first = int(equity.index.get_loc(schedule[0])) + delay
+    final_signal = int(equity.index.get_loc(schedule[-1]))
+    last = min(len(equity) - 1, final_signal + max(delay, horizon or 1))
+    anchor = max(0, first - 1)
+    capital = float(equity.iloc[anchor]) if first else float(portfolio.initial_capital)
+    section = dict(simulation)
+    section["equity_curve"] = equity.iloc[anchor : last + 1]
+    section["final_equity"] = float(equity.iloc[last])
+    for field in ("net_exposure_curve", "gross_exposure_curve"):
+        section[field] = simulation[field].iloc[first : last + 1]
+    metrics = _summarize_simulation(
+        section,
+        periods_per_year,
+        portfolio.risk_free_rate,
+        portfolio.commission_pct,
+        portfolio.slippage_pct,
+        day_count=portfolio.day_count,
+        initial_capital=capital,
+    )
+    return {
+        "first_fill": timestamp_string(equity.index[first]),
+        "last_mark": timestamp_string(equity.index[last]),
+        "opening_equity": capital,
+        "idle_bars": first,
+        "tail_bars": len(equity) - last - 1,
+        "idle_return": capital / portfolio.initial_capital - 1.0,
+        "tail_return": float(equity.iloc[-1]) / float(equity.iloc[last]) - 1.0,
+        "n_bars": last - first + 1,
+        "metrics": {
+            key: value if math.isfinite(value) else None
+            for key, value in metrics.items()
+        },
+    }
+
+
 def _spec_financing(portfolio: PortfolioSimSpec) -> Dict[str, Any]:
     """
     The simulator's financing terms from a spec, resolved: cash earns the
@@ -1722,6 +1976,13 @@ def evaluate_model_portfolio(
         skipped_folds=skipped_folds,
         extra_warnings=manifest.dataset_warnings,
         target_horizon=target_horizon,
+        target_id=getattr(manifest, "target_id", None),
+        recorded_contract=getattr(manifest, "prediction_contract", None),
+        membership_spec=(
+            DatasetSpec.model_validate(dataset_spec)
+            if dataset_spec.get("membership")
+            else None
+        ),
     )
     # Every input that determined the numbers above, so a reported Sharpe
     # can be traced back to the exact predictions and weights that produced
@@ -1848,6 +2109,9 @@ def _simulate_predictions_portfolio(
     skipped_folds: Optional[List[Any]] = None,
     extra_warnings: Iterable[str] = (),
     target_horizon: Optional[int] = None,
+    target_id: Optional[str] = None,
+    recorded_contract: Optional[Dict[str, Any]] = None,
+    membership_spec: Optional[DatasetSpec] = None,
 ) -> Dict[str, Any]:
     """
     Predictions -> score panel -> weights -> shared-cash simulation ->
@@ -1879,6 +2143,28 @@ def _simulate_predictions_portfolio(
     # Whatever names these predictions to a reader of the refusals below:
     # a registered model's artifact URI, or a published reference.
     predictions_uri = source
+    stored = recorded_contract or predictions_df.attrs.get("prediction_contract")
+    if (
+        target_id
+        and transform.target_type
+        and target_id.split(":")[0] != transform.target_type
+    ):
+        raise ValidationError("target_type conflicts with the registered model.")
+    contract = trading_contract(
+        task or (stored or {}).get("task") or "regression",
+        target_id=target_id or transform.target_type,
+        recorded=stored,
+        score_direction=transform.score_direction,
+        proba_threshold=transform.proba_threshold,
+        where="evaluate_predictions_portfolio",
+    )
+    task = contract["task"]
+    if task != "classification" and transform.proba_threshold != 0.5:
+        raise ValidationError(
+            "proba_threshold applies only to classification predictions."
+        )
+    if target_horizon is None:
+        target_horizon = contract["horizon"]
     if transform.method == "uncertainty_scaled":
         # FROM THE TASK, not from the absent columns. A classification
         # model can never carry an interval -- ModelSpec refuses it,
@@ -1901,27 +2187,44 @@ def _simulate_predictions_portfolio(
             )
         # Before the pivot, where the interval columns still stand beside
         # the prediction: the score the sizer sees is prediction / width.
+        raw_predictions = predictions_df
         predictions_df = scale_by_uncertainty(predictions_df, predictions_uri)
-    # A SURVIVAL SCORE IS A RISK, NOT A RETURN FORECAST. `survival.py` sets
-    # the convention -- "higher means sooner" -- and the score panel passes
-    # it through unchanged, like a regressor's, so the largest LONG goes to
-    # the name whose event is expected soonest. Classification is
-    # recentred precisely so that "positive score = the model is bullish"
-    # holds for every task; survival was left out of that, and the sign it
-    # needs depends on whether the event is good or bad, which only the
-    # caller knows.
+        width = raw_predictions["upper"] - raw_predictions["lower"]
+        spread = width.groupby(raw_predictions["date"]).agg(["max", "min", "size"])
+        repeated = spread["size"] > 1
+        equal = np.isclose(spread["max"], spread["min"], rtol=1e-10, atol=0) & repeated
+        if equal.any():
+            warnings.append(
+                f"On {int(equal.sum())} of {int(repeated.sum())} multi-name dates, uncertainty_scaled "
+                "uses the same interval width for every name. This common scale cancels in "
+                "cross-sectional z-scores. Use conditional widths for uncertainty-based sizing."
+            )
+
+    threshold = transform.proba_threshold
+    invert = contract["score_direction"] == "lower"
+    score_panel = predictions_to_score_panel(
+        predictions_df,
+        task,
+        predictions_uri,
+        proba_threshold=1.0 - threshold if invert else threshold,
+    )
+    if membership_spec is not None:
+        eligibility = membership_periods(
+            pd.DatetimeIndex(score_panel.index), membership_spec
+        )
+        eligible = eligibility.reindex(columns=score_panel.columns, fill_value=0).gt(0)
+        if (score_panel.notna() & ~eligible).to_numpy().any():
+            raise ValidationError(
+                "Predictions include observations outside their recorded membership periods."
+            )
+    if invert:
+        score_panel = -score_panel
+    if task in ("ranking", "survival") and transform.method == "sign":
+        score_panel = score_panel.sub(score_panel.median(axis=1), axis=0)
     if task == "survival":
         warnings.append(
-            "task='survival': the predictions are RISK scores — higher means "
-            "the event comes sooner — and they are sized as given, so this "
-            "book is LONG the names whose event is expected soonest. If the "
-            "event is adverse (a default, a delisting, a halt), that is the "
-            "portfolio inverted: negate the predictions before evaluating, or "
-            "read every sign in this result backwards. Nothing here can tell "
-            "which, because the polarity of the event is not recorded in the "
-            "model."
+            f"Survival scores measure how soon an event occurs. The declared long side is {contract['score_direction']} risk."
         )
-    score_panel = predictions_to_score_panel(predictions_df, task, predictions_uri)
 
     # The same continuity contract the bridge enforces, and for a related
     # reason: a hole in the OOS calendar means the model produced nothing
@@ -1971,6 +2274,16 @@ def _simulate_predictions_portfolio(
             "OOS predictions needs prices to simulate against."
         )
 
+    price_data, execution = execution_inputs(price_data, portfolio)
+    availability = execution.get("tradable")
+    if availability is not None:
+        missing = int((~availability).to_numpy().sum())
+        if missing:
+            warnings.append(
+                f"Marked {missing} missing asset-bar(s) at prior closes on the union calendar. "
+                "Orders on those bars cannot fill. Stale marks enter valuation returns."
+            )
+
     # The simulator's own master calendar is the intersection of every
     # ticker's index; a rebalance date outside it is rejected there. Doing
     # the same intersection here means a date that cannot be traded is
@@ -1980,18 +2293,17 @@ def _simulate_predictions_portfolio(
         master_index = master_index.intersection(price_data[entity].index)
     master_index = master_index.sort_values()
 
-    rebalance_dates = select_rebalance_dates(
-        pd.DatetimeIndex(score_panel.index), transform.rebalance_frequency
-    )
-    tradable = rebalance_dates.intersection(master_index)
-    n_untradable = len(rebalance_dates) - len(tradable)
+    # Apply the calendar first. If the week's first forecast falls on a
+    # missing bar the next tradable forecast still belongs to that week.
+    predictions = pd.DatetimeIndex(score_panel.index)
+    tradable = predictions[predictions.isin(master_index)]
+    n_untradable = len(predictions) - len(tradable)
     if n_untradable:
         warnings.append(
-            f"{n_untradable} of {len(rebalance_dates)} rebalance date(s) are not "
-            "in the master trading calendar (the intersection of every entity's "
-            "price index) and were dropped."
+            f"{n_untradable} of {len(predictions)} prediction date(s) are not "
+            "in the master trading calendar and were dropped before scheduling."
         )
-    rebalance_dates = pd.DatetimeIndex(tradable)
+    rebalance_dates = select_rebalance_dates(tradable, transform.rebalance_frequency)
 
     if portfolio.fill_price == "next_open" and len(rebalance_dates):
         last_bar = master_index[-1]
@@ -2006,7 +2318,7 @@ def _simulate_predictions_portfolio(
         # WHICH OF THE TWO CAUSES. This blamed the frequency in both
         # cases, so a run whose predictions simply do not overlap the price
         # calendar was told to "use a higher frequency" -- and found daily
-        # failing identically, because daily is already the highest and
+        # failing identically, because all forecasts were daily and
         # the frequency was never the problem. Measured live: 504
         # prediction dates, 0 tradable at weekly AND at daily.
         selected = select_rebalance_dates(
@@ -2037,6 +2349,26 @@ def _simulate_predictions_portfolio(
             f"{len(score_panel.index)} prediction date(s). Use a higher frequency, "
             "or train over a longer window."
         )
+
+    membership_exits = {}
+    if membership_spec is not None:
+        membership_exits = _membership_exit_dates(
+            rebalance_dates,
+            master_index,
+            score_panel.columns,
+            membership_spec,
+            portfolio.fill_price,
+            warnings,
+        )
+        if membership_exits:
+            additional = pd.DatetimeIndex(list(membership_exits))
+            if rebalance_dates.tz is not None:
+                additional = additional.tz_convert(rebalance_dates.tz)
+            rebalance_dates = rebalance_dates.union(additional).sort_values()
+            # A missing date means no predictions, not a new allocation.
+            score_panel = score_panel.reindex(
+                score_panel.index.union(additional).sort_values()
+            )
 
     returns_df = None
     if transform.volatility_scale:
@@ -2073,6 +2405,8 @@ def _simulate_predictions_portfolio(
                 }
             ).reindex(master_index)
             if portfolio.fill_price == "next_open"
+            or contract["target_type"]
+            in ("next_open_return", "next_open_to_close_return")
             else None
         )
         weights, transform_diagnostics, _ = mean_variance_weights(
@@ -2085,13 +2419,38 @@ def _simulate_predictions_portfolio(
             fill_price=portfolio.fill_price,
             opens=opens,
             target_horizon=target_horizon,
+            asset_cost_pct=portfolio.asset_cost_pct,
+            target_type=contract["target_type"],
+            bar_interval=interval,
+            exchange_calendar=calendar,
+            _membership_exits=membership_exits,
         )
         warnings.extend(transform_diagnostics["warnings"])
     else:
         rebalance_scores = score_panel.loc[rebalance_dates].rename_axis(index=None)
         weights, transform_diagnostics = transform_predictions_to_weights(
-            rebalance_scores, transform, returns_df
+            rebalance_scores,
+            transform,
+            returns_df,
+            _membership_exits=membership_exits,
         )
+
+    if membership_spec is not None:
+        rebalance_dates = pd.DatetimeIndex(weights.index)
+        exit_dates = [
+            timestamp_string(date)
+            for date in rebalance_dates
+            if date in membership_exits
+        ]
+        transform_diagnostics["membership_exit_dates"] = exit_dates
+        if exit_dates:
+            warnings.append(
+                f"Added {len(exit_dates)} off-schedule membership exit target(s). "
+                "The remaining names retain their previous target weights, which can "
+                "reset drift. Exposure may differ from the requested books until "
+                "the next scheduled allocation. The usual fill delay and execution "
+                "limits apply to exits."
+            )
 
     if transform_diagnostics["n_dates_below_target_gross"]:
         warnings.append(
@@ -2166,6 +2525,7 @@ def _simulate_predictions_portfolio(
         max_position_pct=portfolio.max_position_pct,
         fill_price=portfolio.fill_price,
         max_adv_participation=portfolio.max_adv_participation,
+        **execution,
         **_spec_financing(portfolio),
     )
     warnings.extend(simulation.get("warnings", []))
@@ -2181,6 +2541,27 @@ def _simulate_predictions_portfolio(
     )
 
     equity_curve = simulation["equity_curve"]
+    transform_diagnostics["active_window"] = _active_window(
+        simulation,
+        rebalance_dates,
+        portfolio,
+        periods_per_year,
+        (target_horizon or 1) + int(contract["target_type"] == "next_open_return"),
+    )
+    if availability is not None:
+        transform_diagnostics["blocked_orders"] = simulation.get("blocked_orders", {})
+    if transform.method == "mean_variance" and (
+        portfolio.use_impact_model
+        or portfolio.commission_model == "per_share"
+        or portfolio.asset_adv_participation
+        or portfolio.max_adv_participation
+        or simulation.get("blocked_orders")
+        and any(simulation["blocked_orders"].values())
+    ):
+        warnings.append(
+            "The optimizer projects holdings from requested fills and linear costs. "
+            "Participation caps, blocked orders, per-share fees and impact can change realized positions and turnover."
+        )
     equity_hash = canonical_frame_hash(equity_curve.to_frame(name="equity"))
     equity_uri = _artifacts.save_artifact(
         equity_curve,
@@ -2228,8 +2609,8 @@ def _simulate_predictions_portfolio(
             "n_entities": len(entities),
             "n_prediction_dates": int(len(score_panel.index)),
             "n_rebalance_dates": int(len(rebalance_dates)),
-            "first_rebalance_date": str(rebalance_dates[0].date()),
-            "last_rebalance_date": str(rebalance_dates[-1].date()),
+            "first_rebalance_date": timestamp_string(rebalance_dates[0]),
+            "last_rebalance_date": timestamp_string(rebalance_dates[-1]),
             "n_simulated_bars": int(len(equity_curve)),
             "entities": entities,
         },
@@ -2242,6 +2623,13 @@ def _simulate_predictions_portfolio(
         # adds the lineage only it knows (the predictions digest, the
         # dataset and the estimator) on top.
         "provenance": {
+            "prediction_contract": contract,
+            "price_hashes": {
+                name: canonical_frame_hash(frame) for name, frame in price_data.items()
+            },
+            "tradable_hash": (
+                canonical_frame_hash(availability) if availability is not None else None
+            ),
             "target_weights_hash": weights_hash,
             "equity_curve_hash": equity_hash,
             "frame_hash_version": FRAME_HASH_VERSION,

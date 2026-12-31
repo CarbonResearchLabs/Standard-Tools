@@ -87,7 +87,9 @@ def _garch_volatility(
     per_year = _annualization(context, "risk.garch_volatility")
     values = _log_returns(ohlcv).to_numpy()
     out = np.full(len(values), np.nan)
-    refit = refit_mask(ohlcv.index, window + 1, refit_every)
+    refit = refit_mask(
+        ohlcv.index, window + 1, refit_every, getattr(context, "interval", None)
+    )
     garch = GarchFilter()
     for t in range(len(values)):
         # Nothing before the grid's first refit: fitting on the frame's
@@ -117,7 +119,9 @@ def _hmm_stress_probability(
     _check(window, refit_every, "risk.hmm_stress_probability")
     values = _log_returns(ohlcv).to_numpy()
     out = np.full(len(values), np.nan)
-    refit = refit_mask(ohlcv.index, window + 1, refit_every)
+    refit = refit_mask(
+        ohlcv.index, window + 1, refit_every, getattr(context, "interval", None)
+    )
     fit = None
     prior = None
     for t in range(len(values)):
@@ -161,7 +165,11 @@ def _kalman_beta(
     bench_close = context.benchmark_close.astype(float).reindex(ohlcv.index)
     bench = np.log(bench_close).diff().to_numpy()
     out = np.full(len(asset), np.nan)
-    starts = np.flatnonzero(refit_mask(ohlcv.index, window + 1, refit_every))
+    starts = np.flatnonzero(
+        refit_mask(
+            ohlcv.index, window + 1, refit_every, getattr(context, "interval", None)
+        )
+    )
     for i, g in enumerate(starts):
         end = starts[i + 1] if i + 1 < len(starts) else len(asset)
         lo = g + 1 - window

@@ -46,9 +46,9 @@ class EvaluatePredictionsPortfolioInput(BaseModel):
         ...,
         description="How to read the prediction column. Required, and "
         "deliberately not inferred: 'classification' probabilities are "
-        "recentred on 0.5 so a score's sign is a direction, while "
-        "'regression', 'ranking' and 'survival' scores pass through signed "
-        "as they are. Getting it wrong on a classifier produces a "
+        "recentred on transform.proba_threshold. Survival requires an "
+        "explicit score_direction and relative scores are centered by date "
+        "for sign-based sizing. Getting it wrong on a classifier produces a "
         "long-everything book that looks like a portfolio. A registered "
         "model's task is on its manifest; a reference has none, which is why "
         "this is an argument.",
@@ -155,6 +155,8 @@ class EvaluatePredictionsPortfolioResult(ExplainsNulls):
         "traded, and simulated bars — how much of a track record this number "
         "rests on.",
     )
+    target_weights_ref: str
+    equity_curve_ref: str
     target_weights_uri: str = Field(
         ...,
         description="Persisted (date x entity) target-weight panel that drove "

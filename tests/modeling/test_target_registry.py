@@ -94,7 +94,8 @@ class TestABuildableTargetCannotFallThrough:
     )
     def test_each_buildable_target_has_a_branch(self, name: str) -> None:
         spec = TargetSpec(type=name, horizon=5)
-        series = build_target(CLOSE, spec)
+        prices = pd.DataFrame({"Open": CLOSE.shift(1), "Close": CLOSE})
+        series = build_target(prices, spec)
         assert isinstance(series, pd.Series)
         assert len(series) == len(CLOSE)
 

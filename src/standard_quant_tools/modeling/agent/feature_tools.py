@@ -73,7 +73,6 @@ from standard_quant_tools.modeling.analysis.feature_ablation import (
     _lower_is_better,
     _metric_value,
     ablation_contributions,
-    estimate_ablation_fits,
     summarize_ablation,
 )
 from standard_quant_tools.modeling.analysis.feature_report import (
@@ -398,10 +397,10 @@ def _selection_embargo(
     """
     if requested is not None:
         return int(requested), None
-    from standard_quant_tools.modeling.engine import _target_horizon
+    from standard_quant_tools.modeling.engine import _label_span
 
     target_id = meta.get("target_id")
-    horizon = _target_horizon(target_id)
+    horizon = _label_span(target_id)
     if horizon is None or horizon < 1:
         return 0, (
             f"NOTE: target_id {target_id!r} names no horizon, so no dates were "
@@ -1190,7 +1189,15 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
     # with a baseline of 0.055, the IC of a model of the two candidates
     # alone, and each candidate's "contribution" was its worth to that.
     features = _resolve_features(meta, None, input_data.dataset_id)
-    candidates = list(input_data.features or features)
+    families = input_data.families
+    if families is not None and input_data.features is not None:
+        raise ValidationError("Choose features or families, not both.")
+    groups = families or {f: [f] for f in input_data.features or features}
+    if any(not label.strip() or not cols for label, cols in groups.items()):
+        raise ValidationError(
+            "Each ablation family needs a nonempty name and at least one column."
+        )
+    candidates = list(dict.fromkeys(f for cols in groups.values() for f in cols))
     _require_features(panel, features, input_data.dataset_id)
     _require_features(panel, candidates, input_data.dataset_id)
     outside = [c for c in candidates if c not in features]
@@ -1206,8 +1213,23 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
             "leaves nothing to fit, which is not a comparison."
         )
 
-    # Folds come from the real splitter against the real dates, so the
-    # estimate and the run cannot disagree.
+    from ..engine import _panel_for_auxiliary_targets, panel_with_label_end
+    from ..intervals import validate_interval_features
+    from ..plan import plan_experiment
+
+    subsets = {
+        label: [f for f in features if f not in set(dropped)]
+        for label, dropped in groups.items()
+    }
+    for label, subset in subsets.items():
+        if not subset:
+            raise ValidationError(f"Ablating {label!r} would remove every feature.")
+        validate_interval_features(spec.intervals, subset, panel)
+    # Match the engine's sample and purge when counting inner folds.
+    panel, _basis, _warnings = panel_with_label_end(
+        panel, meta["target_id"], "run_feature_ablation"
+    )
+    panel, _notes = _panel_for_auxiliary_targets(panel, spec)
     dates = pd.Index(sorted(panel["date"].unique()))
     n_folds = int(build_splitter(spec.validation).n_splits(dates))
     if n_folds < 1:
@@ -1217,11 +1239,20 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
             "compare models that cannot be validated."
         )
 
-    n_fits = estimate_ablation_fits(len(candidates), n_folds)
+    plan = plan_experiment(
+        spec,
+        dates,
+        panel=panel,
+        feature_ids=features,
+        dataset_hash=meta.get("data_hash"),
+        include_refit=False,
+    )
+    plan.refuse_over_budget("run_feature_ablation")
+    n_fits = (len(groups) + 1) * plan.n_fits_folds
     if n_fits > input_data.max_fits:
         raise ValidationError(
             f"this ablation needs {n_fits:,} fits "
-            f"({len(candidates)} features + 1 baseline, x {n_folds} folds), over "
+            f"({len(groups)} removals + 1 baseline, x {plan.n_fits_folds} fits), over "
             f"the max_fits={input_data.max_fits:,} ceiling. That is minutes to "
             "hours of compute. Either narrow `features` to the candidates you "
             f"actually doubt, or pass max_fits={n_fits} to accept the cost."
@@ -1251,6 +1282,7 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
             dataset_id=input_data.dataset_id,
             register=False,
             fold_cache=cache,
+            _fold_metrics_only=True,
         )["oos_metrics"]
 
     baseline_metrics = _fit(features)
@@ -1258,9 +1290,8 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
     baseline = _metric_value(baseline_metrics, metric)
 
     without = {}
-    for feature in candidates:
-        remaining = [f for f in features if f != feature]
-        without[feature] = _metric_value(_fit(remaining), metric)
+    for label, remaining in subsets.items():
+        without[label] = _metric_value(_fit(remaining), metric)
 
     rows = ablation_contributions(baseline, without, metric)
     summary = summarize_ablation(rows, metric)
@@ -1268,6 +1299,7 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
 
     return FeatureAblationResult(
         dataset_id=input_data.dataset_id,
+        families=families or {},
         metric=metric,
         lower_is_better=_lower_is_better(metric),
         baseline_metric=baseline,

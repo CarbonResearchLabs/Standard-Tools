@@ -6,7 +6,7 @@ PREPROCESSOR_REGISTRY as a side effect, the way `modeling.estimators` and
 `modeling.features` register theirs.
 """
 
-from . import steps  # noqa: F401  (registration side effect)
+from . import graph, steps  # noqa: F401  (registration side effect)
 from .base import FoldContext, Preprocessor, PreprocessorDefinition
 from .pipeline import (
     STATE_VERSION,

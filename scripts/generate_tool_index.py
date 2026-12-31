@@ -195,7 +195,7 @@ def render() -> str:
                 optional = [f for f in fields if f not in required]
                 if optional:
                     signature += (
-                        f"  \n**Optional:** {', '.join(f'`{f}`' for f in optional)}"
+                        f"\\\n**Optional:** {', '.join(f'`{f}`' for f in optional)}"
                     )
                 lines.append(f"#### `{tool_name}`\n")
                 lines.append(f"{description}{flag}\n")

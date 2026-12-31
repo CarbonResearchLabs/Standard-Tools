@@ -350,6 +350,7 @@ class FoldExecutor:
 
         return search_best_params(
             task=model_spec.task,
+            ranking_spec=model_spec.ranking,
             search_spec=model_spec.search,
             base_params=model_spec.estimator.params,
             train_frame=frame,
@@ -646,6 +647,15 @@ class FoldExecutor:
             # which is left exactly as the base fit produced it, and
             # metrics beside the point metrics.
             distribution_columns: Dict[str, np.ndarray] = {}
+            if model_spec.auxiliary_targets and hasattr(estimator, "predict_all"):
+                joint = estimator.predict_all(test_X.to_numpy())
+                truth = _engine._auxiliary_labels(model_spec, test_df)
+                for column, name in enumerate(model_spec.auxiliary_targets):
+                    values = joint[:, column + 1]
+                    distribution_columns[f"prediction__{name}"] = values
+                    metrics[f"mae__{name}"] = float(
+                        np.mean(np.abs(values - truth[:, column]))
+                    )
             quantile_values: Dict[float, np.ndarray] = {}
             if quantile is not None:
                 for q, model in _engine._fit_quantile_models(
@@ -663,18 +673,37 @@ class FoldExecutor:
                     distribution_columns[quantile_column(q)] = quantile_values[q]
             lower = upper = None
             if model_spec.intervals is not None:
-                radius, _n_calibration = _engine._conformal_radius(
+                from .intervals import (
+                    conditional_diagnostics,
+                    fit_interval,
+                    interval_bounds,
+                )
+
+                calibration = fit_interval(
                     estimator_cls,
                     fold_params,
                     model_spec,
                     arrays,
+                    frame=train_df,
+                    feature_ids=self.feature_ids,
                     n_jobs=fit_jobs,
                     exact_n_jobs=exact,
                     horizon=horizon,
                     notes=early_stopping_notes,
                 )
-                lower = np.asarray(prediction_values, dtype=float) - radius
-                upper = np.asarray(prediction_values, dtype=float) + radius
+                lower, upper = interval_bounds(
+                    prediction_values, distribution_columns, calibration, test_df
+                )
+                if model_spec.intervals.diagnostic_feature is not None:
+                    metrics.update(
+                        conditional_diagnostics(
+                            test_df,
+                            model_spec.intervals.diagnostic_feature,
+                            test_y,
+                            lower,
+                            upper,
+                        )
+                    )
                 distribution_columns["lower"] = lower
                 distribution_columns["upper"] = upper
         if distribution_columns:

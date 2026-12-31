@@ -336,7 +336,7 @@ class DescribeEstimatorInput(BaseModel):
             "Also describe the estimators whose optional library is not "
             "installed here. These are declared statically, so their names "
             "and bounds are the same on every machine -- which is what makes "
-            "a ranking estimator nameable, and the cost of not installing "
+            "a boosted ranker nameable, and the cost of not installing "
             "its library legible, on a machine that does not have it."
         ),
     )

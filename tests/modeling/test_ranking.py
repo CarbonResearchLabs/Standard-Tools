@@ -22,7 +22,6 @@ import pandas as pd
 import pytest
 
 from standard_quant_tools.error import ValidationError
-from standard_quant_tools.modeling.estimators import boosting
 from standard_quant_tools.modeling.estimators.registry import (
     ESTIMATOR_REGISTRY,
     validate_params,
@@ -31,7 +30,6 @@ from standard_quant_tools.modeling.specs import (
     EstimatorSpec,
     ModelSpec,
     RankingSpec,
-    TargetSpec,
     ValidationSpec,
 )
 from standard_quant_tools.modeling.validation.ranking import (
@@ -41,10 +39,7 @@ from standard_quant_tools.modeling.validation.ranking import (
     relevance_grades,
 )
 
-RANKERS = [name for _, name in ESTIMATOR_REGISTRY if _ == "ranking"] or []
-requires_ranker = pytest.mark.skipif(
-    not RANKERS, reason="neither lightgbm nor xgboost is installed"
-)
+RANKERS = [name for task, name in ESTIMATOR_REGISTRY if task == "ranking"]
 
 
 def _ndcg_by_stable_sort(scores, grades, dates, k):
@@ -283,7 +278,6 @@ class TestRankingSpec:
             RankingSpec(ndcg_at=[5, 0])
 
 
-@requires_ranker
 class TestRankingEstimators:
     def test_registered_under_their_own_task(self):
         """
@@ -293,15 +287,16 @@ class TestRankingEstimators:
         Filing them under 'regression' would let a caller reach them through
         a path that supplies none of that.
         """
-        assert RANKERS
+        assert "listnet_linear" in RANKERS
         for name in RANKERS:
             assert ("regression", name) not in ESTIMATOR_REGISTRY
             assert ("classification", name) not in ESTIMATOR_REGISTRY
 
-    def test_param_ceilings_still_apply(self):
-        name = RANKERS[0]
+    @pytest.mark.parametrize("name", RANKERS)
+    def test_param_ceilings_still_apply(self, name):
+        count = "max_iter" if name == "listnet_linear" else "n_estimators"
         with pytest.raises(ValidationError, match="exceeds the maximum"):
-            validate_params("ranking", name, {"n_estimators": 10_000_000})
+            validate_params("ranking", name, {count: 10_000_000})
         with pytest.raises(ValidationError, match="does not accept"):
             validate_params("ranking", name, {"not_a_param": 1})
 
@@ -338,14 +333,16 @@ def _ranking_dataset(n_dates=320, n_entities=20, seed=0):
 def _ranking_spec(estimator, **kwargs):
     return ModelSpec(
         task="ranking",
-        estimator=EstimatorSpec(type=estimator, params={"n_estimators": 30}),
+        estimator=EstimatorSpec(
+            type=estimator,
+            params={} if estimator == "listnet_linear" else {"n_estimators": 30},
+        ),
         validation=ValidationSpec(train_window=150, test_window=75, embargo=2),
         random_seed=1,
         **kwargs,
     )
 
 
-@requires_ranker
 class TestRankingEndToEnd:
     @pytest.mark.parametrize("name", RANKERS)
     def test_runs_and_learns_the_ordering(self, name):

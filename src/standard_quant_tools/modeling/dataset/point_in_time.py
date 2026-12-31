@@ -92,7 +92,10 @@ def validate_pit_frame(
 
     out = frame.copy()
     for column in (EVENT_TIME, AVAILABLE_TIME):
-        out[column] = pd.to_datetime(out[column], errors="coerce")
+        # A feed can carry dated filings and precisely timed releases in
+        # the same column. Inferring a single format from row zero would
+        # reject one of them and make validation depend on input order.
+        out[column] = pd.to_datetime(out[column], errors="coerce", format="mixed")
         if out[column].isna().any():
             n_bad = int(out[column].isna().sum())
             raise ValidationError(
@@ -102,7 +105,10 @@ def validate_pit_frame(
                 "ignored — drop it deliberately or supply the timestamp."
             )
 
-    early = out[AVAILABLE_TIME] < out[EVENT_TIME]
+    # Fiscal-period labels often lack a zone even when the release carries
+    # a real UTC timestamp. Compare on the same clock as the eventual join.
+    available, event = _one_timezone(out[AVAILABLE_TIME], out[EVENT_TIME])
+    early = available < event
     if early.any():
         sample = out.loc[early, [EVENT_TIME, AVAILABLE_TIME]].head(3)
         raise ValidationError(
@@ -112,6 +118,25 @@ def validate_pit_frame(
             "alone it makes every model built on this data look prescient."
         )
     return out
+
+
+def actionable_times(stamps: pd.Series, date_stamps: str) -> pd.Series:
+    """Earliest usable instants under the source's date-only convention."""
+    if date_stamps == "same_day":
+        return stamps
+    if date_stamps != "next_day":
+        raise ValidationError(f"Unknown date_stamps policy {date_stamps!r}.")
+    # Decide per record. A future timed release, even for another entity,
+    # must never make an earlier dated filing visible sooner.
+    dated = stamps == stamps.dt.normalize()
+    if not dated.any():
+        return stamps
+    result = stamps.copy()
+    # Calendar midnight in the source zone, including DST days.
+    result.loc[dated] = (stamps[dated] + pd.DateOffset(days=1)).dt.as_unit(
+        stamps.dt.unit
+    )
+    return result
 
 
 def asof_join(
@@ -125,6 +150,7 @@ def asof_join(
     prefix: str = "",
     max_staleness: Optional[pd.Timedelta] = None,
     date_stamps: str = "next_day",
+    release_age: bool = False,
 ) -> pd.DataFrame:
     """
     Attach each panel row the most recent record that was AVAILABLE by then.
@@ -139,7 +165,7 @@ def asof_join(
     the real timestamps in both and this stays correct — the comparison is on
     the timestamps you supply, not on calendar days.
 
-    A DATE IS NOT A TIME. When every `available_time` is a bare date --
+    A DATE IS NOT A TIME. When a record's `available_time` is a bare date --
     midnight, as a filing date is -- the stamp says WHICH DAY the record
     appeared and not whether it beat the close. A filing dated D that
     reached the market at 16:05 sat on the daily row D under the inclusive
@@ -147,7 +173,7 @@ def asof_join(
     is the market's reaction to it: the feature and the outcome it is
     meant to predict carried the same news. `date_stamps="next_day"` (the
     default) makes such a record usable from the day after its date -- the
-    next session on a daily panel, the next UTC day on an intraday one --
+    next session on a daily panel, the next local day on an intraday one --
     which is when a date-stamped record is certainly known. Pass
     `"same_day"` only when the dates are known to mean "before the open"
     (a vendor that stamps pre-market releases with the session they
@@ -163,6 +189,9 @@ def asof_join(
     forever, and the model learns from a number that stopped being a
     measurement years earlier. With it, rows older than the bound come back
     NaN, which alignment then handles like any other missing value.
+
+    With `release_age`, report elapsed fractional days from the matched
+    record's actionable instant instead of its field value.
 
     Returns `panel` with the requested fields added. Nothing is reordered and
     no row is dropped — a panel row with no record available yet gets NaN,
@@ -205,17 +234,10 @@ def asof_join(
     right = records[right_columns].copy()
     # Judged on the stamps as the caller gave them, zone and all: a date is
     # a midnight in its own zone, not necessarily in UTC.
-    by_date = date_stamps == "next_day" and stamped_by_date(right[AVAILABLE_TIME])
+    right[AVAILABLE_TIME] = actionable_times(right[AVAILABLE_TIME], date_stamps)
     left[date_col], right[AVAILABLE_TIME] = _one_resolution(
         left[date_col], date_col, right[AVAILABLE_TIME], AVAILABLE_TIME
     )
-    if by_date:
-        stamps = right[AVAILABLE_TIME]
-        unit = getattr(stamps.dt, "unit", "ns")
-        # In the column's own resolution: a nanosecond day added to a
-        # millisecond column widens it, and merge_asof refuses keys whose
-        # resolutions differ.
-        right[AVAILABLE_TIME] = (stamps + pd.Timedelta(days=1)).dt.as_unit(unit)
 
     # merge_asof requires BOTH sides sorted by the join key, and sorts of the
     # `by` key are not enough -- an unsorted left side does not raise, it
@@ -233,6 +255,11 @@ def asof_join(
         direction="backward",
         allow_exact_matches=True,
     )
+
+    if release_age:
+        elapsed = (merged[date_col] - merged[AVAILABLE_TIME]) / pd.Timedelta(days=1)
+        for field in fields:
+            merged[field] = elapsed.where(merged[field].notna())
 
     if max_staleness is not None:
         if max_staleness <= pd.Timedelta(0):

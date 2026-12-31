@@ -49,8 +49,9 @@ class EstimatorCost(NamedTuple):
     at the estimator's defaults on a 15,030-row, 8-feature training window
     of a daily equity panel on 16 logical cores, an OpenMP estimator on
     the one thread budget 'auto' gives a fit of that size: low under
-    0.05 s, medium 0.1 to 1 s, high 2 to 11 s. None when it was not
-    measured. `threads` is
+    0.05 s, medium 0.05 to 1 s, high above 1 s. For the newer panel
+    estimators, tests/bench/bench_model_fits.py reports the warmed median
+    on a single thread at the same shape. None when unmeasured. `threads` is
     what sets the cores one fit uses: 'one' (a single core, whatever the
     budget), 'budget' (the estimator's own `n_jobs`, handed the fit's share
     of `budget.max_parallelism`), or 'openmp' (the OpenMP runtime, held to

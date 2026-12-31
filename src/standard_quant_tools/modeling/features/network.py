@@ -207,26 +207,50 @@ def _mst_degree_at(window_slice: pd.DataFrame):
     return pd.Series(_prim_degrees(distance), index=columns)
 
 
+def network_refits(
+    returns: pd.DataFrame, window: int, refit_every: int, context: FeatureContext
+) -> np.ndarray:
+    """Refresh on the global grid and immediately after constituent changes."""
+    mask = refit_mask(
+        returns.index, window, refit_every, getattr(context, "interval", None)
+    )
+    periods = getattr(context, "membership_periods", None)
+    if periods is not None and len(returns) >= window:
+        codes = periods.to_numpy()
+        changed = (codes[1:] != codes[:-1]).any(axis=1)
+        mask[window - 1 :] |= changed[window - 2 :]
+    return np.flatnonzero(mask)
+
+
 def _rolling_network(
     returns_panel: pd.DataFrame,
     window: int,
     refit_every: int,
     at_window,
     feature_id: str,
+    context: FeatureContext,
 ) -> pd.DataFrame:
     """Refit `at_window` every `refit_every` bars, hold it between refits."""
     _validate(window, refit_every, feature_id)
     n = len(returns_panel)
     out = pd.DataFrame(np.nan, index=returns_panel.index, columns=returns_panel.columns)
-    for end in np.flatnonzero(refit_mask(returns_panel.index, window, refit_every)) + 1:
-        values = at_window(returns_panel.iloc[end - window : end])
+    starts = network_refits(returns_panel, window, refit_every, context)
+    periods = getattr(context, "membership_periods", None)
+    for i, start in enumerate(starts):
+        history = returns_panel.iloc[start + 1 - window : start + 1]
+        if periods is not None:
+            history = history.loc[:, periods.iloc[start] > 0]
+        values = at_window(history)
         if values is None:
             continue
-        # Assigned at bar end-1, computed from bars end-window..end-1
-        # inclusive -- only data available at that bar, matching the
-        # convention factors.py uses.
-        out.iloc[end - 1] = values.reindex(out.columns)
-    return out.ffill()
+        if periods is None:
+            out.iloc[start] = values.reindex(out.columns)
+        else:
+            # Do not carry an estimate for a departed peer across a
+            # reconstitution, including an unestimable new graph.
+            stop = starts[i + 1] if i + 1 < len(starts) else n
+            out.iloc[start:stop] = values.reindex(out.columns).to_numpy()
+    return out.ffill() if periods is None else out
 
 
 def _avg_correlation(
@@ -241,6 +265,7 @@ def _avg_correlation(
         refit_every,
         _avg_correlation_at,
         "network.avg_correlation",
+        context,
     )
 
 
@@ -251,7 +276,12 @@ def _mst_degree(
     refit_every: int = 21,
 ) -> pd.DataFrame:
     return _rolling_network(
-        returns_panel, window, refit_every, _mst_degree_at, "network.mst_degree"
+        returns_panel,
+        window,
+        refit_every,
+        _mst_degree_at,
+        "network.mst_degree",
+        context,
     )
 
 
@@ -264,6 +294,7 @@ register_feature(
         "unlike a PC1 loading: it says how much company a name keeps rather "
         "than how much variance it contributes.",
         fn=_avg_correlation,
+        accepts_ragged=True,
         default_params={"window": 126, "refit_every": 21},
         temporal_support=TemporalSupport.PIT_SAFE,
         scope=FeatureScope.UNIVERSE,
@@ -279,6 +310,7 @@ register_feature(
         "not a global factor: a hub is a name others route through, which a "
         "PC1 loading cannot express.",
         fn=_mst_degree,
+        accepts_ragged=True,
         default_params={"window": 126, "refit_every": 21},
         temporal_support=TemporalSupport.PIT_SAFE,
         scope=FeatureScope.UNIVERSE,

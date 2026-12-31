@@ -1466,6 +1466,13 @@ class FeatureContribution(BaseModel):
 class FeatureAblationInput(BaseModel):
     model_config = _FORBID_EXTRA
 
+    families: Optional[Dict[str, FeatureNames]] = Field(
+        None,
+        min_length=1,
+        max_length=100,
+        description="Named sets of columns. Remove each set together from the complete baseline. Alternative to features. Families may overlap.",
+    )
+
     dataset_id: str = Field(
         ..., description="A dataset_id returned by build_model_dataset."
     )
@@ -1504,6 +1511,11 @@ class FeatureAblationInput(BaseModel):
 class FeatureAblationResult(BaseModel):
     model_config = _NO_PROTECTED
 
+    families: Dict[str, List[str]] = Field(
+        default_factory=dict,
+        description="For grouped ablation the contribution rows are indexed by these family names.",
+    )
+
     dataset_id: str
     metric: str = Field(..., description="The OOS metric that was compared.")
     lower_is_better: bool
@@ -1511,7 +1523,10 @@ class FeatureAblationResult(BaseModel):
         ..., description="The metric with every feature present."
     )
     n_folds: int
-    n_fits: int = Field(..., description="Fits actually run: (features + 1) x folds.")
+    n_fits: int = Field(
+        ...,
+        description="Planned fits across all candidates and the baseline, including nested search and calibration. No deployment refit.",
+    )
     preprocessing_fitted: int = Field(
         0,
         description=(

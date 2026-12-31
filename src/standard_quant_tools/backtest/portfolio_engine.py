@@ -410,6 +410,11 @@ def run_portfolio_simulation(
     short_rebate_rate: float = 0.0,
     day_count: str = DEFAULT_DAY_COUNT,
     financing: Optional[Any] = None,
+    *,
+    asset_cost_pct: Optional[Dict[str, float]] = None,
+    asset_adv_participation: Optional[Dict[str, float]] = None,
+    tradable: Optional[pd.DataFrame] = None,
+    include_positions: bool = False,
 ) -> Dict[str, Any]:
     """
     Simulate a single shared-cash portfolio account rebalanced at the dates
@@ -427,6 +432,12 @@ def run_portfolio_simulation(
             run_signal_panel_backtest's existing "must have an entry for
             every ticker" contract.
         initial_capital: Starting cash.
+        asset_cost_pct: Additional fractional execution costs keyed by ticker.
+        asset_adv_participation: Per-ticker participation limits. The tighter
+            of each ticker's limit and the account limit applies.
+        tradable: Boolean execution mask indexed by market bar and ticker.
+            A false value marks existing positions but cannot fill trades.
+        include_positions: Return the actual per-asset close weights at each bar.
         commission_pct: Commission per trade notional (fraction) when
             commission_model="pct" (default — today's existing behavior).
             Charged on BOTH sides unless sell_commission_pct overrides the
@@ -716,12 +727,39 @@ def run_portfolio_simulation(
         "next_open": ["Close", "Open"],
         "hl2_exploratory": ["Close", "High", "Low"],
     }
-    needs_volume = use_impact_model or (max_adv_participation is not None)
+    extra_cost = asset_cost_pct or {}
+    asset_caps = asset_adv_participation or {}
+    for name, values in (
+        ("asset_cost_pct", extra_cost),
+        ("asset_adv_participation", asset_caps),
+    ):
+        unknown = set(values).difference(tickers)
+        if unknown:
+            raise ValidationError(f"{name} lists unknown tickers: {sorted(unknown)}")
+        for ticker, value in values.items():
+            if not 0 <= value <= 1 or (
+                name == "asset_adv_participation" and value == 0
+            ):
+                raise ValidationError(f"Invalid {name} for {ticker!r}: {value!r}")
+    participation_caps = {
+        t: (
+            min(asset_caps[t], max_adv_participation)
+            if t in asset_caps and max_adv_participation is not None
+            else asset_caps.get(t, max_adv_participation)
+        )
+        for t in tickers
+    }
+    custom_execution = bool(extra_cost or asset_caps or tradable is not None)
+    needs_volume = (
+        use_impact_model or (max_adv_participation is not None) or bool(asset_caps)
+    )
     for t in tickers:
         missing_cols = [
             c for c in required_cols[fill_price] if c not in price_data[t].columns
         ]
-        if needs_volume and "Volume" not in price_data[t].columns:
+        if (
+            use_impact_model or participation_caps[t] is not None
+        ) and "Volume" not in price_data[t].columns:
             missing_cols.append("Volume")
         if missing_cols:
             raise ValidationError(
@@ -764,6 +802,21 @@ def run_portfolio_simulation(
     n_bars = len(master_index)
     n_tickers = len(tickers)
     ticker_pos = {t: i for i, t in enumerate(tickers)}
+    can_fill = None
+    blocked = {t: 0 for t in tickers}
+    position_history = np.empty((n_bars, n_tickers)) if include_positions else None
+    if tradable is not None:
+        if (
+            not tradable.index.equals(master_index)
+            or tradable.columns.has_duplicates
+            or set(tradable.columns) != set(tickers)
+            or not all(pd.api.types.is_bool_dtype(dtype) for dtype in tradable.dtypes)
+            or tradable.isna().to_numpy().any()
+        ):
+            raise ValidationError(
+                "tradable must be a complete boolean mask on the price calendar and tickers."
+            )
+        can_fill = tradable[tickers].to_numpy(dtype=bool)
 
     def _build_matrices(columns: Sequence[str]) -> Dict[str, np.ndarray]:
         """One row alignment per TICKER, not per (ticker, column).
@@ -967,9 +1020,12 @@ def run_portfolio_simulation(
     if needs_volume:
         dollar_volume_mat = np.empty((n_bars, n_tickers), dtype=np.float64)
         for t, i in ticker_pos.items():
-            dv = (price_data[t]["Volume"] * price_data[t]["Close"]).reindex(
-                master_index
-            )
+            if not use_impact_model and participation_caps[t] is None:
+                dollar_volume_mat[:, i] = np.nan
+                continue
+            dv = (
+                price_data[t]["Volume"].astype(float) * price_data[t]["Close"]
+            ).reindex(master_index)
             dollar_volume_mat[:, i] = (
                 dv.rolling(impact_lookback, min_periods=1)
                 .mean()
@@ -1090,7 +1146,7 @@ def run_portfolio_simulation(
             commission = abs(trade_notional) * (
                 sell_commission_rate if delta_shares < 0.0 else commission_pct
             )
-        spread = abs(trade_notional) * slippage_pct
+        spread = abs(trade_notional) * (slippage_pct + extra_cost.get(t, 0.0))
         impact = 0.0
         if use_impact_model:
             adv = _valid_dollar_volume(t, pos, trigger_bar, exec_date)
@@ -1171,6 +1227,7 @@ def run_portfolio_simulation(
             commission_model == "pct"
             and not use_impact_model
             and max_adv_participation is None
+            and not custom_execution
         ):
             prices_v = np.asarray(exec_prices, dtype=np.float64)
             bad = ~np.isfinite(prices_v) | (prices_v <= 0)
@@ -1235,9 +1292,15 @@ def run_portfolio_simulation(
                     shares_vec[pos] = target_shares
                     continue
 
+                if (
+                    can_fill is not None
+                    and not can_fill[trigger_bar + int(fill_price == "next_open"), pos]
+                ):
+                    blocked[t] += 1
+                    continue
                 trade_notional = abs(delta) * price
-
-                if max_adv_participation is not None:
+                cap = participation_caps[t]
+                if cap is not None:
                     adv = _valid_dollar_volume(t, pos, trigger_bar, exec_date)
                     participation = adv_participation(trade_notional, adv)
                     # NaN means the participation could not be estimated at all
@@ -1252,17 +1315,17 @@ def run_portfolio_simulation(
                             f"rebalance {exec_date} ticker {t!r}: ADV participation "
                             "could not be estimated (no usable dollar-volume "
                             "baseline for this ticker/date), so "
-                            f"max_adv_participation={max_adv_participation} cannot "
+                            f"max_adv_participation={cap} cannot "
                             "be enforced. Supply volume data for this ticker or "
                             "drop the constraint — it is not satisfied by default."
                         )
-                    if participation > max_adv_participation + 1e-9:
+                    if participation > cap + 1e-9:
                         # A CAP, not a kill switch. This raised, so the two
                         # states of the constraint were 'no effect' and 'no
                         # result' and a capacity study could not be
                         # expressed. The trade is sized down to the cap and
                         # the shortfall is recorded per rebalance.
-                        allowed_notional = float(max_adv_participation) * adv
+                        allowed_notional = float(cap) * adv
                         scale = allowed_notional / trade_notional
                         capped_notional += trade_notional - allowed_notional
                         n_capped += 1
@@ -1383,31 +1446,37 @@ def run_portfolio_simulation(
     # -- only when the extension is absent or a panel it needs (open prices,
     # dollar volume, volatility) was not built.
     try:
-        _native = _native_portfolio_sim(
-            close_mat=close_mat,
-            open_mat=open_mat,
-            hl2_mat=hl2_mat,
-            weights_mat=weights_mat,
-            rebalance_index=target_weights.index,
-            master_index=master_index,
-            tickers=tickers,
-            fill_price=fill_price,
-            commission_model=commission_model,
-            use_impact_model=use_impact_model,
-            max_adv_participation=max_adv_participation,
-            initial_capital=initial_capital,
-            commission_pct=commission_pct,
-            sell_commission_rate=sell_commission_rate,
-            slippage_pct=slippage_pct,
-            max_gross_leverage=max_gross_leverage,
-            max_position_pct=max_position_pct,
-            schedule=schedule,
-            financing_active=financing_active,
-            per_share_rate=per_share_rate,
-            min_commission=min_commission,
-            impact_coefficient=impact_coefficient,
-            dollar_volume_mat=dollar_volume_mat,
-            volatility_mat=volatility_mat,
+        # Per-name costs, availability and close holdings need the Python
+        # account loop. The default simulator still uses the native kernel.
+        _native = (
+            None
+            if custom_execution or include_positions
+            else _native_portfolio_sim(
+                close_mat=close_mat,
+                open_mat=open_mat,
+                hl2_mat=hl2_mat,
+                weights_mat=weights_mat,
+                rebalance_index=target_weights.index,
+                master_index=master_index,
+                tickers=tickers,
+                fill_price=fill_price,
+                commission_model=commission_model,
+                use_impact_model=use_impact_model,
+                max_adv_participation=max_adv_participation,
+                initial_capital=initial_capital,
+                commission_pct=commission_pct,
+                sell_commission_rate=sell_commission_rate,
+                slippage_pct=slippage_pct,
+                max_gross_leverage=max_gross_leverage,
+                max_position_pct=max_position_pct,
+                schedule=schedule,
+                financing_active=financing_active,
+                per_share_rate=per_share_rate,
+                min_commission=min_commission,
+                impact_coefficient=impact_coefficient,
+                dollar_volume_mat=dollar_volume_mat,
+                volatility_mat=volatility_mat,
+            )
         )
     except ValidationError as exc:
         # The kernel REFUSES a trade over the ADV cap; the loop below sizes
@@ -1570,6 +1639,8 @@ def run_portfolio_simulation(
                     "margin calls, so the simulation cannot continue meaningfully."
                 )
 
+            if position_history is not None:
+                position_history[bar] = position_values / equity
             equity_records.append(equity)
             cash_records.append(cash)
             abs_position_values = np.abs(position_values)
@@ -1663,10 +1734,19 @@ def run_portfolio_simulation(
             "borrow_fee_bps to what the broker charges, or read the return as an "
             "upper bound."
         )
+    if any(blocked.values()):
+        warnings.append(
+            f"Skipped {sum(blocked.values())} order(s) on non-tradable bars. Existing shares remained marked at the last observed close."
+        )
     if n_capped_total:
+        limits = (
+            f"asset limits {asset_caps} with global limit {max_adv_participation}"
+            if asset_caps
+            else f"max_adv_participation={max_adv_participation}"
+        )
         warnings.append(
             f"ADV cap: {n_capped_total} trade(s) were sized down to "
-            f"max_adv_participation={max_adv_participation}, giving up "
+            f"{limits}, giving up "
             f"{capped_notional_total:,.0f} of requested notional in total. The "
             "book therefore held less than target_weights asked for on those "
             "rebalances; rebalance_log carries n_capped, capped_notional and "
@@ -1693,6 +1773,16 @@ def run_portfolio_simulation(
     return {
         "equity_curve": equity_curve,
         "cash_curve": cash_curve,
+        **({"blocked_orders": blocked} if can_fill is not None else {}),
+        **(
+            {
+                "position_weights": pd.DataFrame(
+                    position_history, index=master_index, columns=tickers
+                )
+            }
+            if position_history is not None
+            else {}
+        ),
         "gross_exposure_curve": gross_exposure_curve,
         "net_exposure_curve": pd.Series(
             net_records, index=master_index, name="net_exposure"

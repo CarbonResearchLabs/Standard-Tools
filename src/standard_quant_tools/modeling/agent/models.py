@@ -242,6 +242,7 @@ class BuildEnsembleResult(BaseModel):
     model_ids: List[str] = Field(default_factory=list)
     method: str = ""
     task: str = ""
+    prediction_contract: Dict[str, Any] = Field(default_factory=dict)
     n_rows: int = 0
     stacking: Dict[str, Any] = Field(
         default_factory=dict,
@@ -515,6 +516,7 @@ class RunModelExperimentResult(BaseModel):
     model_config = _NO_PROTECTED_NAMESPACES
 
     model_id: str
+    prediction_contract: Dict[str, Any] = Field(default_factory=dict)
     oos_metrics: Dict[str, float]
     feature_importance_summary: Dict[str, Dict[str, float]]
     n_folds: int
@@ -637,7 +639,10 @@ class ScoreModelInput(BaseModel):
     model_config = ConfigDict(protected_namespaces=(), extra="forbid")
 
     model_id: str = Field(..., description="An id returned by run_model_experiment.")
-    as_of: str = Field(..., description="Date YYYY-MM-DD to score as of.")
+    as_of: str = Field(
+        ...,
+        description="Session date YYYY-MM-DD or ISO decision timestamp to score as of. Include the offset for intraday UTC conversion.",
+    )
     universe: List[str] = Field(..., min_length=1)
     lookback_days: int = Field(
         400,
@@ -693,6 +698,7 @@ class ScoreModelResult(BaseModel):
     model_config = _NO_PROTECTED_NAMESPACES
 
     model_id: str
+    prediction_contract: Dict[str, Any] = Field(default_factory=dict)
     as_of: str
     effective_score_date: str = Field(
         "",
@@ -1565,6 +1571,14 @@ class BacktestModelSignalInput(BaseModel):
         ),
     )
     name: str = Field(..., description="Artifact name for the published signal panel.")
+    score_direction: Literal["auto", "higher", "lower"] = Field(
+        "auto",
+        description="Choose 'lower' for adverse survival events or 'higher' for favorable ones.",
+    )
+    ranking_mode: Literal["auto", "relative", "signed"] = Field(
+        "auto",
+        description="Registered ranking uses the cross-sectional median. Choose signed only for scores with an explicit zero boundary.",
+    )
     deadband: float = Field(
         0.0,
         ge=0.0,

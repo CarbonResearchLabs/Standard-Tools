@@ -19,6 +19,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -320,7 +321,11 @@ class TargetSpec(BaseModel):
             "if a lower one is, 2.0 if neither is touched within the horizon; "
             "for task='classification'. Those are three nominal class ids, not "
             "an ordered scale: 'up' is 1 so the predicted probability the "
-            "downstream signal path reads is P(up)."
+            "downstream signal path reads is P(up). "
+            "'next_open_return' buys at Open[t+1] and exits at Open[t+h+1]. "
+            "'next_open_to_close_return' exits at Close[t+h] instead. "
+            "'future_realized_variance' averages h squared one-bar log "
+            "returns after t, in decimal units squared without annualization."
         ),
     )
     horizon: Optional[int] = Field(
@@ -617,6 +622,29 @@ class CorporateActionSpec(BaseModel):
         return float(v)
 
 
+class MembershipSpec(BaseModel):
+    """One version of a constituent's entry or removal from a universe."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entity: str = Field(..., min_length=1)
+    effective_time: str = Field(..., description="When membership changes.")
+    available_time: str = Field(
+        ..., description="When this announcement or revision became known."
+    )
+    member: bool = Field(
+        ..., strict=True, description="True for entry, False for exit."
+    )
+
+    @field_validator("effective_time", "available_time")
+    @classmethod
+    def _valid_timestamp(cls, value: str) -> str:
+        stamp = _parse_date(value, "membership timestamp")
+        # Keep the source zone. The date-only release rule tests midnight
+        # before converting to the common UTC comparison clock.
+        return stamp.isoformat()
+
+
 class DatasetSpec(BaseModel):
     # extra="forbid" like every top-level input model. Without it a
     # nested typo was silently dropped: `validate_model_spec` -- the
@@ -779,6 +807,16 @@ class DatasetSpec(BaseModel):
             "the other way. Each is returned in corporate_actions_inferred."
         ),
     )
+    estimate_source: Optional[str] = Field(
+        None,
+        description=(
+            "Registered sqt://event_panel/... of versioned EPS consensus "
+            "estimates. Supply entity, event_time (estimate issue time), "
+            "available_time, period_end (the forecast fiscal period) and "
+            "consensus_eps, on the same share basis as reported diluted EPS. "
+            "Used with dated filings for EPS surprise and estimate revisions."
+        ),
+    )
     pit_date_stamps: Literal["next_day", "same_day"] = Field(
         "next_day",
         description=(
@@ -789,15 +827,88 @@ class DatasetSpec(BaseModel):
         ),
     )
 
-    @field_validator("pit_source")
+    return_alignment: Literal["intersection", "aligned"] = Field(
+        "intersection",
+        description=(
+            "Universe features use complete dates by default. 'aligned' first "
+            "aligns closes on the union of observed bars (exchange sessions "
+            "for daily data with a calendar), then computes returns without "
+            "filling gaps. Pairwise features keep partial dates. Dense-only "
+            "features such as PCA still require complete rows."
+        ),
+    )
+    membership: List[MembershipSpec] = Field(
+        default_factory=list,
+        max_length=100_000,
+        description=(
+            "Historical constituent changes for the requested universe. A "
+            "change applies only once both effective and known. Midnight "
+            "availability follows pit_date_stamps. With events supplied, "
+            "entities start outside the universe until their first entry. "
+            "Membership gates decision rows and peer inputs, and enables "
+            "aligned returns. No events means fixed membership."
+        ),
+    )
+
+    @model_serializer(mode="wrap", when_used="json")
+    def _serialize_dataset(self, handler):
+        # Version 1 dataset manifests hash the full JSON serialization.
+        # Leave the new optional contracts out of that representation when
+        # unused, while retaining the ordinary Python defaults and schema.
+        data = handler(self)
+        if self.return_alignment == "intersection":
+            data.pop("return_alignment", None)
+        if not self.membership:
+            data.pop("membership", None)
+        if self.estimate_source is None:
+            data.pop("estimate_source", None)
+        return data
+
+    @model_validator(mode="after")
+    def _membership_timeline(self) -> "DatasetSpec":
+        if not self.membership:
+            return self
+        from standard_quant_tools.error import ValidationError
+
+        from .assets import canonical_universe
+
+        members = set(self.universe)
+        events = []
+        seen = set()
+        for event in self.membership:
+            try:
+                entity = canonical_universe([event.entity])[0]
+            except ValidationError as exc:
+                raise ValueError(str(exc)) from exc
+            if entity not in members:
+                raise ValueError(f"membership entity {entity!r} is not in the universe")
+            effective = pd.Timestamp(event.effective_time)
+            available = pd.Timestamp(event.available_time)
+            slot = (
+                entity,
+                effective.tz_convert(None) if effective.tz else effective,
+                available.tz_convert(None) if available.tz else available,
+            )
+            if slot in seen:
+                raise ValueError(
+                    f"duplicate membership record for {entity!r} at "
+                    f"{event.effective_time}, available {event.available_time}"
+                )
+            seen.add(slot)
+            events.append(event.model_copy(update={"entity": entity}))
+        events.sort(key=lambda e: (e.entity, e.effective_time, e.available_time))
+        object.__setattr__(self, "membership", events)
+        return self
+
+    @field_validator("pit_source", "estimate_source")
     @classmethod
-    def _pit_source_is_an_event_panel(cls, v: Optional[str]) -> Optional[str]:
+    def _pit_source_is_an_event_panel(cls, v: Optional[str], info) -> Optional[str]:
         if v is None:
             return v
         text = str(v).strip()
         if not text.startswith("sqt://event_panel/"):
             raise ValueError(
-                f"pit_source {v!r} must be an 'sqt://event_panel/...' reference "
+                f"{info.field_name} {v!r} must be an 'sqt://event_panel/...' reference "
                 "from register_external_dataset(kind='event_panel'): only that "
                 "kind is checked for event_time and available_time."
             )
@@ -1467,6 +1578,8 @@ class SearchSpec(BaseModel):
     scoring: Literal[
         "cs_rank_ic",
         "cs_rank_ic_net_of_turnover",
+        "ndcg",
+        "neg_qlike",
         "cs_ic",
         "r2",
         "neg_mae",
@@ -1475,7 +1588,10 @@ class SearchSpec(BaseModel):
         "concordance",
     ] = Field(
         "cs_rank_ic",
-        description="What the search maximizes. Defaults to cross-sectional "
+        description="What the search maximizes. 'ndcg' uses the first "
+        "ranking.ndcg_at cut-off and ranking.n_grades within each date. "
+        "'neg_qlike' maximizes negative variance loss for variance_log_link. "
+        "Defaults to cross-sectional "
         "rank IC because that is what the outer report leads with — selecting "
         "on r2 and then quoting rank IC optimizes one thing and reports "
         "another. 'concordance' is the survival task's score and the only one "
@@ -1596,7 +1712,8 @@ class RankingSpec(BaseModel):
     ndcg_at: List[int] = Field(
         default_factory=lambda: [5, 10],
         description=(
-            "Cut-offs for the reported NDCG. Rank IC weighs the whole "
+            "Cut-offs for the reported NDCG. The first is used for "
+            "search.scoring='ndcg'. Rank IC weighs the whole "
             "cross-section equally; NDCG's logarithmic discount weighs the "
             "top of the ranking far more heavily, which is closer to how a "
             "concentrated book actually uses a score. Both are reported "
@@ -1739,15 +1856,14 @@ class ComputeBudgetSpec(BaseModel):
 
 class ConformalSpec(BaseModel):
     """
-    A prediction interval from split conformal calibration.
+    Calibrate prediction intervals on purged held-out date blocks.
 
-    Inside each training window the estimator is refit without each of
-    `calibration_folds` contiguous date blocks -- embargoed and purged like
-    every other split here -- and the absolute residuals on the held-out
-    blocks are collected. The (1 - alpha) quantile of those is the radius:
-    prediction +/- radius covers a new outcome with probability at least
-    1 - alpha for exchangeable rows. A return panel is not exchangeable
-    across regimes, so the OOS coverage is reported as the check.
+    Each block receives predictions from a separate preprocessing and
+    model fit. The deployed radius comes from pooled held-out scores.
+    Forward calibration restricts each fit to earlier dates. Blocked
+    calibration also uses later dates within the training window.
+    Temporal dependence and refitting preclude a distribution-free
+    coverage guarantee here. Check empirical coverage out of sample.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1758,17 +1874,66 @@ class ConformalSpec(BaseModel):
         lt=1.0,
         description="Miscoverage: 0.1 asks for a 90% interval.",
     )
-    method: Literal["split"] = Field(
+    method: Literal["split", "scaled", "cqr"] = Field(
         "split",
-        description="'split' -- residual quantiles on held-out date blocks. The "
-        "only method; named so a second one is a choice rather than a change.",
+        description="split uses a common residual radius. scaled uses residuals "
+        "normalized by a positive raw scale feature. cqr expands conditional "
+        "quantiles at alpha/2 and 1-alpha/2.",
     )
+    scale_feature: Optional[str] = Field(
+        None,
+        min_length=1,
+        description="Raw pre-transform scale column for scaled intervals.",
+    )
+    scale_floor: float = Field(1e-8, gt=0, allow_inf_nan=False)
+    calibration_scheme: Literal["auto", "blocked", "forward"] = Field(
+        "auto",
+        description="auto retains blocked calibration for split and uses forward-only blocks for conditional intervals.",
+    )
+    crossing: Literal["sort", "raise"] = Field(
+        "sort",
+        description="Reorder crossed CQR endpoints or fail. Raw quantiles are always preserved.",
+    )
+    diagnostic_feature: Optional[str] = Field(
+        None,
+        min_length=1,
+        description="Raw observable used to report low and high cross-sectional coverage by date.",
+    )
+    calibration_bins: int = Field(
+        1,
+        ge=1,
+        le=10,
+        description="Fit a radius per within-date rank bin of diagnostic_feature. One uses the pooled radius.",
+    )
+    min_bin_rows: int = Field(
+        50,
+        ge=10,
+        le=100000,
+        description="Use the pooled radius when a calibration bin has fewer examples.",
+    )
+
+    @model_validator(mode="after")
+    def _scale_contract(self):
+        if self.calibration_bins > 1 and self.diagnostic_feature is None:
+            raise ValueError("Grouped intervals need a diagnostic_feature.")
+        if self.calibration_bins == 1 and self.min_bin_rows != 50:
+            raise ValueError("min_bin_rows requires calibration_bins greater than one.")
+        if (self.method == "scaled") != (self.scale_feature is not None):
+            raise ValueError(
+                "Specify scale_feature exactly when intervals.method='scaled'."
+            )
+        if self.method != "scaled" and self.scale_floor != 1e-8:
+            raise ValueError("scale_floor applies only to scaled intervals.")
+        if self.method != "cqr" and self.crossing != "sort":
+            raise ValueError("crossing applies only to cqr intervals.")
+        return self
+
     calibration_folds: int = Field(
         3,
         ge=2,
         le=10,
-        description="Contiguous date blocks the training window is cut into "
-        "for the residuals. Each is one more fit per fold.",
+        description="Number of held-out blocks. Each costs one fit, or two for CQR. "
+        "Forward calibration reserves a separate initial training block.",
     )
 
 
@@ -1860,8 +2025,8 @@ class ModelSpec(BaseModel):
         default_factory=list,
         max_length=4,
         description="Other labels of the dataset (by name) fitted jointly "
-        "through shared hidden layers -- estimator 'mlp', task 'regression'. "
-        "Predictions and metrics stay the primary label's.",
+        "by mlp or reduced_rank. The primary score remains prediction and "
+        "reduced_rank also reports each auxiliary forecast.",
     )
     preprocessing: PreprocessingSpec = Field(default_factory=PreprocessingSpec)
     ranking: RankingSpec = Field(
@@ -1919,6 +2084,15 @@ class ModelSpec(BaseModel):
     def _search_scoring_fits_the_task(self) -> "ModelSpec":
         if self.search is None:
             return self
+        if self.search.scoring == "ndcg" and self.task != "ranking":
+            raise ValueError("search.scoring='ndcg' requires task='ranking'.")
+        if self.search.scoring == "neg_qlike" and (
+            self.task != "regression" or self.estimator.type != "variance_log_link"
+        ):
+            raise ValueError(
+                "search.scoring='neg_qlike' requires a strictly positive variance "
+                "forecast from task='regression', estimator='variance_log_link'."
+            )
         if self.task == "survival" and self.search.scoring != "concordance":
             raise ValueError(
                 f"task='survival' selects on search.scoring='concordance'; "
@@ -1937,11 +2111,14 @@ class ModelSpec(BaseModel):
     def _auxiliary_targets_share_a_network(self) -> "ModelSpec":
         if not self.auxiliary_targets:
             return self
-        if self.task != "regression" or self.estimator.type != "mlp":
+        if self.task != "regression" or self.estimator.type not in (
+            "mlp",
+            "reduced_rank",
+        ):
             raise ValueError(
-                "auxiliary_targets are learned through the hidden layers one "
-                "network shares across its outputs: task='regression' with "
-                f"estimator 'mlp'. This spec is task={self.task!r}, estimator "
+                "auxiliary_targets require a model that shares across its outputs, "
+                "task='regression' with "
+                f"estimator 'mlp' or 'reduced_rank'. This spec is task={self.task!r}, estimator "
                 f"{self.estimator.type!r}, which would fit each label on its own."
             )
         if len(set(self.auxiliary_targets)) != len(self.auxiliary_targets):
@@ -1953,6 +2130,26 @@ class ModelSpec(BaseModel):
     @model_validator(mode="after")
     def _distribution_is_a_regression_question(self) -> "ModelSpec":
         if self.task == "regression":
+            if self.intervals is not None and self.intervals.method == "cqr":
+                tail = self.intervals.alpha / 2
+                if tail <= 0 or 1 - tail >= 1:
+                    raise ValueError(
+                        "alpha is too small to represent both cqr endpoint levels."
+                    )
+                levels = list(self.quantiles)
+                for q in (tail, 1 - tail):
+                    if q not in levels:
+                        levels.append(q)
+                object.__setattr__(self, "quantiles", sorted(levels))
+            if self.quantiles:
+                from .validation.distributional import quantile_column
+
+                if len(set(map(quantile_column, self.quantiles))) != len(
+                    self.quantiles
+                ):
+                    raise ValueError(
+                        "quantiles collide at the stored column precision. Space the levels farther apart."
+                    )
             return self
         if self.quantiles:
             raise ValueError(
@@ -2008,6 +2205,23 @@ _SIZING_FIELDS: Dict[str, str] = {
 # The explanation lives in this comment and not the docstring because the
 # docstring is the schema's description, sent with every listing of the two
 # evaluation tools.
+class VarianceForecastSpec(BaseModel):
+    """One registered variance model as a risk input for a separate directional model."""
+
+    model_config = ConfigDict(extra="forbid")
+    model_id: str = Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$")
+    blend: float = Field(
+        1.0,
+        gt=0.0,
+        le=1.0,
+        description="Share of each per-bar variance taken from the forecast. Retain historical correlations.",
+    )
+    missing: Literal["raise", "historical"] = Field(
+        "raise",
+        description="For uncovered tradable names, fail or keep the historical marginal variance.",
+    )
+
+
 class MeanVarianceSpec(BaseModel):
     """How method='mean_variance' turns a date's predictions into a trade
     from the book already held: the alpha, the risk model, the costs and
@@ -2015,6 +2229,10 @@ class MeanVarianceSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    variance_forecast: Optional[VarianceForecastSpec] = Field(
+        None,
+        description="Verified walk-forward per-bar variance forecasts at the IC horizon. Uses only the exact decision date and entity.",
+    )
     score: Literal["rank_normal", "zscore"] = Field(
         "rank_normal",
         description="'rank_normal': z from the ranks through the inverse "
@@ -2326,11 +2544,45 @@ class PredictionTransformSpec(BaseModel):
             "excepted), with no blend."
         ),
     )
-    rebalance_frequency: Literal["daily", "weekly", "monthly"] = Field(
+    score_direction: Literal["auto", "higher", "lower"] = Field(
+        "auto",
+        description="Which scores favor a long position. Survival requires an explicit direction.",
+    )
+    proba_threshold: float = Field(
+        0.5,
+        gt=0.0,
+        lt=1.0,
+        description="Positive-class probability at the decision boundary.",
+    )
+    target_type: Optional[str] = Field(
+        None,
+        min_length=1,
+        description="Economic target for a raw predictions panel. Must match any stored target.",
+    )
+    asset_quadratic_cost: Dict[str, float] = Field(
+        default_factory=dict,
+        description="Per-asset override for the optimizer's quadratic impact coefficient.",
+    )
+    max_trade_weight: Dict[str, float] = Field(
+        default_factory=dict,
+        description="Per-asset cap on the absolute trade as a fraction of equity. Applied by the optimizer.",
+    )
+    groups: Dict[str, List[str]] = Field(
+        default_factory=dict, description="Named groups of assets for the optimizer."
+    )
+    group_min: Dict[str, float] = Field(default_factory=dict)
+    group_max: Dict[str, float] = Field(default_factory=dict)
+    factor_loadings: Dict[str, Dict[str, float]] = Field(
+        default_factory=dict,
+        description="Asset to factor loadings, fixed before the test window.",
+    )
+    exposure_min: Dict[str, float] = Field(default_factory=dict)
+    exposure_max: Dict[str, float] = Field(default_factory=dict)
+    rebalance_frequency: Literal["bar", "daily", "weekly", "monthly"] = Field(
         "weekly",
         description=(
-            "Which of the OOS prediction dates actually become rebalance "
-            "dates. 'weekly'/'monthly' take the FIRST prediction date in each "
+            "'bar' trades every prediction timestamp. 'daily' takes the first "
+            "prediction per local calendar date. 'weekly'/'monthly' take the FIRST prediction date in each "
             "calendar week/month — first, not last, so the choice never "
             "depends on a date later than the one being traded. Between "
             "rebalances the simulator holds share counts constant and lets "
@@ -2347,7 +2599,21 @@ class PredictionTransformSpec(BaseModel):
 
     @model_validator(mode="after")
     def _optimizer_belongs_to_its_method(self) -> "PredictionTransformSpec":
+        constrained = (
+            self.asset_quadratic_cost
+            or self.max_trade_weight
+            or self.groups
+            or self.factor_loadings
+            or self.group_min
+            or self.group_max
+            or self.exposure_min
+            or self.exposure_max
+        )
         if self.method != "mean_variance":
+            if constrained:
+                raise ValueError(
+                    "Asset trading constraints, impact, group and factor limits need method='mean_variance'."
+                )
             if self.optimizer is not None:
                 raise ValueError(
                     f"optimizer is read only by method='mean_variance', and "
@@ -2355,6 +2621,41 @@ class PredictionTransformSpec(BaseModel):
                     "method='mean_variance', or drop optimizer."
                 )
             return self
+        if any(
+            not math.isfinite(v) or v < 0 for v in self.asset_quadratic_cost.values()
+        ):
+            raise ValueError("asset_quadratic_cost must be finite and nonnegative.")
+        if (
+            self.asset_quadratic_cost
+            and self.optimizer
+            and not self.optimizer.cost_aware
+        ):
+            raise ValueError("asset_quadratic_cost requires optimizer.cost_aware=True.")
+        if any(not math.isfinite(v) or v <= 0 for v in self.max_trade_weight.values()):
+            raise ValueError("max_trade_weight must be finite and positive.")
+        for label, lower, upper in (
+            ("group", self.group_min, self.group_max),
+            ("exposure", self.exposure_min, self.exposure_max),
+        ):
+            if any(not math.isfinite(v) for v in [*lower.values(), *upper.values()]):
+                raise ValueError(f"{label} limits must be finite.")
+            if any(lower[k] > upper[k] for k in lower.keys() & upper.keys()):
+                raise ValueError(f"{label} minimum exceeds maximum.")
+        if self.groups.keys() != self.group_min.keys() | self.group_max.keys():
+            raise ValueError(
+                "Each group must have members and at least one group_min/group_max limit."
+            )
+        for group, names in self.groups.items():
+            if not names or len(set(names)) != len(names):
+                raise ValueError(f"Group {group!r} must contain distinct members.")
+        factors = self.exposure_min.keys() | self.exposure_max.keys()
+        if bool(factors) != bool(self.factor_loadings) or any(
+            row.keys() != factors or not all(math.isfinite(v) for v in row.values())
+            for row in self.factor_loadings.values()
+        ):
+            raise ValueError(
+                "factor_loadings must supply finite values for each bounded factor."
+            )
         defaults = type(self).model_fields
         for field, why in _UNREAD_BY_MEAN_VARIANCE.items():
             if getattr(self, field) != defaults[field].default:
@@ -2491,7 +2792,7 @@ class PortfolioSimSpec(BaseModel):
         None,
         gt=0.0,
         le=1.0,
-        description="Reject any rebalance trade exceeding this fraction of the "
+        description="Cap each rebalance trade at this fraction of the "
         "ticker's rolling average dollar volume. None = unconstrained, which "
         "for a large-universe model means capacity is untested.",
     )
@@ -2511,6 +2812,57 @@ class PortfolioSimSpec(BaseModel):
         "per asset and a rebate spread. Its benchmark_rate is also the rate "
         "the Sharpe and Sortino measure against.",
     )
+
+    calendar_policy: Literal["intersection", "bounded_carry"] = Field(
+        "intersection",
+        description="Use common dates or mark on the union calendar from the last observed close. Carried marks cannot be traded.",
+    )
+    max_stale_bars: int = Field(
+        1,
+        ge=1,
+        le=252,
+        description="Maximum consecutive missing union bars under bounded_carry.",
+    )
+    asset_cost_pct: Dict[str, float] = Field(
+        default_factory=dict,
+        description="Extra trading cost per asset, as a fraction of notional, in both the optimizer and the account.",
+    )
+    asset_adv_participation: Dict[str, float] = Field(
+        default_factory=dict,
+        description="Per-asset ADV limits in (0, 1]. The tighter of global and asset caps applies.",
+    )
+    use_impact_model: bool = False
+    impact_coefficient: float = Field(1.0, ge=0.0, le=100.0)
+    impact_lookback: int = Field(20, ge=1, le=5000)
+    commission_model: Literal["pct", "per_share"] = "pct"
+    per_share_rate: float = Field(0.0, ge=0, allow_inf_nan=False)
+    min_commission: float = Field(0.0, ge=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _execution_terms(self) -> "PortfolioSimSpec":
+        if any(not 0 <= v <= 1 for v in self.asset_cost_pct.values()):
+            raise ValueError("asset_cost_pct must be in [0, 1].")
+        if any(not 0 < v <= 1 for v in self.asset_adv_participation.values()):
+            raise ValueError("asset_adv_participation must be in (0, 1].")
+        if self.commission_model == "pct" and (
+            self.per_share_rate or self.min_commission
+        ):
+            raise ValueError(
+                "per_share_rate and min_commission require commission_model='per_share'."
+            )
+        if (
+            self.commission_model == "per_share"
+            and self.commission_pct
+            and "commission_pct" in self.model_fields_set
+        ):
+            raise ValueError(
+                "A per_share commission replaces commission_pct. Omit commission_pct or set it to zero."
+            )
+        if self.commission_model == "per_share":
+            self.commission_pct = 0.0
+        if self.calendar_policy == "intersection" and self.max_stale_bars != 1:
+            raise ValueError("max_stale_bars requires calendar_policy='bounded_carry'.")
+        return self
 
     @model_validator(mode="after")
     def _rebate_needs_segregated_proceeds(self) -> "PortfolioSimSpec":

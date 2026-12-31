@@ -247,6 +247,8 @@ def save_model(
         # they were written to does not.
         oos_predictions_uri = Path(oos_predictions_uri).name
 
+    from ..prediction_contract import prediction_contract
+
     manifest = ModelManifest(
         model_id=model_id,
         version=1,
@@ -265,6 +267,11 @@ def save_model(
         feature_ids=feature_ids,
         model_input_columns=list(model_input_columns or []),
         target_id=target_id,
+        prediction_contract={
+            **prediction_contract(model_spec.task, target_id),
+            "validation_method": model_spec.validation.method,
+        },
+        auxiliary_targets=list(model_spec.auxiliary_targets),
         dataset_id=dataset_id,
         dataset_hash=dataset_hash,
         dataset_hash_version=dataset_hash_version,

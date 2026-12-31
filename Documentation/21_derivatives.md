@@ -410,3 +410,31 @@ risk a calendar carries.
 ---
 
 <sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0</sub>
+
+## Implied and realized variance
+
+`standard_quant_tools.modeling.implied_realized_variance_panel` compares
+an option quote to the price path ending at **that contract's expiry**.
+Pass a table of quotes, underlying observations and an explicit
+`observation_grid` of timezone-aware instants, shared or per entity.
+
+- Each quote supplies `entity`, `quote_time`, `available_time`,
+  `expiry_time` and annual decimal `implied_volatility`. Optional
+  `bid_iv` and `ask_iv` bound the quoted volatility. Supply a distinct
+  `contract_id` to distinguish overlapping contracts.
+- For a European option quoted in prices supply `bid`, `ask`, `strike`,
+  `option_type`, `risk_free_rate` and `dividend_yield` instead. The
+  solver uses continuously compounded decimal rates. Prices outside
+  model bounds and failed inversions are rejected.
+- The underlying requires `entity`, `observation_time`, `available_time`
+  and positive `price`. Entry and expiry must be on the grid, including
+  the required observations between them. Late entry information cannot
+  establish a trade at the earlier quote.
+
+Total realized variance sums squared log returns on the grid. Annual
+variance uses actual elapsed time and a 365-day year by default. Use
+`as_of` to enforce the information cutoff. The label becomes available
+when the final required underlying observation has been published. Read
+the returned `diagnostics` for excluded observations before comparing
+the spreads. The result is an ex-post measurement. Contract exercise,
+hedging and execution costs require separate modeling.

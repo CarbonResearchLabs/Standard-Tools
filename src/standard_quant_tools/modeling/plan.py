@@ -65,7 +65,16 @@ def fits_inside_one(model_spec: ModelSpec) -> int:
     if estimator.type != "stacked":
         return 1
     params = estimator.params or {}
-    return len(params.get("base") or []) * (int(params.get("inner_folds", 4)) + 1)
+    search = model_spec.search
+    grid = search.param_grid if search is not None else {}
+    ranges = search.param_ranges if search is not None else {}
+    counts = [int(params.get("inner_folds", 4)), *map(int, grid.get("inner_folds", []))]
+    if "inner_folds" in ranges:
+        counts.append(int(ranges["inner_folds"].high))
+    bases = [params.get("base") or [], *grid.get("base", [])]
+    # A searched configuration can be selected on any outer fold and
+    # deployed. Charge the widest allowed stack for each possible fit.
+    return max(map(len, bases)) * (max(counts) + 1)
 
 
 def fits_per_estimator(model_spec: ModelSpec) -> int:
@@ -87,7 +96,9 @@ def fits_per_estimator(model_spec: ModelSpec) -> int:
     fits += len(getattr(model_spec, "quantiles", None) or [])
     intervals = getattr(model_spec, "intervals", None)
     if intervals is not None:
-        fits += int(intervals.calibration_folds)
+        fits += int(intervals.calibration_folds) * (
+            2 if intervals.method == "cqr" else 1
+        )
     return int(fits * fits_inside_one(model_spec))
 
 
@@ -113,7 +124,9 @@ def fit_count(
         # The final search on the full panel that chooses the deployed
         # parameters (findings D14). The whole axis supports at least as
         # many inner folds as any training window cut from it.
-        total += n_search_fits(model_spec.search, int(model_spec.search.inner_splits))
+        total += fits_inside_one(model_spec) * n_search_fits(
+            model_spec.search, int(model_spec.search.inner_splits)
+        )
     for i in range(int(n_folds)):
         inner = (
             int(n_inner_folds[i])
@@ -121,7 +134,9 @@ def fit_count(
             else (int(model_spec.search.inner_splits) if model_spec.search else 0)
         )
         total += per_fit + (
-            n_search_fits(model_spec.search, inner) if model_spec.search else 0
+            fits_inside_one(model_spec) * n_search_fits(model_spec.search, inner)
+            if model_spec.search
+            else 0
         )
     return int(total)
 
@@ -326,6 +341,7 @@ def plan_experiment(
     panel: Optional[pd.DataFrame] = None,
     dataset_hash: Optional[str] = None,
     feature_ids: Optional[Sequence[str]] = None,
+    include_refit: bool = True,
 ) -> ExperimentPlan:
     """
     Plan an experiment over `dates` -- the sorted unique date axis -- and,
@@ -466,12 +482,12 @@ def plan_experiment(
     # budget refuses it like every other fit.
     n_inner_final = (
         inner_fold_count(n_dates, int(search.inner_splits), embargo)
-        if search is not None
+        if search is not None and include_refit
         else 0
     )
     n_fits_final_search = int(
         n_search_fits(search, n_inner_final) * fits_inside_one(model_spec)
-        if search is not None
+        if search is not None and include_refit
         else 0
     )
     final_search_hash = (
@@ -483,7 +499,7 @@ def plan_experiment(
                 "steps": steps,
             }
         )
-        if search is not None
+        if search is not None and include_refit
         else None
     )
     # Widest fold's train+test matrices at 8 bytes a float. The purge has
@@ -498,6 +514,13 @@ def plan_experiment(
             else 0
         )
         max_fold_bytes = int(widest * n_columns * 8)
+        from .estimators.workspace import extra_fit_bytes
+
+        max_fold_bytes += extra_fit_bytes(model_spec, feature_ids, widest)
+        if include_refit and len(panel) > widest:
+            # Refit also has to meet hard design-matrix limits, even
+            # though max_fold_bytes specifically measures a single fold.
+            extra_fit_bytes(model_spec, feature_ids, len(panel))
 
     return ExperimentPlan(
         method=model_spec.validation.method,
@@ -506,8 +529,8 @@ def plan_experiment(
         n_candidates=n_candidates,
         fits_per_fit=per_fit,
         n_fits_folds=n_fits_folds,
-        n_fits_refit=per_fit + n_fits_final_search,
-        n_fits=n_fits_folds + per_fit + n_fits_final_search,
+        n_fits_refit=(per_fit + n_fits_final_search) if include_refit else 0,
+        n_fits=n_fits_folds + ((per_fit + n_fits_final_search) if include_refit else 0),
         max_fits=int(model_spec.budget.max_fits),
         dataset_hash=dataset_hash,
         has_panel=panel is not None,

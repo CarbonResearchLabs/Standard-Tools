@@ -178,7 +178,15 @@ class EventPanelRecords:
         event = frame[EVENT_TIME]
         if getattr(event.dtype, "tz", None) is not None:
             event = event.dt.tz_convert("UTC").dt.tz_localize(None)
-        keep &= (event >= start) & (event <= end)
+        if start.tz is not None:
+            start = start.tz_convert(None)
+        if end.tz is not None:
+            end = end.tz_convert(None)
+        # A date-only end includes timed releases through that whole day.
+        if len(str(end_date)) == 10:
+            keep &= (event >= start) & (event < end + pd.Timedelta(days=1))
+        else:
+            keep &= (event >= start) & (event <= end)
         out = frame.loc[keep].copy()
         out[ENTITY] = out[ENTITY].astype(str)
         return out.sort_values([AVAILABLE_TIME, ENTITY], kind="stable").reset_index(
@@ -342,6 +350,7 @@ def join_point_in_time_features(
     context: FeatureContext,
     *,
     keep_missing: bool,
+    estimate_source: Optional[EventPanelRecords] = None,
     purpose: str = "build_model_dataset",
 ) -> Tuple[pd.DataFrame, Dict[str, Dict[str, int]], List[str], Dict[str, Any]]:
     """
@@ -368,6 +377,33 @@ def join_point_in_time_features(
         # Fetched by symbol, then re-keyed to the canonical entity the
         # panel carries, so a venue-qualified universe joins its records.
         plan = fetch_plan(list(spec.universe))
+        if estimate_source is not None and any(
+            d.estimate_fields for _, d, _ in kind_requests
+        ):
+            estimate_fields = sorted(
+                {f for _, d, _ in kind_requests for f in d.estimate_fields}
+            )
+            contract = contracts["estimates"]
+            require_pit(contract, f"{purpose}: EPS estimate history")
+            estimates = _fetch_records(
+                estimate_source,
+                "estimates",
+                estimate_fields,
+                list(dict.fromkeys([*plan.values(), *plan.keys()])),
+                start,
+                spec.end,
+                purpose,
+            )
+            symbols = {symbol: entity for entity, symbol in plan.items()}
+            estimates[ENTITY] = estimates[ENTITY].map(
+                lambda value: symbols.get(str(value), value)
+            )
+            context = context.model_copy(update={"estimate_records": estimates})
+            frames["estimates"] = {
+                "records": estimates,
+                "contract": contract,
+                "source": f"event_panel:{estimate_source.ref}",
+            }
         # Annual records only when a requested feature reads them, and only
         # from a provider whose method takes the request; otherwise the call
         # is the one every provider has always answered.
@@ -439,7 +475,12 @@ def join_point_in_time_features(
                 values,
                 fields=[name],
                 max_staleness=staleness,
-                date_stamps=spec.pit_date_stamps,
+                # A feature merging two streams has already put both on
+                # their common actionable clock before matching releases.
+                date_stamps=(
+                    "same_day" if definition.estimate_fields else spec.pit_date_stamps
+                ),
+                release_age=definition.release_age,
             )
             columns.append(name)
             warnings.extend(coverage_report(panel, [name]))

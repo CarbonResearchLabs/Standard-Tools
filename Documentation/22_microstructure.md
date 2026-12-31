@@ -593,3 +593,45 @@ microsecond of its add lived 0.0 seconds.
 ---
 
 <sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0</sub>
+
+## Order outcomes for modeling
+
+`build_execution_panel` takes actual submitted orders and the fill tape
+covering each observation period. The observations must include orders
+that never filled. Each order needs an ID, entity, submission timestamp,
+side, quantity and an observation endpoint. Fills identify the order,
+fill time, quantity and price. Supply unique fill IDs for otherwise
+identical prints. One order per entity and decision timestamp is supported.
+
+```python
+from standard_quant_tools.modeling import build_execution_panel
+
+def fill_labels(orders, fills, quotes):
+    return build_execution_panel(
+        orders, fills, quotes=quotes,
+        target_type="time_to_fill", horizon="30s",
+        fill_rule="complete", max_quote_age="500ms",
+    )
+```
+
+Use `submitted_at`, `observed_until`, `filled_at` and `observed_at`
+for the clock columns. Quotes require a bid and ask. Supplying bid and
+ask sizes also enables depth and imbalance. Ex-ante features use quotes
+observed strictly before the decision. Check `result.excluded` and
+`result.order_ids` alongside the canonical `result.panel`. After saving
+the panel to Parquet, `result.registration_kwargs(path, horizon_bars=30,
+interval="1s")` supplies the external panel input fields for this example.
+
+`fill_rule="first"` counts a partial execution. `complete` requires the
+entire quantity. For `fill_probability`, a known cancellation without
+the required fill is negative. A short administrative observation
+window leaves the outcome unknown. For `time_to_fill`, censored rows
+carry their observed duration in seconds and `event=0`.
+
+`future_markout` measures side-signed return from execution VWAP to the
+first sufficiently timely mid at or after the requested post-fill
+horizon. `adverse_selection` uses the pre-fill mid and the opposite
+sign. Both require `markout_horizon` and bounded quote age. Use the actual
+observed quote time as the label end. Unfilled orders get neither mark.
+The tape is an input to these measurements. Spread estimates from daily
+bars cannot supply the missing events.

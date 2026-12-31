@@ -66,6 +66,19 @@ def require_calendar_library(where: str) -> None:
     )
 
 
+def session_time_string(value, interval: str) -> str:
+    """Daily midnight stamps are session labels. Keep all other instants intact."""
+    import pandas as pd
+
+    ts = pd.Timestamp(value)
+    daily = re.fullmatch(
+        r"\s*\d*\s*(?:d|day|days|wk|w|week|mo|month|y)\s*", str(interval), re.I
+    )
+    if daily and ts == ts.normalize():
+        return ts.date().isoformat()
+    return ts.isoformat()
+
+
 def interval_minutes(interval: str) -> Optional[int]:
     """Minutes per bar for an intraday interval ('5m', '90m', '1h'), or
     None for anything else -- a daily-or-coarser interval, or one this
@@ -158,6 +171,30 @@ def periods_per_year(interval: str, calendar: str) -> int:
     return int(round(bars_per_session(interval, name) * sessions_per_year(name)))
 
 
+def daily_sessions(index, calendar: str):
+    """Venue session labels between the first and last daily bar, inclusive."""
+    import pandas as pd
+
+    if not index.equals(index.normalize()):
+        raise ValidationError(
+            "Aligned daily returns with a calendar require midnight session "
+            "labels. Use daily bar dates or align on the observed timestamps."
+        )
+    cal = _calendar(calendar)
+    dates = index.tz_localize(None)
+    try:
+        sessions = pd.DatetimeIndex(
+            cal.sessions_in_range(dates[0], dates[-1])
+        ).tz_localize(None)
+    except ValueError as exc:
+        raise ValidationError(
+            f"Cannot align daily bars to calendar {calendar!r}: {exc}"
+        ) from exc
+    if sessions.empty:
+        raise ValidationError(f"No sessions on calendar {calendar!r} in this window.")
+    return sessions.tz_localize(index.tz).rename(index.name)
+
+
 def _calendar(name: str):
     require_calendar_library("calendar")
     import exchange_calendars as xcals
@@ -168,6 +205,7 @@ def _calendar(name: str):
 __all__ = [
     "bars_per_session",
     "calendar_available",
+    "daily_sessions",
     "calendar_names",
     "interval_minutes",
     "periods_per_year",

@@ -52,7 +52,7 @@ shipped, generalized to the rest of the surface.
 | `backtest` | 35 | `backtest_execution`, `backtest_validation`, `custom_signal` | Run a strategy, and establish how much of the result is real. Does not build portfolios. |
 | `meta` | 25 | `discovery`, `provenance` | Questions about the library, the session and what a data source can promise — never about a market. |
 | `portfolio` | 23 | `portfolio_risk` | Turn a view into a position and price what it costs. |
-| `allocation` | 10 | `allocation` | How much capital each strategy, sleeve or model deserves, read from its return stream rather than from tickers. Takes streams by reference or as dated values, or registered models by id; does not build books out of assets. |
+| `allocation` | 11 | `allocation` | How much capital each strategy, sleeve or model deserves, read from its return stream rather than from tickers. Takes streams or registered models and can net sleeve targets into a single account. |
 | `finance` | 9 | `finance` | What holding a set of positions costs — financing, margin, currency exposure, carry, the FX forward that hedges it — and what a stream of cash is worth. Every rate, FX rate and day count is the caller's; nothing is fetched. |
 | `equity` | 15 | `stock_selection`, `fundamentals` | Which stocks, and why: price factors, relative strength, sector maps, cleaning and combining score panels, whether a score predicted forward returns, and event studies; and per company, its statements, ratios, accounting scores, peers, corporate actions and earnings dates, all today's restated figures. Does not build portfolios or run backtests. |
 | `modeling` | 39 | (one ordered pipeline) | Build, validate and score a model, and join point-in-time records onto its panel. Lives in `modeling/agent`. |
@@ -187,7 +187,7 @@ a changelog nobody reads, embedded in an error message everybody does.
 same partition, over the protocol. This is not only a context-budget
 decision, though the budget forced it: at roughly 3,000 bytes per tool over
 the wire at full detail, the 180,000-byte session ceiling the server used to
-enforce buys about 59 tools and the library has 282, so the whole surface
+enforce buys about 59 tools and the library has 283, so the whole surface
 stopped fitting in one session well before it stopped growing.
 
 What it buys beyond the bytes is that the boundary now holds in three
@@ -373,7 +373,7 @@ Two `meta` tools exist because of the same concern the runtimes address.
 
 `describe_tool` reports one tool's arguments, result fields, owning runtime,
 and whether calling it fetches or writes. The alternative was loading all
-282 schemas — which is exactly what the MCP category budget exists to avoid,
+283 schemas — which is exactly what the MCP category budget exists to avoid,
 so a narrowly-scoped agent could not learn about a tool it had heard of
 without paying for every tool it had not. It answers for any runtime,
 because describing a tool is not calling it.

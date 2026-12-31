@@ -30,7 +30,8 @@ def quantile_column(q: float) -> str:
     percent = float(q) * 100.0
     if abs(percent - round(percent)) < 1e-9:
         return f"q{int(round(percent)):02d}"
-    return f"q{percent:04.1f}"
+    whole, fraction = f"{percent:.12f}".rstrip("0").split(".")
+    return f"q{whole.zfill(2)}.{fraction}"
 
 
 #: The columns a model writes for an interval, beside its quantile columns.
@@ -119,8 +120,12 @@ def distributional_metrics(
         hi = np.asarray(upper, dtype=float)
         out["interval_coverage"] = float(np.mean((y >= lo) & (y <= hi)))
         out["interval_width"] = float(np.mean(hi - lo))
+        out["interval_width_std"] = float(np.std(hi - lo))
+        shortfall = np.maximum(0.0, np.maximum(lo - y, y - hi))
+        out["interval_shortfall"] = float(np.mean(shortfall))
         if alpha is not None:
             out["interval_nominal_coverage"] = float(1.0 - alpha)
+            out["interval_score"] = float(np.mean((hi - lo) + 2.0 * shortfall / alpha))
     return out
 
 

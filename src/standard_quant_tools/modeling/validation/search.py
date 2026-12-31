@@ -409,6 +409,7 @@ def _score(
     *,
     entities: Optional[np.ndarray] = None,
     turnover_penalty: float = 0.0,
+    ranking_spec: Any = None,
 ) -> float:
     """
     One inner fold's score, always oriented so that HIGHER IS BETTER.
@@ -424,6 +425,17 @@ def _score(
         roc_auc_score,
     )
 
+    if scoring == "ndcg":
+        from .ranking import ndcg_at_k, relevance_grades
+
+        if task != "ranking" or ranking_spec is None:
+            raise ValidationError("ndcg search needs the ranking task and RankingSpec.")
+        grades = relevance_grades(y_true, dates, ranking_spec.n_grades)
+        return ndcg_at_k(predictions, grades, dates, ranking_spec.ndcg_at[0])
+    if scoring == "neg_qlike":
+        from .variance import qlike
+
+        return -qlike(y_true, predictions)
     if scoring == "concordance":
         from .survival import concordance_index
 
@@ -539,6 +551,7 @@ def search_best_params(
     purge_basis: Optional[str] = None,
     max_parallelism: int = 1,
     reported_parallelism: Any = None,
+    ranking_spec: Any = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     Choose estimator parameters using only `train_frame`.
@@ -682,6 +695,7 @@ def search_best_params(
             test_dates,
             entities=test_entities,
             turnover_penalty=float(getattr(search_spec, "turnover_penalty", 0.0)),
+            ranking_spec=ranking_spec,
         )
 
     penalty = float(getattr(search_spec, "instability_penalty", 0.0))
@@ -810,6 +824,9 @@ def search_best_params(
             key=lambda r: (-r["score"] if np.isfinite(r["score"]) else float("inf")),
         ),
     }
+    if search_spec.scoring == "ndcg":
+        report["ndcg_at"] = int(ranking_spec.ndcg_at[0])
+        report["n_grades"] = int(ranking_spec.n_grades)
     if search_spec.method == "tpe" or halving(search_spec):
         report["n_trials_pruned"] = sum(1 for r in results if r.get("pruned"))
     return {**base_params, **best["params"]}, report

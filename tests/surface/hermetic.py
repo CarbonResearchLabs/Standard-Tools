@@ -550,6 +550,37 @@ def publish_fixtures(directory: str) -> Dict[str, Any]:
     )
     if out:
         refs["weight_panel"] = out["ref"]
+        # A next-open replay needs a price bar after every target.
+        # The ordinary weight fixture also sets a target on the final bar.
+        refs["replay_first"] = step(
+            "replay_first",
+            lambda: handoff.publish(
+                pd.DataFrame(
+                    handoff.resolve(refs["weight_panel"], expect="weight_panel")
+                ).iloc[:-1:21],
+                kind="weight_panel",
+                run_id="fx",
+                name="first_sleeve",
+            ),
+        )
+        refs["replay_budgets"] = step(
+            "replay_budgets",
+            lambda: handoff.publish(
+                pd.DataFrame({"first": 0.5, "second": 0.5}, index=dates[:1]),
+                kind="weight_panel",
+                run_id="fx",
+                name="budgets",
+            ),
+        )
+        refs["replay_second"] = step(
+            "replay_second",
+            lambda: handoff.publish(
+                pd.DataFrame(1.0 / len(SYMBOLS), index=dates[:1], columns=SYMBOLS),
+                kind="weight_panel",
+                run_id="fx",
+                name="second_sleeve",
+            ),
+        )
     equity = pd.Series(
         100_000 * np.exp(np.cumsum(rng.normal(0.0003, 0.01, len(dates)))),
         index=dates,
@@ -1089,6 +1120,15 @@ def _hand_written(
                 "selection_window": 63,
                 "n_bootstrap": 50,
             }
+    if tool == "replay_model_sleeves" and refs.get("replay_budgets"):
+        return {
+            "sleeve_weights_refs": {
+                "first": refs["replay_first"],
+                "second": refs["replay_second"],
+            },
+            "allocations_ref": refs["replay_budgets"],
+            "price_panel_ref": refs["price_panel"],
+        }
     if tool == "build_model_sleeves" and fx.get("model_id_2"):
         # The two ridge models the fixtures register, on one dataset, as
         # the sleeves; the synthesized model ids name nothing.
@@ -1629,6 +1669,11 @@ def published_baseline(
             args[name] = copy.deepcopy(fx["model_spec"])
         elif annotation_name == "DatasetSpec" and fx.get("dataset_spec"):
             args[name] = copy.deepcopy(fx["dataset_spec"])
+        elif annotation_name == "PortfolioSimSpec" and isinstance(args.get(name), dict):
+            # The generated per-name maps cover the entire sample market.
+            # Each fitted model trades only its own subset of that universe.
+            args[name]["asset_cost_pct"] = {}
+            args[name]["asset_adv_participation"] = {}
     for name, value in _hand_written(tool, fx, args).items():
         if name in fields and value is not None:
             args[name] = value

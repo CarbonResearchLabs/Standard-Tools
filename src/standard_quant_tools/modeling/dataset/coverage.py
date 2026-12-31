@@ -181,10 +181,8 @@ def entity_coverage_warnings(
     Report entities whose history materially under-covers the universe, and
     a universe that under-covers the requested window.
 
-    Time-varying universe membership is not modelled (see
-    Documentation/15_modeling.md) — `universe` is a fixed list applied to
-    the whole window. This function does not fix that; it makes the cases
-    where it bites visible instead of silent.
+    This check describes raw provider histories, before any optional
+    point-in-time membership restrictions on the decision rows.
     """
     if not ohlcv_by_entity:
         return []

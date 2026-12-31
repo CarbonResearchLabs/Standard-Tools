@@ -150,6 +150,22 @@ def resolve_params(
                         "window length is sensible."
                     )
                 resolved[name] = int(value)
+            if name in {"neighbors", "min_peers"} and not 1 <= value <= 999:
+                raise ValidationError(
+                    f"feature {definition.id!r}: {name} must be between 1 and 999."
+                )
+            if (
+                name in {"max_staleness_days", "max_estimate_age_days"}
+                and not 1 <= value <= 36500
+            ):
+                raise ValidationError(
+                    f"feature {definition.id!r}: {name} must be between 1 and 36500 days."
+                )
+            if name == "refit_every" and not 1 <= value <= _MAX_WINDOW_BARS:
+                raise ValidationError(
+                    f"feature {definition.id!r}: refit_every must be >= 1 "
+                    f"and <= {_MAX_WINDOW_BARS}."
+                )
             continue
 
         if isinstance(default, str) and not isinstance(value, str):
@@ -158,6 +174,18 @@ def resolve_params(
                 f"got {value!r} ({type(value).__name__})."
             )
 
+    if definition.id in {"market.range_shock", "risk.volatility_of_volatility"}:
+        if resolved["window"] < 2:
+            raise ValidationError(
+                f"feature {definition.id!r}: a sample deviation needs window >= 2."
+            )
+    if definition.id == "risk.ewma_variance" and resolved["span"] < 2:
+        raise ValidationError("risk.ewma_variance requires span >= 2.")
+    if definition.id in {"risk.downside_beta", "risk.downside_correlation"}:
+        if not 2 <= resolved["min_observations"] <= resolved["window"]:
+            raise ValidationError(
+                f"feature {definition.id!r}: require 2 <= min_observations <= window."
+            )
     return resolved
 
 
@@ -172,6 +200,29 @@ def resolved_lookback(definition: FeatureDefinition, resolved: Dict[str, Any]) -
     need to size a history window (scoring, warm-up budgeting) need the
     resolved value, not the declared one.
     """
+    if definition.id in {
+        "market.range_shock",
+        "market.distance_to_high",
+        "risk.realized_variance",
+        "risk.downside_variance_share",
+        "risk.downside_beta",
+        "risk.downside_correlation",
+    }:
+        return int(resolved["window"])
+    if definition.id == "risk.volatility_of_volatility":
+        return int(resolved["window"] + resolved["vol_window"]) - 1
+    if definition.id == "risk.ewma_variance":
+        return int(resolved["span"])
+    if definition.id == "risk.residual_momentum":
+        return int(resolved["window"] + resolved["lookback"])
+    if definition.id in {
+        "liquidity.roll_spread",
+        "network.weighted_degree",
+        "network.neighbor_return",
+    }:
+        return int(resolved["window"]) + 1
+    if definition.id == "liquidity.dollar_volume":
+        return int(resolved["window"]) - 1
     window_values = [
         int(v)
         for k, v in resolved.items()
@@ -256,6 +307,9 @@ def _psar_warmup(params: Dict[str, Any], tolerance: float) -> int:
 #: finite window (or a running sum whose differences do not depend on its
 #: start), for which the first output is already warm.
 _RECURSIVE_WARMUP: Dict[str, Any] = {
+    # The first squared return seeds the EWMA one bar after the first price.
+    "risk.ewma_variance": lambda p, eps: 1
+    + smoother_decay_bars(2.0 / (p["span"] + 1.0), eps),
     # Wilder average of gains and losses, seeded after `period` bars.
     "technical.rsi": lambda p, eps: int(p["period"])
     + smoother_decay_bars(1.0 / p["period"], eps),

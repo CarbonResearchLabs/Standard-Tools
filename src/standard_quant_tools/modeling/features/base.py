@@ -94,6 +94,13 @@ class FeatureContext(BaseModel):
     # and sessions per year are read off it. None means an intraday
     # feature that annualizes still refuses, as before.
     calendar: Optional[str] = None
+    # Positive IDs mark continuous periods of eligibility on the aligned
+    # return grid. Used to refresh learned peer graphs at constituent changes.
+    membership_periods: Optional[pd.DataFrame] = None
+    # A separate vintage history is necessary to verify which expectation
+    # could have been observed before an earnings disclosure.
+    estimate_records: Optional[pd.DataFrame] = None
+    pit_date_stamps: str = "next_day"
 
 
 class FeatureDefinition(BaseModel):
@@ -105,6 +112,9 @@ class FeatureDefinition(BaseModel):
     default_params: Dict[str, Any] = Field(default_factory=dict)
     temporal_support: TemporalSupport
     scope: FeatureScope = FeatureScope.ENTITY
+    # Only universe features that explicitly handle pairwise missing
+    # observations may receive a partially observed return panel.
+    accepts_ragged: bool = False
     requires: List[str] = Field(default_factory=list)
     lookback: int = Field(
         ..., ge=0, description="Bars of history consumed before the first valid output."
@@ -115,6 +125,8 @@ class FeatureDefinition(BaseModel):
     #: `max_staleness_days`, the oldest record a panel row may still read.
     frame_kind: Optional[str] = None
     fields: List[str] = Field(default_factory=list)
+    estimate_fields: List[str] = Field(default_factory=list)
+    release_age: bool = False
     #: POINT_IN_TIME scope only: the filing timeframes the transform reads
     #: beyond the source's default quarterly records. A trailing-twelve-
     #: month flow declares `["quarterly", "annual"]`, because the fourth
@@ -154,7 +166,7 @@ class FeatureDefinition(BaseModel):
                     f"feature {self.id!r}: a POINT_IN_TIME feature reads "
                     "records, not bars; `requires` and `lookback` do not apply."
                 )
-        elif self.frame_kind or self.fields:
+        elif self.frame_kind or self.fields or self.estimate_fields or self.release_age:
             raise ValueError(
                 f"feature {self.id!r}: frame_kind and fields are read for "
                 "scope=POINT_IN_TIME only."

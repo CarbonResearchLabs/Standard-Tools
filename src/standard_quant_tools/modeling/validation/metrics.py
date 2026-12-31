@@ -704,7 +704,9 @@ def average_fold_metrics(
     # is an IndexError rather than anything a caller could act on.
     if not fold_metrics:
         return {}
-    keys = list(fold_metrics[0].keys())
+    # Conditional metrics can first appear after a tied or singleton
+    # cross-section. Preserve every metric in first-seen order.
+    keys = dict.fromkeys(k for fold in fold_metrics for k in fold)
     if fold_weights is None:
         fold_weights = [1.0] * len(fold_metrics)
     weights = np.asarray(fold_weights, dtype=float)
@@ -719,14 +721,50 @@ def average_fold_metrics(
             # computed without numpy's "Mean of empty slice" warning.
             result[k] = float("nan")
             continue
-        if k.endswith("_n_dates"):
+        if k.endswith("_n_dates") or k in ("interval_n_low", "interval_n_high"):
             result[k] = float(values[finite].sum())
             continue
         w = weights[finite]
+        if k in (
+            "interval_width_low",
+            "interval_coverage_low",
+            "interval_width_high",
+            "interval_coverage_high",
+        ):
+            count = "interval_n_" + k.rsplit("_", 1)[1]
+            w = np.asarray([fm.get(count, 0.0) for fm in fold_metrics], dtype=float)[
+                finite
+            ]
         total = w.sum()
         result[k] = (
             float(np.average(values[finite], weights=w))
             if total > 0
             else float(np.mean(values[finite]))
         )
+    if (
+        "variance_calibration_ratio" in result
+        and result.get("mean_predicted_variance", 0.0) > 0
+        and "mean_realized_variance" in result
+    ):
+        result["variance_calibration_ratio"] = (
+            result["mean_realized_variance"] / result["mean_predicted_variance"]
+        )
+    if (
+        "interval_width_std" in result
+        and "interval_width" in result
+        and weights.sum() > 0
+    ):
+        # Total variance = within-fold variance + dispersion between means.
+        parts = np.asarray(
+            [
+                fold.get("interval_width_std", np.nan) ** 2
+                + (fold.get("interval_width", np.nan) - result["interval_width"]) ** 2
+                for fold in fold_metrics
+            ]
+        )
+        valid = np.isfinite(parts)
+        if weights[valid].sum() > 0:
+            result["interval_width_std"] = float(
+                np.sqrt(np.average(parts[valid], weights=weights[valid]))
+            )
     return result

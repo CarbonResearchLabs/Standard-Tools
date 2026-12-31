@@ -95,6 +95,8 @@ class ModelManifest(BaseModel):
     # a manifest written before the field existed, where the two coincide.
     model_input_columns: List[str] = Field(default_factory=list)
     target_id: str
+    prediction_contract: Dict[str, Any] = Field(default_factory=dict)
+    auxiliary_targets: List[str] = Field(default_factory=list)
     dataset_id: str
     dataset_hash: str
     # Which form `dataset_hash` is: 1 is `audit.hash_dataframe`, which

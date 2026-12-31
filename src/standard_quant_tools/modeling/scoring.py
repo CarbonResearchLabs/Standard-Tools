@@ -43,6 +43,7 @@ from standard_quant_tools.error import ValidationError
 from . import artifacts as _artifacts
 from .adapters import accepts_missing, get_adapter
 from .assets import canonical_universe
+from .calendar import session_time_string
 from .dataset.builder import build_dataset
 from .dataset.splits import scored_row_jump_warnings
 from .estimators.registry import get_estimator_class
@@ -108,7 +109,18 @@ def _deployed_is_cross_sectional(
         steps = [str(s.get("type")) for s in (state.get("steps") or [])]
     elif manifest.preprocessing.get("steps"):
         steps = [str(s.get("type")) for s in manifest.preprocessing["steps"]]
-    if "cross_sectional_standardize" in steps:
+    if set(steps).intersection(
+        {
+            "cross_sectional_standardize",
+            "graph_aggregate",
+            "group_demean",
+            "residualize",
+            "cross_sectional_rank",
+        }
+    ):
+        return True
+    intervals = (getattr(manifest, "distribution", None) or {}).get("conformal") or {}
+    if intervals.get("calibration_bins", 1) > 1:
         return True
     scheme = (manifest.preprocessing or preprocessing or {}).get("normalization")
     return scheme == "cross_sectional"
@@ -218,6 +230,7 @@ class _ScoringContext:
     latest: pd.DataFrame
     X: pd.DataFrame
     effective_ts: pd.Timestamp
+    effective_label: str
     staleness_days: int
     stale_entities: Dict[str, str]
     missing_entities: List[str]
@@ -436,7 +449,7 @@ def _scoring_context(
         cutoff_field = "train_end_date"
     if cutoff_value is not None:
         cutoff_ts = _parse_date(cutoff_value, cutoff_field)
-        if as_of_ts <= cutoff_ts:
+        if _utc_clock(as_of_ts) <= _utc_clock(cutoff_ts):
             weaker = (
                 ""
                 if cutoff_field == "training_information_cutoff"
@@ -589,9 +602,9 @@ def _scoring_context(
     warnings: List[str] = []
     if cross_sectional and universe_differs and universe_policy == "strict":
         raise ValidationError(
-            f"{caller}: this model standardizes each feature WITHIN the "
-            "scoring cross-section (preprocessing step "
-            "cross_sectional_standardize), so every row's score depends on "
+            f"{caller}: this model transforms features WITHIN the "
+            "scoring cross-section (for example cross_sectional_standardize "
+            "or graph_aggregate), so every row's score depends on "
             "which other entities are scored with it -- a subset is not a "
             "smaller sample but a different transform. Trained on "
             f"{sorted(trained_universe)}, asked to score {sorted(universe)}. "
@@ -600,7 +613,12 @@ def _scoring_context(
             "transform on this cross-section and receive a warning saying so."
         )
 
-    start = (as_of_ts - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    start_date = as_of_ts - pd.Timedelta(days=lookback_days)
+    start = (
+        start_date.isoformat()
+        if as_of_ts.tzinfo is not None or as_of_ts != as_of_ts.normalize()
+        else start_date.date().isoformat()
+    )
     # Reconstruct through DatasetSpec(**...) rather than
     # original_spec.model_copy(update=...) -- model_copy does NOT re-run
     # validators in pydantic v2, so it would silently bypass the
@@ -620,6 +638,20 @@ def _scoring_context(
     overrides: Dict[str, Any] = {"universe": universe, "start": start, "end": as_of}
     if original_spec_dict.get("corporate_actions"):
         overrides["corporate_actions"] = declared
+    if original_spec_dict.get("membership"):
+        membership = [
+            event
+            for event in original_spec_dict["membership"]
+            if canonical_universe([event["entity"]])[0] in scored
+        ]
+        unknown = scored - {
+            canonical_universe([event["entity"]])[0] for event in membership
+        }
+        if unknown:
+            raise ValidationError(
+                f"Scoring requires membership history for {sorted(unknown)}."
+            )
+        overrides["membership"] = membership
     scoring_spec = DatasetSpec(**{**original_spec_dict, **overrides})
     short_window = _unconverged_window_warning(scoring_spec, lookback_days, caller)
     if short_window:
@@ -646,7 +678,52 @@ def _scoring_context(
         training_feeds, built.get("data_sources") or {}, model_id, caller
     )
     panel = built["panel"]
+    # Providers differ on whether a request ending on a date includes
+    # its whole session. Enforce the requested instant for timed queries.
+    if (
+        as_of_ts.tzinfo is not None
+        or as_of_ts != as_of_ts.normalize()
+        or len(as_of.strip()) > 10
+    ):
+        instants = pd.DatetimeIndex(panel["date"])
+        if instants.tz is not None:
+            instants = instants.tz_convert(None)
+        panel = panel.loc[instants <= _utc_clock(as_of_ts)]
     latest = panel.sort_values("date").groupby("entity", as_index=False).tail(1)
+    if scoring_spec.membership and not latest.empty:
+        from .dataset.membership import membership_periods
+
+        # A removed name's last eligible observation can be arbitrarily
+        # stale, including after it re-enters without printing another bar.
+        # Require the observation and request to share a membership episode.
+        requested = _utc_clock(as_of_ts)
+        if len(as_of.strip()) == 10:
+            requested += pd.Timedelta("23:59:59.999999999")
+        observed = pd.DatetimeIndex(latest["date"])
+        if observed.tz is not None:
+            observed = observed.tz_convert(None)
+        times = observed.unique().union(pd.DatetimeIndex([requested]))
+        episodes = membership_periods(times, scoring_spec)
+        columns = episodes.columns.get_indexer(latest["entity"])
+        if (columns < 0).any():
+            raise ValidationError(
+                f"{caller}: scoring returned entities outside the membership universe."
+            )
+        current = episodes.loc[requested].to_numpy()[columns]
+        prior = episodes.to_numpy()[times.get_indexer(observed), columns]
+        eligible = (current > 0) & (current == prior)
+        if not eligible.all():
+            excluded = sorted(latest.loc[~eligible, "entity"])
+            if not eligible.any():
+                raise ValidationError(
+                    f"{caller}: no observations within current membership periods "
+                    f"as of {as_of!r} for {excluded}."
+                )
+            warnings.append(
+                f"Excluded {excluded} because their latest bars fall outside "
+                f"their current membership periods as of {as_of!r}."
+            )
+            latest = latest.loc[eligible]
     if latest.empty:
         raise ValidationError(
             f"{caller}: no scoreable rows as of {as_of!r} for universe {universe} — "
@@ -669,9 +746,15 @@ def _scoring_context(
     # is also (deliberately) not assumed equal to as_of -- a holiday, or a
     # provider whose window ends earlier, legitimately moves it earlier.
     effective_ts = pd.Timestamp(latest["date"].max())
+    # A feature bar exactly at the last label end can be scored on the
+    # following day. Earlier bars predate information used in this fit.
+    if cutoff_value is not None and _utc_clock(effective_ts) < _utc_clock(cutoff_ts):
+        raise ValidationError(
+            f"{caller}: latest usable observation {effective_ts} precedes the training information cutoff {cutoff_value}. A later request date alone cannot make a stale bar out of sample."
+        )
     stale_mask = pd.to_datetime(latest["date"]) < effective_ts
     stale_entities = {
-        str(row_entity): pd.Timestamp(row_date).strftime("%Y-%m-%d")
+        str(row_entity): session_time_string(row_date, scoring_spec.interval)
         for row_entity, row_date in zip(
             latest.loc[stale_mask, "entity"], latest.loc[stale_mask, "date"]
         )
@@ -725,7 +808,11 @@ def _scoring_context(
         if effective_ts.tzinfo is not None
         else effective_ts
     )
-    staleness_days = int((as_of_ts - effective_clock).days)
+    # Both dates are measured on the same calendar. A bar at 15:30
+    # on the requested date has zero days of staleness.
+    staleness_days = int(
+        (_utc_clock(as_of_ts).normalize() - effective_clock.normalize()).days
+    )
     if max_staleness_days is not None and staleness_days > max_staleness_days:
         raise ValidationError(
             f"{caller}: the newest available observation is "
@@ -789,11 +876,17 @@ def _scoring_context(
         latest=latest,
         X=X,
         effective_ts=effective_ts,
+        effective_label=session_time_string(effective_ts, scoring_spec.interval),
         staleness_days=staleness_days,
         stale_entities=stale_entities,
         missing_entities=missing_entities,
         warnings=warnings,
     )
+
+
+def _utc_clock(stamp: pd.Timestamp) -> pd.Timestamp:
+    """UTC instants for aware timestamps and unchanged naive session labels."""
+    return stamp.tz_convert(None) if stamp.tzinfo is not None else stamp
 
 
 def _prediction_thread_limit(model_id: str, manifest: Any, X: pd.DataFrame) -> Any:
@@ -883,7 +976,6 @@ def score_model(
     as_of_ts = context.as_of_ts
     latest = context.latest
     X = context.X
-    effective_ts = context.effective_ts
     staleness_days = context.staleness_days
     stale_entities = context.stale_entities
     missing_entities = context.missing_entities
@@ -909,13 +1001,19 @@ def score_model(
     # of this many cells (see `_prediction_thread_limit`).
     with _prediction_thread_limit(model_id, manifest, X):
         predictions = get_adapter(manifest.task).score(estimator, X)
+        if manifest.auxiliary_targets and hasattr(estimator, "predict_all"):
+            joint = estimator.predict_all(X.to_numpy())
+            for i, name in enumerate(manifest.auxiliary_targets, 1):
+                extra_columns[f"prediction__{name}"] = joint[:, i]
         for column, quantile_model in quantile_models.items():
             extra_columns[column] = np.asarray(quantile_model.predict(X.to_numpy()))
     conformal = distribution.get("conformal") or None
     if conformal:
-        radius = float(conformal["radius"])
-        extra_columns["lower"] = np.asarray(predictions, dtype=float) - radius
-        extra_columns["upper"] = np.asarray(predictions, dtype=float) + radius
+        from .intervals import interval_bounds
+
+        extra_columns["lower"], extra_columns["upper"] = interval_bounds(
+            predictions, extra_columns, conformal, latest
+        )
 
     predictions_df = pd.DataFrame(
         {
@@ -960,6 +1058,8 @@ def score_model(
     # and hashed differently under the two. A file written under the earlier
     # digest keeps its name and loads as before; re-scoring it writes the
     # same predictions once more under the new name.
+    if manifest.prediction_contract:
+        predictions_df.attrs["prediction_contract"] = dict(manifest.prediction_contract)
     content_digest = canonical_frame_hash(predictions_df)
     run_name = (
         f"predictions_{as_of_ts.strftime('%Y%m%d')}_{universe_digest}_{content_digest}"
@@ -988,10 +1088,11 @@ def score_model(
     return {
         "model_id": model_id,
         "as_of": as_of,
+        "prediction_contract": dict(manifest.prediction_contract),
         "features_uri": features_uri,
         # The date the predictions were actually computed from, which is not
         # necessarily the date that was asked for.
-        "effective_score_date": effective_ts.strftime("%Y-%m-%d"),
+        "effective_score_date": context.effective_label,
         "staleness_days": staleness_days,
         "predictions_uri": predictions_uri,
         # Returned so a caller (or an audit record) can assert later that
@@ -1022,7 +1123,7 @@ def score_model(
 #: The survival estimators that can say how likely a row is to still be
 #: waiting at t, not only which row goes first. Named in the refusal,
 #: because "this one cannot" is half an answer.
-_CURVE_ESTIMATORS = ("cox_ph", "xgboost_cox", "xgboost_aft")
+_CURVE_ESTIMATORS = ("cox_ph", "xgboost_cox", "xgboost_aft", "discrete_hazard")
 
 
 def _survival_time_grid(
@@ -1082,6 +1183,13 @@ def _survival_time_grid(
             f"survival_curves: n_times={n_times}; a curve needs at least two "
             "points. Raise n_times, or pass `times` explicitly."
         )
+
+    if hasattr(estimator, "time_grid_"):
+        # Read the fitted hazard steps themselves. Including time zero
+        # gives a curve even when all training events occurred together.
+        steps = np.r_[0.0, estimator.time_grid_]
+        indices = np.linspace(0, len(steps) - 1, min(n_times, len(steps)), dtype=int)
+        return steps[indices], None
 
     if knots is not None:
         # Quantiles, not a linear span: the knots ARE the observed event
@@ -1222,7 +1330,29 @@ def survival_curves(
         )
 
     warnings = list(context.warnings)
-    if knots is not None:
+    if hasattr(estimator, "time_grid_"):
+        endpoints = estimator.time_grid_
+        risk_rule = (
+            "mean event probability across fitted interval endpoints"
+            if estimator.risk_horizon is None
+            else f"event probability by t={estimator.risk_horizon:.6g}"
+        )
+        warnings.append(
+            f"Discrete hazards use {len(endpoints)} fitted intervals. "
+            "Survival changes at the interval endpoints. "
+            f"The risk score is the {risk_rule}."
+        )
+        if grid[-1] > endpoints[-1]:
+            warnings.append(
+                f"Beyond the last fitted interval at t={endpoints[-1]:.6g}, "
+                "the curve holds its last value. No later hazard was estimated."
+            )
+        if estimator.risk_horizon is not None and estimator.risk_horizon < endpoints[0]:
+            warnings.append(
+                "The risk horizon precedes the first fitted interval endpoint. "
+                "Every entity has zero modeled risk by that time."
+            )
+    elif knots is not None:
         if float(grid[-1]) < float(knots[-1]):
             warnings.append(
                 f"this grid ends at t={float(grid[-1]):.6g}, before the model's "
@@ -1273,7 +1403,7 @@ def survival_curves(
         "as_of": as_of,
         # The date the curves were actually computed from, which is not
         # necessarily the date that was asked for -- see score_model.
-        "effective_score_date": context.effective_ts.strftime("%Y-%m-%d"),
+        "effective_score_date": context.effective_label,
         "times": [float(value) for value in grid],
         "per_entity": per_entity,
         # The cross-section's average curve, which is a description of

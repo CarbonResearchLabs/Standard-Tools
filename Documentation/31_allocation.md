@@ -7,7 +7,7 @@
 
 # <img src="assets/chip-31.svg" height="28" alt=""> Capital Allocation
 
-Ten tools for splitting capital ACROSS return streams -- strategies,
+Eleven tools for splitting capital ACROSS return streams -- strategies,
 sleeves, models -- rather than across tickers: putting the streams on one
 calendar, registered models' among them, allocating among them with the
 uncertainty of the split, testing the rule that chose it out of sample,
@@ -30,6 +30,7 @@ into this runtime from `backtest` or `modeling` by value.
 
 | Tool | What it answers |
 |---|---|
+| `replay_model_sleeves` | Net sleeve targets by asset and replay the result in a single account |
 | `combine_return_streams` | Which dates do these streams share, and what did each lose to them? Publishes the aligned panel as one `returns_panel` reference |
 | `build_model_sleeves` | How registered models' out-of-sample portfolios line up as sleeves: each model evaluated as `evaluate_model_portfolio` evaluates it, the streams published on one calendar as a `returns_panel`, with each sleeve's Sharpe, return, drawdown and turnover, the streams' correlations, and the count of models registered on the same datasets as a lower bound for `evaluate_allocation_rule`'s `n_trials` |
 | `allocate_across_sleeves` | How capital should be split across strategies, sleeves or models -- and how much of that split the sample chose: weights, capital per sleeve, risk contributions, effective N, binding caps, bootstrap weight bands and a stability number |
@@ -381,3 +382,38 @@ it (10% by default) is listed with whether it has its own valuation.
 ---
 
 <sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0</sub>
+
+## One account for several models
+
+Use `replay_model_sleeves` to combine **holdings**. Supply
+`sleeve_weights_refs` keyed by sleeve name, an `allocations_ref` with a
+column for each of those names, the `price_panel_ref` from
+`fetch_ohlcv_panel`, a `run_id` and optional portfolio settings. The
+underlying library call accepts DataFrames directly.
+
+```python
+from standard_quant_tools.modeling import PortfolioSimSpec, replay_model_sleeves
+
+def run_combined(prices, fast, slow, budgets):
+    return replay_model_sleeves(
+        prices,
+        {"fast": fast, "slow": slow},
+        budgets[["fast", "slow"]],
+        portfolio=PortfolioSimSpec(fill_price="next_open"),
+    )
+```
+
+All timestamps are decision times. Budget rows must contain only values
+available at the decision. Apply any publication lag before handing off
+the panel. A sleeve holds cash before its first target. A missing new
+decision keeps the current drifted holdings. An explicit zero target
+exits. Opposite exposures in the same symbol can cancel before an order
+is placed. The final account incurs commissions, impact and financing
+on its own positions and trades.
+
+Inspect the position weights and netting output with the equity curve.
+An off-schedule membership removal can restore the other names to their
+previous targets and reset their drift. A next-open fill still waits for
+an eligible opening bar. Liquidity limits can prevent the account from
+reaching the requested target. Report blocked orders separately from
+requested turnover.

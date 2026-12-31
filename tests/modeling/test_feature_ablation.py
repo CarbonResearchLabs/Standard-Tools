@@ -75,6 +75,91 @@ def dataset(patched_multi_factory):
     return build_model_dataset(BuildModelDatasetInput(spec=_dataset_spec())).dataset_id
 
 
+def test_family_ablation_drops_every_member_together_without_deploying(
+    dataset, monkeypatch
+):
+    from standard_quant_tools.modeling import engine
+
+    original = engine.run_experiment
+    runs = []
+
+    def recorded(data, *args, **kwargs):
+        runs.append(tuple(data["feature_ids"]))
+        assert kwargs["register"] is False and kwargs["_fold_metrics_only"]
+        result = original(data, *args, **kwargs)
+        assert result["validation_report"]["fits"]["refit"] == 0
+        return result
+
+    monkeypatch.setattr(engine, "run_experiment", recorded)
+    groups = {
+        "risk": ["risk.rolling_beta", "risk.realized_volatility"],
+        "technical": ["technical.rsi"],
+    }
+    result = run_feature_ablation(
+        FeatureAblationInput(dataset_id=dataset, spec=_model_spec(), families=groups)
+    )
+    assert result.families == groups
+    assert len(runs) == 3 and len(runs[0]) == 3
+    assert runs[1] == ("technical.rsi",)
+    assert set(runs[2]) == set(groups["risk"])
+    assert {c.feature for c in result.contributions} == set(groups)
+    assert result.n_fits == 3 * result.n_folds
+
+
+def test_family_ablation_budgets_each_calibration_fit(dataset, monkeypatch):
+    from standard_quant_tools.modeling import engine
+
+    spec = ModelSpec(
+        **{**_model_spec().model_dump(), "intervals": {"calibration_folds": 2}}
+    )
+    groups = {"risk": ["risk.realized_volatility", "risk.rolling_beta"]}
+    trials = []
+    original = engine._fit
+
+    def record(*args, **kwargs):
+        trials.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_fit", record)
+    with pytest.raises(ValidationError, match="max_fits"):
+        run_feature_ablation(
+            FeatureAblationInput(
+                dataset_id=dataset, spec=spec, families=groups, max_fits=12
+            )
+        )
+    assert not trials
+    result = run_feature_ablation(
+        FeatureAblationInput(
+            dataset_id=dataset, spec=spec, families=groups, metric="interval_score"
+        )
+    )
+    assert result.lower_is_better
+    assert result.n_fits == len(trials) == 2 * 3 * result.n_folds
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {
+            "families": {
+                "all": [
+                    "technical.rsi",
+                    "risk.rolling_beta",
+                    "risk.realized_volatility",
+                ]
+            }
+        },
+        {"families": {"bad": []}},
+        {"families": {"risk": ["risk.rolling_beta"]}, "features": ["technical.rsi"]},
+    ],
+)
+def test_invalid_family_refused_before_fitting(dataset, options):
+    with pytest.raises(ValidationError):
+        run_feature_ablation(
+            FeatureAblationInput(dataset_id=dataset, spec=_model_spec(), **options)
+        )
+
+
 class TestTheFitEstimate:
     def test_it_counts_the_baseline_too(self):
         """(features + 1) x folds. Forgetting the baseline understates the

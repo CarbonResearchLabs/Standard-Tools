@@ -40,6 +40,7 @@ import pandas as pd
 from standard_quant_tools.error import ValidationError
 
 from . import artifacts as _artifacts
+from .prediction_contract import prediction_contract
 from .registry.model_registry import load_manifest, resolve_model_artifact
 from .specs import SCORE_TASKS
 from .stacking import (
@@ -118,6 +119,12 @@ def load_oos_predictions(
     out = frame[columns].copy()
     out["date"] = pd.to_datetime(out["date"])
     out["entity"] = out["entity"].astype(str)
+    # Reconstruct the source contract for older packages whose parquet
+    # files predate prediction metadata.
+    out.attrs["prediction_contract"] = {
+        **prediction_contract(manifest.task, manifest.target_id),
+        "validation_method": getattr(manifest, "validation_method", None),
+    }
     return out
 
 
@@ -249,6 +256,37 @@ def combine_predictions(
         targets[model_id] = manifest.target_id
         frames[model_id] = load_oos_predictions(model_id)
     _check_tasks(tasks, method)
+    contracts = [prediction_contract(tasks[key], targets[key]) for key in ids]
+    roles = {c["role"] for c in contracts}
+    if roles.intersection({"risk", "execution"}) and len(set(targets.values())) != 1:
+        raise ValidationError(
+            "Ensembles containing variance or execution predictions require identical targets and horizons. Different economic quantities cannot share a score."
+        )
+    validation_methods = {
+        f.attrs.get("prediction_contract", {}).get("validation_method")
+        for f in frames.values()
+    }
+    result_task = (
+        next(iter(tasks.values())) if len(set(tasks.values())) == 1 else "ranking"
+    )
+    if method in RANK_METHODS and result_task != "survival":
+        result_task = "ranking"
+    result_target = (
+        next(iter(targets.values())) if len(set(targets.values())) == 1 else None
+    )
+    contract = prediction_contract(result_task, result_target)
+    contract.update(
+        validation_method=next(
+            (
+                m
+                for m in ("cpcv", "purged_kfold", "walk_forward")
+                if m in validation_methods
+            ),
+            None,
+        ),
+        sources=ids,
+        combination_method=method,
+    )
 
     warnings: List[str] = []
     if len(set(targets.values())) > 1:
@@ -333,6 +371,7 @@ def combine_predictions(
         )
 
     out = combined.rename("prediction").reset_index().sort_values(["date", "entity"])
+    out.attrs["prediction_contract"] = contract
     stacking: Dict[str, Any] = {}
     if stack is not None:
         stacking = {
@@ -348,11 +387,8 @@ def combine_predictions(
         "predictions": out.reset_index(drop=True),
         "model_ids": ids,
         "method": method,
-        "task": (
-            sorted(set(tasks.values()))[0]
-            if len(set(tasks.values())) == 1
-            else "ranking"
-        ),
+        "task": result_task,
+        "prediction_contract": contract,
         "n_rows": int(len(out)),
         "rows_per_model": per_model_rows,
         "rows_covered_by_all": covered,

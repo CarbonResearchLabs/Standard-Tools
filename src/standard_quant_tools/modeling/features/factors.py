@@ -77,9 +77,11 @@ def _pca_loading(
     refit_every: int = 21,
 ) -> pd.DataFrame:
     _validate_window_params(window, refit_every, "factors.pca_loading")
-    n = len(returns_panel)
     out = pd.DataFrame(np.nan, index=returns_panel.index, columns=returns_panel.columns)
-    for end in np.flatnonzero(refit_mask(returns_panel.index, window, refit_every)) + 1:
+    refit = refit_mask(
+        returns_panel.index, window, refit_every, getattr(context, "interval", None)
+    )
+    for end in np.flatnonzero(refit) + 1:
         window_slice = returns_panel.iloc[end - window : end]
         result = _pca_returns(window_slice, n_components=1, method="power_iteration")
         out.iloc[end - 1] = result["loadings"]["PC1"]
@@ -96,7 +98,9 @@ def _pca_factor_return(
     n = len(returns_panel)
     values = pd.Series(np.nan, index=returns_panel.index)
     current_loadings = None
-    refit = refit_mask(returns_panel.index, window, refit_every)
+    refit = refit_mask(
+        returns_panel.index, window, refit_every, getattr(context, "interval", None)
+    )
     for i in range(n):
         if refit[i]:
             window_slice = returns_panel.iloc[i + 1 - window : i + 1]

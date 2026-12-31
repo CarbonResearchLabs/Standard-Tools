@@ -95,6 +95,12 @@ def get_target(target_id: str) -> TargetDefinition:
         ) from None
 
 
+def target_label_span(target_type: str, horizon: int) -> int:
+    """Bars from the decision to the last price a fixed-horizon label reads."""
+    definition = TARGET_REGISTRY.get(target_type)
+    return int(horizon) + (definition.label_delay if definition else 0)
+
+
 def validate_target_params(target_id: str, params: Dict[str, Any]) -> None:
     """Names AND values, against the label's bounded schema."""
     get_target(target_id).param_schema.validate(target_id, params)
@@ -173,6 +179,7 @@ __all__ = [
     "get_target",
     "list_targets",
     "register_target",
+    "target_label_span",
     "targets_for_task",
     "validate_target_params",
 ]

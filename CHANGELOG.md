@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-31 ? Decision-time modeling, risk inputs and shared-account replay
+
+- Added ListNet, log-link variance, reduced-rank joint forecasts, two-regime
+  regression, regression and classification splines, causal convolution
+  and discrete hazard. The base installation covers all four tasks.
+- Added 24 features, three labels, historical membership and a per-date
+  graph transform. Preserved decision timestamps, including intraday label
+  ends, and corrected longer-horizon cross-sectional outcomes.
+- Added scale-adjusted and quantile intervals, optional grouped calibration
+  and conditional diagnostics. Calibration fits its own preprocessing.
+- Added family-level feature ablation and bounded nested fit planning.
+  Scoring and ensemble outputs preserve prediction semantics.
+- Added verified variance forecasts for mean-variance sizing, per-asset
+  trading controls and shared-account sleeve replay. Added utilities for
+  supplied order tapes, versioned estimates and maturity-matched options.
+- See [model examples](Documentation/15_modeling.md#choosing-and-validating-a-model)
+  and [replay measurements and caveats](Documentation/16_performance.md#modeling-and-portfolio-replay).
+
 ## 2026-12-31 — Faster panel analysis and backtests, corrected trade signals and scores
 
 - **Correlation.** On 338 symbols with different missing dates, native

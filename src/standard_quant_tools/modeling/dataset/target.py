@@ -106,7 +106,19 @@ def apply_cross_sectional_target(
     definition = get_target(spec.type)
     if definition.cross_sectional_stage is None or panel.empty:
         return panel
-    return definition.cross_sectional_stage(panel, spec, target_col)
+    out = definition.cross_sectional_stage(panel, spec, target_col)
+    # Each surviving label reads every contributing peer's outcome.
+    # On ragged calendars a peer can close later than this entity does.
+    # An earlier end would let that outcome cross a validation boundary.
+    end_col = target_col.replace("target", "label_end_date", 1)
+    if end_col in out:
+        last = panel[end_col].where(panel[target_col].notna())
+        out[end_col] = (
+            last.groupby(panel["date"], sort=False)
+            .transform("max")
+            .where(out[target_col].notna())
+        )
+    return out
 
 
 __all__ = [

@@ -835,6 +835,8 @@ def _fit_registered(case, n=240, seed=3):
     }[task]
     params = _SMALL.get(name, {})
     model = engine._instantiate(ESTIMATOR_REGISTRY[(task, name)], params, 7, n_jobs=1)
+    if name == "variance_log_link":
+        y = np.exp(score) * 1e-4
     if calibration:
         model = CalibratedClassifierCV(model, method=calibration, cv=3)
     group = np.full(n // 24, 24) if task == "ranking" else None
@@ -845,7 +847,8 @@ def _fit_registered(case, n=240, seed=3):
     with warnings.catch_warnings():
         # A 30-iteration MLP has not converged, and need not have.
         warnings.simplefilter("ignore")
-        engine._fit(model, X, y, None, group=group, index=index)
+        columns = ["a", "a__lag1", "b", "b__lag1"]
+        engine._fit(model, X, y, None, group=group, index=index, columns=columns)
     return model, X
 
 

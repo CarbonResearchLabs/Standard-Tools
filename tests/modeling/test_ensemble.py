@@ -82,6 +82,49 @@ def _predictions(values, dates=DATES, entities=ENTITIES) -> pd.DataFrame:
 
 
 class TestScaleDoesNotDecideTheEnsemble:
+    def test_a_risk_ensemble_retains_its_role_even_after_rank_normalization(
+        self, registry
+    ):
+        from standard_quant_tools.modeling.prediction_contract import trading_contract
+
+        for key in ["a", "b"]:
+            registry(
+                key,
+                _predictions(lambda i, j: i + j + 1),
+                target_id="future_realized_variance:5",
+            )
+        result = combine_predictions(["a", "b"], method="rank_mean")
+        contract = result["predictions"].attrs["prediction_contract"]
+        assert contract == result["prediction_contract"]
+        assert contract["task"] == "ranking" and contract["role"] == "risk"
+        with pytest.raises(ValidationError, match="risk forecast"):
+            trading_contract(result["task"], recorded=contract, where="test")
+
+    def test_an_execution_or_variance_forecast_cannot_be_laundered_into_alpha(
+        self, registry
+    ):
+        registry(
+            "a",
+            _predictions(lambda i, j: i + j + 1),
+            target_id="future_realized_variance:5",
+        )
+        registry("b", _predictions(lambda i, j: i - j), target_id="forward_return:5")
+        with pytest.raises(ValidationError, match="identical targets"):
+            combine_predictions(["a", "b"], method="mean")
+
+    def test_classifier_rank_scores_are_no_longer_probabilities(self, registry):
+        for key in ["a", "b"]:
+            registry(
+                key,
+                _predictions(lambda i, j: 0.1 + 0.05 * j),
+                task="classification",
+                target_id="forward_direction:5",
+            )
+        assert combine_predictions(["a", "b"], method="rank_mean")["task"] == "ranking"
+        assert (
+            combine_predictions(["a", "b"], method="mean")["task"] == "classification"
+        )
+
     def test_mean_is_dominated_by_the_wider_series(self, registry) -> None:
         """
         THE REASON rank_mean IS THE DEFAULT. `wide` says the same thing as

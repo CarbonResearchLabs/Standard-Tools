@@ -510,6 +510,7 @@ def build_model_ensemble(input_data: BuildEnsembleInput) -> BuildEnsembleResult:
         model_ids=combined["model_ids"],
         method=combined["method"],
         task=combined["task"],
+        prediction_contract=combined["prediction_contract"],
         n_rows=combined["n_rows"],
         stacking=combined["stacking"],
         rows_per_model=combined["rows_per_model"],
@@ -1004,10 +1005,8 @@ def score_model(input_data: ScoreModelInput) -> ScoreModelResult:
     # output. Any change in the predictions changes the digest and lands
     # on a different reference, leaving the earlier one intact for whoever
     # recorded it.
-    scored_name = (
-        f"scored_{str(result['effective_score_date']).replace('-', '')}"
-        f"_{str(result['predictions_hash'])[:8]}"
-    )
+    stamp = "".join(c for c in str(result["effective_score_date"]) if c.isdigit())
+    scored_name = f"scored_{stamp}" f"_{str(result['predictions_hash'])[:8]}"
     result["predictions_ref"] = handoff.publish(
         load_artifact(result["predictions_uri"]),
         "predictions",
@@ -1357,6 +1356,8 @@ def backtest_model_signal(
         deadband=input_data.deadband,
         proba_threshold=input_data.proba_threshold,
         long_only=input_data.long_only,
+        score_direction=input_data.score_direction,
+        ranking_mode=input_data.ranking_mode,
     )
     ref = handoff.publish(
         panel,
@@ -1375,9 +1376,7 @@ def backtest_model_signal(
         "are computed from bar t's own OHLC, so a signal dated t is not "
         "knowable until t's close has printed -- filling it at that same "
         "close is the look-ahead run_strategy's own fill_price warning "
-        "describes. The prediction target is close[t] -> close[t+h], so the "
-        "forecast is defined from t onward and execution genuinely happens "
-        "after t."
+        "describes. Match the execution horizon to the prediction target."
     ]
     warnings.extend(list(manifest.dataset_warnings or []))
 
@@ -1395,8 +1394,8 @@ def backtest_model_signal(
     backtest_arguments = {
         "signal_panel_ref": ref,
         "tickers": sorted(panel),
-        "start_date": calendar[0] if calendar else "",
-        "end_date": calendar[-1] if calendar else "",
+        "start_date": calendar[0][:10] if calendar else "",
+        "end_date": calendar[-1][:10] if calendar else "",
         "fill_price": "next_open",
         # The panel holds exactly -1.0, 0.0 or 1.0, so it is a direction
         # and not a weight. Priced as weights, a book of +1s is 1x gross
@@ -1404,6 +1403,19 @@ def backtest_model_signal(
         "signal_type": "direction",
     }
 
+    from ..features.base import periods_per_year_for_interval
+    from ..registry.model_registry import load_dataset_spec
+
+    dataset_spec = load_dataset_spec(input_data.model_id)
+    interval = dataset_spec.get("interval", "1d")
+    if interval != "1d":
+        backtest_arguments["interval"] = interval
+        ppy = periods_per_year_for_interval(interval, dataset_spec.get("calendar"))
+        if ppy is not None:
+            backtest_arguments["periods_per_year"] = int(ppy)
+    provider = dataset_spec.get("provider")
+    if provider and provider != "yfinance":
+        backtest_arguments["source"] = provider
     return BacktestModelSignalResult(
         signal_panel_ref=ref,
         backtest_arguments=backtest_arguments,
@@ -3378,6 +3390,10 @@ def attach_model_outcomes(
     actuals["entity"] = actuals["entity"].astype(str)
     actuals = actuals[actuals["target"].notna()]
     joined = predictions.merge(actuals, on=["date", "entity"], how="inner")
+    if predictions.attrs.get("prediction_contract"):
+        joined.attrs["prediction_contract"] = dict(
+            predictions.attrs["prediction_contract"]
+        )
     if joined.empty:
         raise ValidationError(
             f"none of {asked_by}'s {len(predictions):,} prediction rows match "
@@ -4151,10 +4167,8 @@ def list_modeling_capabilities(
     describes itself correctly without anyone updating a table.
 
     The part an agent most needs and cannot infer is `optional_dependencies`:
-    lightgbm and xgboost are not declared dependencies of this package, so
-    the ranking task and the fast boosters exist on one machine and not
-    another. An estimator list that is silently shorter is much harder to act
-    on than an explicit absence.
+    listnet_linear works with the base package. The boosted rankers need
+    lightgbm or xgboost. The report names each missing dependency.
     """
     capabilities = modeling_capabilities()
     if not input_data.include_estimators:

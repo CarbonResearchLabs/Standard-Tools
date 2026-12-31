@@ -306,8 +306,8 @@ def _register_rankers() -> None:
         pass
     if not registered:
         logger.debug(
-            "[modeling] no ranking estimator available; install lightgbm or "
-            "xgboost to reach task='ranking'"
+            "[modeling] using built-in listnet_linear for ranking; "
+            "install lightgbm or xgboost for boosted rankers"
         )
 
 

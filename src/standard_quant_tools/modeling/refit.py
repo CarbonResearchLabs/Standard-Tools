@@ -179,23 +179,20 @@ def refit_deployed(
                 )
                 quantile_models = {quantile_column(q): m for q, m in fitted.items()}
             if model_spec.intervals is not None:
-                radius, n_calibration = _engine._conformal_radius(
+                from .intervals import fit_interval
+
+                distribution_state["conformal"] = fit_interval(
                     estimator_cls,
                     deployed_params,
                     model_spec,
                     full_arrays,
+                    frame=panel,
+                    feature_ids=feature_ids,
                     n_jobs=refit_jobs,
                     exact_n_jobs=refit_exact,
                     horizon=horizon,
                     notes=early_stopping_notes,
                 )
-                distribution_state["conformal"] = {
-                    "method": model_spec.intervals.method,
-                    "alpha": float(model_spec.intervals.alpha),
-                    "calibration_folds": int(model_spec.intervals.calibration_folds),
-                    "radius": float(radius),
-                    "n_calibration": int(n_calibration),
-                }
     return Refit(
         estimator=final_estimator,
         preprocessing_state=full_state,

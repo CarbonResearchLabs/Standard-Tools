@@ -83,6 +83,9 @@ class TargetDefinition(BaseModel):
     requires: List[str] = Field(default_factory=lambda: ["Close"])
     builder: Optional[Callable[..., Any]] = None
     label_end_builder: Optional[Callable[..., Any]] = None
+    #: Extra bars between a decision and the start of a fixed holding
+    #: horizon. The purge counts both, even on imported panels.
+    label_delay: int = Field(default=0, ge=0)
     cross_sectional_stage: Optional[Callable[..., Any]] = None
     #: Bounds for `TargetSpec.params`, the way an estimator's schema bounds
     #: its params. Empty for the built-ins, whose parameters are spec

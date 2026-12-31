@@ -53,20 +53,22 @@ from .estimators.trees import (
     refuse_early_stopping_without_validation_set,
 )
 from .folds import FoldExecutor
+from .intervals import validate_interval_features
 from .monitoring import feature_profile, reference_sample
 from .plan import plan_experiment
+from .prediction_contract import prediction_contract
 from .preprocessing import FoldContext, fit_and_apply_pipeline, step_types
 from .refit import refit_deployed
 from .registry.model_registry import new_model_id, save_model
 from .samples import SampleIndex, datetime_values
 from .specs import TASKS, ModelSpec, targets_for_task
+from .targets import target_label_span
 from .validation.comparison import (
     COSINE_FREQUENCY_SCALE,
     HORIZONS_PER_FREQUENCY,
     MIN_HEADLINE_DATES,
     mean_vs_null_test,
 )
-from .validation.conformal import conformal_radius, held_out_residuals
 from .validation.diagnostics import summarize_importance
 from .validation.metrics import (
     aggregate_cross_sectional_ic,
@@ -90,6 +92,14 @@ from .validation.walk_forward import (
 from .validation.weights import build_sample_weights
 
 
+def _manifest_time(value: Any, dataset: Dict[str, Any]) -> str:
+    """Keep session labels stable and never discard an intraday information boundary."""
+    from .calendar import session_time_string
+
+    interval = (dataset.get("dataset_spec") or {}).get("interval", "1d")
+    return session_time_string(value, interval)
+
+
 def _target_horizon(target_id: "str | None") -> "int | None":
     """`target_id` is built as "<type>:<horizon>" (dataset/builder.py), so
     the horizon is recoverable without threading DatasetSpec through the
@@ -101,6 +111,14 @@ def _target_horizon(target_id: "str | None") -> "int | None":
         return int(target_id.rsplit(":", 1)[1])
     except ValueError:
         return None
+
+
+def _label_span(target_id: str | None) -> int | None:
+    """Bars until the label is knowable, including any wait to enter."""
+    horizon = _target_horizon(target_id)
+    if horizon is None or target_id is None:
+        return None
+    return target_label_span(target_id.rsplit(":", 1)[0], horizon)
 
 
 def refuse_duplicate_entity_dates(panel: pd.DataFrame, where: str) -> None:
@@ -156,7 +174,7 @@ def panel_with_label_end(
     """
     if LABEL_END_COL in panel.columns:
         return panel, PURGE_ON_LABEL_END, []
-    horizon = _target_horizon(target_id)
+    horizon = _label_span(target_id)
     if horizon is None or horizon < 0:
         raise ValidationError(
             f"{where}: the panel has no {LABEL_END_COL!r} column and its "
@@ -1234,6 +1252,12 @@ def _panel_for_auxiliary_targets(
     keep = panel[label_columns].notna().all(axis=1)
     out = panel[keep].copy()
     ends = [LABEL_END_COL, *(label_end_column_for(n) for n in names)]
+    if model_spec.estimator.type == "reduced_rank" and any(
+        c not in out.columns or out[c].isna().any() for c in ends
+    ):
+        raise ValidationError(
+            "Joint reduced_rank training requires a label end for every primary and auxiliary target."
+        )
     ends = [c for c in ends if c in out.columns]
     if ends:
         out[LABEL_END_COL] = out[ends].max(axis=1)
@@ -1639,69 +1663,6 @@ def _fit_quantile_models(
     return models
 
 
-def _conformal_radius(
-    estimator_cls: Any,
-    params: Dict[str, Any],
-    model_spec: ModelSpec,
-    arrays: Any,
-    n_jobs: Optional[int] = None,
-    exact_n_jobs: bool = False,
-    horizon: "int | None" = None,
-    notes: "List[EarlyStoppingFit] | None" = None,
-) -> "tuple[float, int]":
-    """
-    The split-conformal radius for one training window: absolute
-    residuals on held-out date blocks, the estimator refit without each
-    under the embargo and the label purge, and their (1 - alpha) quantile.
-    Returns (radius, number of residuals it was read from). The blocks are
-    cut on the sample index the arrays carry, so they are the rows of `X`
-    whatever order the adapter put them in. `n_jobs`, `horizon` and
-    `notes` as for `_fit_quantile_models`.
-    """
-    intervals = model_spec.intervals
-    assert intervals is not None
-    if arrays.index is None:
-        raise ValidationError(
-            "conformal calibration needs the sample index beside the arrays; "
-            "the adapter did not carry it."
-        )
-    weights = arrays.sample_weight
-    if n_jobs is None:
-        n_jobs = model_spec.budget.resolved_max_parallelism()
-
-    def fit_predict(train_mask, test_mask):
-        model = _instantiate(
-            estimator_cls,
-            params,
-            model_spec.random_seed,
-            n_jobs=n_jobs,
-            exact_n_jobs=exact_n_jobs,
-        )
-        _fit(
-            model,
-            arrays.X[train_mask],
-            arrays.y[train_mask],
-            weights[train_mask] if weights is not None else None,
-            index=arrays.index.take(train_mask),
-            horizon=horizon,
-            notes=notes,
-            columns=arrays.columns,
-            auxiliary=(
-                None if arrays.auxiliary is None else arrays.auxiliary[train_mask]
-            ),
-        )
-        return arrays.y[test_mask], np.asarray(model.predict(arrays.X[test_mask]))
-
-    residuals = held_out_residuals(
-        fit_predict,
-        arrays.index.dates,
-        arrays.index.label_end,
-        n_folds=int(intervals.calibration_folds),
-        embargo=int(model_spec.validation.embargo),
-    )
-    return conformal_radius(residuals, float(intervals.alpha)), int(residuals.size)
-
-
 def _predict_fold(
     adapter: Any,
     model_spec: ModelSpec,
@@ -1740,6 +1701,7 @@ def run_experiment(
     *,
     register: bool = True,
     fold_cache: Optional[FoldCache] = None,
+    _fold_metrics_only: bool = False,
 ) -> Dict[str, Any]:
     """
     Args:
@@ -1825,6 +1787,15 @@ def run_experiment(
     panel = dataset["panel"]
     refuse_duplicate_entity_dates(panel, "run_model_experiment")
     _check_task_target_compatibility(model_spec.task, dataset.get("target_id"))
+    if model_spec.estimator.type == "variance_log_link" and (
+        str(dataset.get("target_id") or "").partition(":")[0]
+        != "future_realized_variance"
+    ):
+        raise ValidationError(
+            "variance_log_link requires the future_realized_variance target in squared log-return units."
+        )
+    contract = prediction_contract(model_spec.task, dataset.get("target_id"))
+    contract["validation_method"] = model_spec.validation.method
     if model_spec.task == "classification":
         _validate_classification_target(panel)
     if model_spec.task == "survival":
@@ -1841,6 +1812,11 @@ def run_experiment(
     run_warnings.extend(_gradient_boosting_advice(model_spec, len(panel)))
     run_warnings.extend(_random_forest_advice(model_spec, len(panel), budget))
     feature_ids = dataset["feature_ids"]
+    validate_interval_features(model_spec.intervals, feature_ids, panel)
+    if model_spec.intervals is not None and model_spec.search is not None:
+        run_warnings.append(
+            "Interval calibration reuses parameters chosen on the surrounding training window. Calibration rows participated in parameter selection."
+        )
     dates = pd.Index(sorted(panel["date"].unique()))
 
     splitter = build_splitter(model_spec.validation)
@@ -1859,10 +1835,10 @@ def run_experiment(
 
     has_label_end = LABEL_END_COL in panel.columns
     is_cpcv = model_spec.validation.method == "cpcv"
-    # The label's length in bars, read off target_id: the embargo before a
-    # histogram booster's validation dates in every fit, and the overlap
-    # discount on the effective sample size below.
+    # Economic horizon sets the exposure and overlap. Early-stopping
+    # validation waits through the entry lag as well as the holding bars.
     horizon = _target_horizon(dataset.get("target_id"))
+    label_span = _label_span(dataset.get("target_id"))
     # Histogram-boosting fits whose early stopping was turned off, from
     # every fit of the run, for one warning per reason after the refit.
     early_stopping_notes: List[EarlyStoppingFit] = []
@@ -1872,12 +1848,15 @@ def run_experiment(
     # Refused here by name when it costs more than the spec's budget
     # allows, and executed as planned below, so the count the plan reports
     # is the count that runs.
+    if register and _fold_metrics_only:
+        raise ValidationError("A registered model must perform the final refit.")
     plan = plan_experiment(
         model_spec,
         dates,
         panel=panel,
         dataset_hash=dataset.get("data_hash"),
         feature_ids=feature_ids,
+        include_refit=not _fold_metrics_only,
     )
     plan.refuse_over_budget("run_model_experiment")
     if model_spec.search is not None and model_spec.search.method == "tpe":
@@ -1947,7 +1926,7 @@ def run_experiment(
         feature_matrix=feature_matrix,
         panel_has_missing=panel_has_missing,
         estimator_accepts_missing=estimator_accepts_missing,
-        horizon=horizon,
+        horizon=label_span,
         quantile=quantile,
         budget=budget,
         budget_asked=budget_asked,
@@ -2238,6 +2217,7 @@ def run_experiment(
         "purge": purge_basis if has_label_end else "not_applicable",
         "n_train_rows_purged_overlap": n_purged_total if has_label_end else None,
         "target_horizon": horizon,
+        "label_span": label_span,
         # The count behind every metric above, the two bounds it lies
         # between and what placed it there: the overlap along time and the
         # labels' correlation across entities.
@@ -2280,6 +2260,15 @@ def run_experiment(
         "folds": fold_records,
     }
 
+    if _fold_metrics_only:
+        # Feature comparisons do not consume a deployed estimator. The
+        # caller has already budgeted the folds including their inner fits.
+        return {
+            "oos_metrics": oos_metrics,
+            "n_folds": len(fold_metrics),
+            "validation_report": validation_report,
+        }
+
     # Walk-forward folds are for out-of-sample validation only; the
     # registered/deployed model is refit on the full panel so it uses
     # every available observation, the same "validate on folds, deploy
@@ -2308,7 +2297,7 @@ def run_experiment(
         adapter=adapter,
         estimator_cls=estimator_cls,
         deployed_params=deployed_params,
-        horizon=horizon,
+        horizon=label_span,
         quantile=quantile,
         threads_kind=threads_kind,
         budget_asked=budget_asked,
@@ -2354,6 +2343,7 @@ def run_experiment(
         # skipped is writing any of it down.
         return {
             "model_id": None,
+            "prediction_contract": contract,
             "oos_metrics": oos_metrics,
             "feature_importance_summary": importance_summary,
             "model_input_columns": model_columns,
@@ -2366,6 +2356,7 @@ def run_experiment(
         }
 
     oos_predictions_df = pd.concat(oos_prediction_frames, ignore_index=True)
+    oos_predictions_df.attrs["prediction_contract"] = contract
     oos_predictions_uri = _artifacts.save_artifact(
         oos_predictions_df, run_id=model_id, name="oos_predictions"
     )
@@ -2412,7 +2403,7 @@ def run_experiment(
         prediction_reference=prediction_reference_frame,
         # The last FEATURE date in the training panel. Kept for lineage, but
         # deliberately NOT the cutoff score_model gates on -- see below.
-        train_end_date=pd.Timestamp(panel["date"].max()).strftime("%Y-%m-%d"),
+        train_end_date=_manifest_time(panel["date"].max(), dataset),
         # The last date whose PRICES the training data actually consumed.
         #
         # A row dated t with a horizon-h forward-return target reads
@@ -2428,14 +2419,17 @@ def run_experiment(
         # The later of the two: a label end derived from the horizon is NaT
         # on every row of an entity shorter than the horizon, and a NaT
         # maximum has no date to write.
-        training_information_cutoff=max(
-            pd.Timestamp(value)
-            for value in (
-                panel[LABEL_END_COL].max() if has_label_end else pd.NaT,
-                panel["date"].max(),
-            )
-            if pd.notna(value)
-        ).strftime("%Y-%m-%d"),
+        training_information_cutoff=_manifest_time(
+            max(
+                pd.Timestamp(value)
+                for value in (
+                    panel[LABEL_END_COL].max() if has_label_end else pd.NaT,
+                    panel["date"].max(),
+                )
+                if pd.notna(value)
+            ),
+            dataset,
+        ),
         # Copied into the model directory so the model is self-contained:
         # scoring must not depend on the dataset directory still existing,
         # or on its spec file not having been edited since training.
@@ -2461,6 +2455,7 @@ def run_experiment(
 
     return {
         "model_id": manifest.model_id,
+        "prediction_contract": manifest.prediction_contract,
         "oos_metrics": oos_metrics,
         "feature_importance_summary": importance_summary,
         "model_input_columns": model_columns,

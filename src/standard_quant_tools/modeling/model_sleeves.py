@@ -70,6 +70,7 @@ import pandas as pd
 
 from standard_quant_tools._blas import single_threaded_blas
 from standard_quant_tools.audit.hashing import canonical_frame_hash
+from standard_quant_tools.backtest.portfolio_engine import run_portfolio_simulation
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.portfolio.portfolio import correlation_matrix
 from standard_quant_tools.portfolio.streams import (
@@ -81,7 +82,12 @@ from . import artifacts as _artifacts
 from .bridge import _refuse_cpcv
 from .engine import _target_horizon
 from .features.base import periods_per_year_for_interval
-from .portfolio_eval import _assert_spec_limits, evaluate_model_portfolio
+from .portfolio_controls import execution_inputs
+from .portfolio_eval import (
+    _assert_spec_limits,
+    _spec_financing,
+    evaluate_model_portfolio,
+)
 from .registry.model_registry import load_dataset_spec, load_manifest
 from .specs import PortfolioSimSpec, PredictionTransformSpec
 
@@ -96,6 +102,7 @@ __all__ = [
     "check_sleeve_requests",
     "opening_capital_returns",
     "registered_trials",
+    "replay_model_sleeves",
 ]
 
 #: The fewest models one call takes: one stream is nothing to allocate across.
@@ -478,6 +485,139 @@ def build_model_sleeves(
         "n_trials_lower_bound": max(len(requests), int(total)),
         "warnings": warnings,
     }
+
+
+def _weight_panel(panel: pd.DataFrame, name: str) -> pd.DataFrame:
+    if (
+        not isinstance(panel, pd.DataFrame)
+        or panel.empty
+        or not isinstance(panel.index, pd.DatetimeIndex)
+        or panel.index.hasnans
+        or not panel.index.is_monotonic_increasing
+        or panel.index.has_duplicates
+        or panel.columns.has_duplicates
+    ):
+        raise ValidationError(
+            f"{name} must be a nonempty panel with distinct names and increasing, unique timestamps."
+        )
+    values = panel.astype(float)
+    if not np.isfinite(values.to_numpy()).all():
+        raise ValidationError(
+            f"{name} contains missing or infinite weights. Use zero for explicit cash."
+        )
+    return values
+
+
+def replay_model_sleeves(
+    price_data: Mapping[str, pd.DataFrame],
+    sleeve_weights: Mapping[str, pd.DataFrame],
+    allocations: pd.DataFrame,
+    *,
+    portfolio: Optional[PortfolioSimSpec] = None,
+) -> Dict[str, Any]:
+    """Trade the net underlying targets of model sleeves in one account.
+
+    Supply each model's target weights, keyed by the matching column of
+    allocations. Both panels use decision timestamps. Budgets carry forward
+    until replaced. At a decision, a sleeve issuing no new target contributes
+    its holdings drifted at that close. Before inception it contributes cash.
+    The cost-free shadow positions establish those weights only. Trading
+    costs, financing and participation caps apply once, to the combined book.
+
+    Returns the simulation plus target_weights, allocations and netting.
+    Gross reduction measures offsetting exposures, not estimated cost savings.
+    """
+    portfolio = portfolio or PortfolioSimSpec()
+    budgets = _weight_panel(allocations, "allocations")
+    if not sleeve_weights or set(sleeve_weights) != set(budgets.columns):
+        raise ValidationError("allocations must have exactly one column per sleeve.")
+    models = {
+        label: _weight_panel(sleeve_weights[label], f"sleeve {label!r}")
+        for label in budgets.columns
+    }
+    universe = list(
+        dict.fromkeys(asset for frame in models.values() for asset in frame)
+    )
+    missing = [name for name in universe if name not in price_data]
+    if missing:
+        raise ValidationError(f"Missing underlying prices for {missing}.")
+    prices, execution = execution_inputs(
+        {name: price_data[name] for name in universe}, portfolio
+    )
+    calendar = prices[universe[0]].index
+    for frame in prices.values():
+        if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.has_duplicates:
+            raise ValidationError("Replay requires unique timestamped price bars.")
+        calendar = calendar.intersection(frame.index)
+    calendar = calendar.sort_values()
+    dates = budgets.index
+    for frame in models.values():
+        dates = dates.union(frame.index)
+    if not dates.isin(calendar).all():
+        raise ValidationError(
+            "Every allocation and sleeve decision needs a bar on the shared trading calendar."
+        )
+    dates = dates[dates >= budgets.index[0]].sort_values()
+    budgets = budgets.reindex(dates, method="ffill")
+    targets = pd.DataFrame(0.0, index=dates, columns=universe)
+    gross = pd.Series(0.0, index=dates)
+    for label, frame in models.items():
+        if frame.index.isin(dates).all() and dates.isin(frame.index).all():
+            current = frame.reindex(dates)
+        else:
+            # Cost-free local shares identify held exposures when the other
+            # sleeves trade. No future rebalance enters the current weight.
+            current = pd.DataFrame(0.0, index=dates, columns=frame.columns)
+            live = dates[dates >= frame.index[0]]
+            decision = frame.index.intersection(live)
+            current.loc[decision] = frame.loc[decision]
+            between = live.difference(decision)
+            if len(between):
+                mask = execution.get("tradable")
+                limit = max(1.0, float(frame.abs().sum(axis=1).max()))
+                shadow = run_portfolio_simulation(
+                    {asset: prices[asset].loc[calendar] for asset in frame},
+                    frame,
+                    initial_capital=portfolio.initial_capital,
+                    commission_pct=0.0,
+                    slippage_pct=0.0,
+                    fill_price=portfolio.fill_price,
+                    max_gross_leverage=limit,
+                    max_position_pct=limit,
+                    tradable=None if mask is None else mask[list(frame)],
+                    include_positions=True,
+                )
+                current.loc[between] = shadow["position_weights"].loc[between]
+        contribution = current.mul(budgets[label], axis=0)
+        targets.loc[:, list(frame)] += contribution
+        gross += contribution.abs().sum(axis=1)
+    netted = targets.abs().sum(axis=1)
+    result = run_portfolio_simulation(
+        prices,
+        targets,
+        initial_capital=portfolio.initial_capital,
+        commission_pct=portfolio.commission_pct,
+        slippage_pct=portfolio.slippage_pct,
+        fill_price=portfolio.fill_price,
+        max_gross_leverage=portfolio.max_gross_leverage,
+        max_position_pct=portfolio.max_position_pct,
+        max_adv_participation=portfolio.max_adv_participation,
+        include_positions=True,
+        **execution,
+        **_spec_financing(portfolio),
+    )
+    result.update(
+        target_weights=targets,
+        allocations=budgets,
+        netting=pd.DataFrame(
+            {
+                "gross_before_netting": gross,
+                "gross_after_netting": netted,
+                "gross_reduction": (gross - netted).clip(lower=0),
+            }
+        ),
+    )
+    return result
 
 
 def _iso(stamp: pd.Timestamp) -> str:

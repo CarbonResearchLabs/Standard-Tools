@@ -97,6 +97,11 @@ def validate_base_list(estimator: str, name: str, value: Any) -> None:
             raise ValidationError(
                 f"estimator {estimator!r}: a stack cannot contain a stack."
             )
+        if kind == "variance_log_link":
+            raise ValidationError(
+                "Fit variance_log_link directly. A stack's unconstrained intercept "
+                "would discard its guarantee of positive variance predictions."
+            )
         get_estimator_class("regression", str(kind))
         params = entry.get("params") or {}
         if not isinstance(params, dict):
@@ -214,6 +219,7 @@ class StackedRegressor(RegressorMixin, BaseEstimator):
                     None if sample_weight is None else sample_weight[train_mask],
                     index=sample_index.take(train_mask),
                     horizon=horizon,
+                    columns=feature_names,
                 )
                 inner[test_mask, k] = model.predict(X[test_mask])
 
@@ -246,6 +252,7 @@ class StackedRegressor(RegressorMixin, BaseEstimator):
                 sample_weight,
                 index=sample_index,
                 horizon=horizon,
+                columns=feature_names,
             )
         self.n_features_in_ = X.shape[1]
         return self

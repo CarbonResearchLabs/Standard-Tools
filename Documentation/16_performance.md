@@ -93,7 +93,7 @@ The pass above timed a few workflows end to end. This one profiled every
 runtime the same way and removed work that one call repeated: a covariance
 re-estimated for each candidate rule on the same window, a quoted spread
 computed three times in one summary, a column list rebuilt once per asset,
-output schemas built for all 282 tools to describe one. Most of the changes
+output schemas built for all 283 tools to describe one. Most of the changes
 are in Python. One is native: Engle–Granger lag selection now runs four
 pairs at a time, one per AVX2 lane, each lane in the scalar order.
 
@@ -1192,3 +1192,112 @@ Confirmed benchmarks on a 2 000-bar series (Python 3.12, NumPy 2.4):
 ---
 
 <sub>[Standard Quant Tools](../README.md) · [Documentation](README.md) · by Karan Vora · Apache 2.0</sub>
+
+## Modeling and portfolio replay
+
+Reproduce the 36-name comparisons with
+`python tests/bench/bench_model_replay.py --bars daily.csv`.
+The CSV needs `ts_event`, `symbol`, `open`, `high`, `low`, `close` and
+`volume` with UTC session labels. Install `exchange_calendars` for the
+XNYS grid and `skops` for the second reload check. The script uses
+temporary model packages and prints one JSON record per result. Pass
+`--section risk` or `--section models` to run just one comparison.
+
+The following are engineering checks on a cached daily Databento
+XNAS.ITCH panel. The bars were unadjusted, and the selected symbols
+favor continuous histories. The results can include corporate actions,
+survivorship bias and concentration. They establish that the paths run
+on observed data. They do not establish investable performance.
+
+The broad pass used 338 names over 939 XNYS sessions. The twelve
+bar, liquidity and peer features produced 316,067 decision rows with a
+one-bar next-open target and 182,975 rows complete across those features.
+A separate variance build used 16 columns including multiscale lags,
+a five-bar variance label and the same shared session grid. It retained
+315,053 labeled rows, 229,877 complete, with zero infinite feature values.
+
+### Forecasts and saved-model checks
+
+The smaller replay selected 36 names with full daily coverage. Three
+walk-forward folds each used 240 training and 70 test dates with a
+six-date embargo. The one-bar open-to-open experiments produced 7,560
+out-of-sample rows per configuration. A separate score on September 30,
+2026 used models trained on data ending earlier in September. Joblib
+and skops reloads agreed on the same 36 entities for each configuration.
+
+| Model | Mean daily rank IC | Mean absolute error in decimal returns |
+|---|---:|---:|
+| Ridge | 0.01035 | 0.01552 |
+| Ridge with peer messages | 0.02308 | 0.01559 |
+| Joint reduced rank, one and five bars | 0.00822 | 0.01551 |
+| Two-regime ridge mixture | 0.01189 | 0.01551 |
+| ListNet | 0.02067 | Rank score only |
+| Additive spline | ?0.00410 | 0.01589 |
+| Causal convolution, four epochs | ?0.00267 | 0.01557 |
+
+The ranker reported NDCG@5 of 0.33384 and NDCG@10 of 0.39169. Use a
+matched cutoff and grading rule when comparing rankers. The direction
+and magnitude metrics above answer different questions. The joint fit
+also requires a closed auxiliary label.
+
+The paired comparisons used the same 210 decision dates, a circular
+bootstrap with 10-date blocks and 2,000 draws at seed 101. The mean rank
+IC difference versus ridge was +0.01273 for the graph and +0.01032 for
+ListNet. Their 95% intervals were [−0.00800, +0.03269] and
+[−0.00918, +0.03263]. Both include zero. These comparisons do not
+establish a reliable improvement.
+
+| Nominal 90% interval | Coverage | Low volatility | High volatility | Mean width | Interval score |
+|---|---:|---:|---:|---:|---:|
+| Scale-adjusted ridge | 89.84% | 87.92% | 91.55% | 0.06896 | 0.10095 |
+| Quantile boosting with CQR | 90.24% | 95.24% | 84.17% | 0.06409 | 0.09830 |
+| Same CQR with five calibration bins | 90.85% | 94.11% | 87.80% | 0.06573 | 0.09768 |
+
+The scale uses trailing realized volatility. Quantile boosting used
+16 trees of depth two and two forward calibration blocks. The five-bin
+variant was evaluated after inspecting the ungrouped results. Its
+high-volatility coverage still fell short of nominal. This comparison
+is exploratory and needs a separate period before model selection.
+
+### Matched risk and sizing check
+
+A second replay used 300 training dates, 80 test dates, a six-date
+embargo and five folds. The same 36 symbols contributed 14,400 rows
+from December 5, 2024 through July 14, 2026. The target was mean squared
+log return over the next five bars. QLIKE uses
+`mean(log(forecast) + realized / forecast)`. Lower values are better.
+
+| Variance forecast | QLIKE |
+|---|---:|
+| Training mean | ?5.81977 |
+| Trailing five-bar mean | ?5.66700 |
+| Trailing 22-bar mean | ?6.40805 |
+| EWMA, span 20 | ?6.48040 |
+| Log-link model | ?6.62149 |
+
+The ratio of realized to predicted mean variance was **1.76**. Three
+names accounted for 52.66% of realized variance. The log-link model
+reduced loss yet underestimated overall risk. An identically dated
+five-bar open-to-open ridge experiment produced mean rank IC of
+0.01217 with six inputs and 0.00251 with fifteen. The paired interval
+for the difference was [−0.03661, +0.01628] across 400 dates.
+
+Weekly mean-variance sizing used a fixed IC of 0.025, risk aversion 20,
+32 historical bars and a 7% per-name cap. A 50% variance blend used
+3,060 exact entity and timestamp matches over 85 rebalances, with zero
+fallbacks. Full-window annualized simulated volatility changed from
+3.65% to 3.39%, while maximum drawdown changed from ?6.29% to ?6.45%.
+Both simulations lost money. Full-window results include initial cash.
+
+### Measuring fit cost
+
+Run `python tests/bench/bench_model_fits.py` for the seeded fixture or
+pass `--bars` with a user-supplied daily CSV. The benchmark isolates
+estimator fits on a 15,030 ? 8 design with one thread and a warm-up.
+Example three-fit median times on the cached sample were 1.99 ms for
+reduced rank, 2.55 ms for the regime mixture, 7.19 ms for ListNet,
+8.83 ms for the variance model, 19.67 and 56.75 ms for regression and
+classification splines, 287.88 ms for discrete hazard and 467.78 ms for
+causal convolution. These are local timings. The benchmark's event
+labels are derived workload fixtures. Validate execution models on
+recorded orders and fills.

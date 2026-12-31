@@ -170,17 +170,12 @@ that most often causes the disconnect.
 
 ## Choosing what to serve
 
-The 282 tools cost about **751 KB of schema, ~192,000 tokens**, held for the
-whole session. That is the constraint the whole design manages, so this is
-the first decision, not a tuning knob.
-
-That wall has already been hit and passed. Over the wire, at full detail, a
-tool averages 3,056 bytes, and the session ceiling that used to be 180,000
-would buy about 59 tools. There are 282. **In registry order the whole
-surface crosses that ceiling at its 59th tool, and taken smallest first only
-133 of the 282 fit.** No amount of schema-shrinking brings it back — which
-is why scoping stopped being an optimization and became the way the server
-is meant to be run. Serving `--runtime all` is a diagnostic, not a deployment.
+The catalog contains 283 tools with 801,345 bytes of input schemas and descriptions,
+or roughly 200,336 tokens using the four-byte estimate. Full MCP tool objects
+average 3,169 bytes with annotations included. At the previous
+180,000-byte limit, the registry exceeds the budget on entry
+84. Even the smallest-first ordering fits only
+133 entries. Choose the runtime a client needs.
 
 Two flags, and they are nested rather than alternative:
 
@@ -194,48 +189,47 @@ sqt-mcp --print-budget
 
 ```
 runtime              tools    bytes   ~tokens
-modeling                39  225,848    56,462
-backtest                35  104,806    26,201
+modeling                39  241,950    60,487
+backtest                35  105,351    26,337
 research                46   76,380    19,095
 portfolio               23   58,108    14,527
-feature_lab             11   52,193    13,048
+allocation              11   57,056    14,264
+feature_lab             11   54,028    13,507
 delta_one               18   46,746    11,686
-allocation              10   44,228    11,057
 data                    21   37,336     9,334
 microstructure          17   31,693     7,923
 derivatives             13   26,355     6,588
-meta                    25   25,374     6,343
+meta                    25   25,966     6,491
 finance                  9   23,772     5,943
 equity                  15   16,604     4,151
-all                    282  769,443   192,360
+all                    283  801,345   200,336
 
-  a client is served ONE runtime: modeling is the most expensive at 225,848 bytes (29% of the total).
+  a client is served ONE runtime: modeling is the most expensive at 241,950 bytes (30% of the total).
 
 category             tools    bytes   ~tokens
-modeling                39  225,848    56,462
+modeling                39  241,950    60,487
 portfolio_risk          23   58,108    14,527
-feature_lab             11   52,193    13,048
+allocation              11   57,056    14,264
+feature_lab             11   54,028    13,507
 backtest_execution      12   49,737    12,434
 backtest_validation     21   46,913    11,728
 delta_one               18   46,746    11,686
 quant_research          30   44,450    11,112
-allocation              10   44,228    11,057
 data                    21   37,336     9,334
 microstructure          17   31,693     7,923
 analysis                14   28,912     7,228
 derivatives             13   26,355     6,588
 finance                  9   23,772     5,943
-discovery               17   17,442     4,360
+discovery               17   18,034     4,508
 stock_selection          8   10,432     2,608
-custom_signal            2    8,156     2,039
+custom_signal            2    8,701     2,175
 provenance               8    7,932     1,983
 fundamentals             7    6,172     1,543
 screener                 2    3,018       754
 ```
 
 **The total is a number nobody pays.** The row that matters is the runtime
-a client is actually served, and the most expensive of those is 221 KB at
-full detail — 29% of the whole surface.
+a client is actually served, and the largest input budget is 236 KB at full detail.
 
 There is deliberately **no fixed per-runtime limit**. There was one, at
 72 KB, and it was the wrong shape for what it was guarding: what a client
@@ -278,7 +272,7 @@ sqt-mcp --runtime research                    # 46 tools, 46 KB served
 sqt-mcp --runtime backtest                    # 35 tools, 43 KB served
 sqt-mcp --runtime derivatives                 # 13 tools, 30 KB served
 sqt-mcp --runtime microstructure              # 17 tools, 36 KB served
-sqt-mcp --runtime allocation                  # 10 tools, 31 KB served
+sqt-mcp --runtime allocation                  # 11 tools, 30 KB served
 sqt-mcp --runtime finance                     # 9 tools, 27 KB served
 sqt-mcp --runtime equity                      # 15 tools, 20 KB served
 sqt-mcp --runtime research+meta               # research plus discovery/provenance
@@ -310,31 +304,30 @@ A **thinned** tool is still listed and still callable. What it loses is its
 argument schema: the listing carries the name, the first sentence of the
 description, and an instruction to call `describe_tool` for the rest. Every
 tool's first sentence is written to stand alone in 180 characters or fewer,
-and a test holds all 282 to it. The cut used to fall at the first ". " or
+and a test holds all 283 to it. The cut used to fall at the first ". " or
 the 180th character: the first split "vs." and the second stopped 43 longer
 first sentences mid-clause, 46 tools in all — `run_portfolio_optimization`
 and `estimate_trade_cost` among them, both thinned by `auto` in
-`portfolio`. Measured across the whole surface, that is 538 bytes a tool
-against 3,056 — **82% smaller**.
+`portfolio`. Measured across the whole surface, that is 537 bytes a tool against 3,169 at full detail.
 
 `auto` is the mode worth using. It thins the **most expensive** tools and
 stops as soon as the runtime fits `--detail-budget` (32 KB by default):
 
 | runtime | full | `auto` | thinned by `auto` | thin |
 |---|---:|---:|---:|---:|
-| `modeling` | 235 KB | 44 KB | 21 | 21 KB |
-| `backtest` | 111 KB | 43 KB | 16 | 19 KB |
-| `research` | 86 KB | 46 KB | 16 | 24 KB |
-| `portfolio` | 64 KB | 40 KB | 6 | 13 KB |
-| `feature_lab` | 55 KB | 30 KB | 1 | 7 KB |
-| `delta_one` | 52 KB | 36 KB | 4 | 10 KB |
-| `allocation` | 48 KB | 31 KB | 1 | 7 KB |
-| `data` | 42 KB | 38 KB | 1 | 12 KB |
-| `microstructure` | 36 KB | 36 KB | 0 | 10 KB |
+| `modeling` | 252 KB | 43 KB | 21 | 20 KB |
+| `backtest` | 116 KB | 43 KB | 17 | 18 KB |
+| `research` | 88 KB | 46 KB | 17 | 23 KB |
+| `portfolio` | 64 KB | 39 KB | 6 | 12 KB |
+| `allocation` | 61 KB | 30 KB | 2 | 6 KB |
+| `feature_lab` | 57 KB | 29 KB | 1 | 6 KB |
+| `delta_one` | 52 KB | 35 KB | 4 | 9 KB |
+| `data` | 42 KB | 37 KB | 1 | 11 KB |
+| `microstructure` | 36 KB | 36 KB | 0 | 9 KB |
 | `meta` | 31 KB | 31 KB | 0 | 14 KB |
-| `derivatives` | 30 KB | 30 KB | 0 | 8 KB |
-| `finance` | 27 KB | 27 KB | 0 | 6 KB |
-| `equity` | 20 KB | 20 KB | 0 | 9 KB |
+| `derivatives` | 30 KB | 30 KB | 0 | 7 KB |
+| `finance` | 27 KB | 27 KB | 0 | 5 KB |
+| `equity` | 20 KB | 20 KB | 0 | 8 KB |
 
 **`auto` is the default now, not an option.** At full detail `modeling`
 is the most expensive runtime by a wide margin, and paying that on every
@@ -491,7 +484,7 @@ the record of its own decisions is not audited by it.
 
 ### Why `--output-schemas` is off
 
-Every one of the 282 tools has a typed Pydantic return, so the server can
+Every one of the 283 tools has a typed Pydantic return, so the server can
 declare an output schema for all of them — and does return
 `structuredContent` on every call regardless. Declaring the schemas as well
 roughly doubles the surface. That was assumed to be free before it was
@@ -644,7 +637,7 @@ establish. Set `SQT_AUDIT_ENABLED=0` to turn record writing off.
 
 ## Safety
 
-Every one of the 282 tools declares `readOnlyHint: true` and
+Every one of the 283 tools declares `readOnlyHint: true` and
 `destructiveHint: false`, and a test asserts it. This library does not place
 orders, hold positions, or mutate anything outside its own artifact store.
 
@@ -679,7 +672,7 @@ rate limit whether or not anything is mutated. See
 ## Architecture notes
 
 **Thirteen runtimes, one server.** Seventeen of the nineteen categories come
-from the 232-tool analysis surface, spread across eleven runtimes; the other two
+from the 233-tool analysis surface, spread across eleven runtimes; the other two
 are the separate 39-tool `modeling` and 11-tool `feature_lab` runtimes. They
 stay apart inside — `dispatch_for(entry)` returns that tool's own RUNTIME's
 dispatcher (`modeling_dispatch` for modeling, the Runtime's `dispatch` for
