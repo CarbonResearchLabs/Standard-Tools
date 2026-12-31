@@ -1,7 +1,8 @@
 """
 Shortcuts that skip work must give the bits the full path gives.
 
-A covariance window with no missing value skips `dropna`; the rebalance
+A covariance window with no missing value is recognised by its own array,
+which keys the estimates an allocation walk shares; the rebalance
 optimizer writes each KKT system in place; HRP reads its columns and
 cluster blocks straight from the array. Each is compared here with the
 path it replaces, on the inputs where the two could part: missing values
@@ -89,27 +90,6 @@ def _same(a, b):
 
 
 class TestDenseCovarianceSkipsNothing:
-    @pytest.mark.parametrize("name", sorted(_frames()))
-    @pytest.mark.parametrize("method", covariance.METHODS)
-    def test_estimate_matches_the_dropna_path(self, monkeypatch, name, method):
-        frame = _frames()[name]
-        calls = [
-            lambda: covariance.estimate_covariance(frame, method=method, halflife=20),
-            lambda: covariance._covariance_for_assets(
-                frame,
-                [str(c) for c in frame.columns],
-                method=method,
-                periods_per_year=1,
-            ),
-            lambda: covariance._covariance_for_assets(
-                frame, list(frame.columns), method=method, periods_per_year=12
-            ),
-        ]
-        fast = [_outcome(call) for call in calls]
-        monkeypatch.setattr(covariance, "_dense_values", lambda returns: None)
-        slow = [_outcome(call) for call in calls]
-        _same(fast, slow)
-
     @pytest.mark.parametrize("name", ["object_none", "nullable_na", "gaps", "empty"])
     def test_missing_values_of_any_kind_take_the_dropna_path(self, name):
         assert covariance._dense_values(_frames()[name]) is None

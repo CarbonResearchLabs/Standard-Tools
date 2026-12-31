@@ -85,8 +85,9 @@ def test_a_signal_index_keeps_its_own_name_on_the_python_path(fill, monkeypatch)
         rng.choice([0.0, 1.0], len(bars)), index=bars.index.rename("when")
     )
     result = run_strategy(bars, signals, fill_price=fill, include_trade_log=True)
-    # The label lookup names the selected rows after the signal's index.
-    assert result["equity_curve"].index.name == "when"
+    # The rows are named as the label lookup names them: after the signal's
+    # index on pandas 3, after the looked-up index on pandas 2.
+    assert result["equity_curve"].index.name == signals.loc[bars.index].index.name
 
 
 @pytest.mark.parametrize("fill", FILLS)

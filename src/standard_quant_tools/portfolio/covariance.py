@@ -130,24 +130,16 @@ def _estimate_covariance_array(
         raise ValidationError(
             f"unknown covariance method {method!r}; expected one of {list(METHODS)}"
         )
-    dense = _dense_values(returns)
-    if dense is not None:
-        # Nothing to drop: both dropna calls would return the frame itself
-        # and every column has the same count, so the first is the shortest.
-        kept_columns = frame = returns
-        n_rows_dropped = 0
-        shortest: Optional[str] = str(returns.columns[0])
-    else:
-        kept_columns = returns.dropna(how="all", axis=1)
-        frame = kept_columns.dropna()
-        # Rows removed because SOME asset had no return there. One short
-        # history removed 400 of 512 rows on a live panel with warnings: []
-        # and moved risk-parity weights by 12.4% of NAV; the estimate is
-        # then of the short history's window, not of the requested one.
-        n_rows_dropped = int(len(kept_columns) - len(frame))
-        shortest = (
-            str(kept_columns.notna().sum().idxmin()) if kept_columns.shape[1] else None
-        )
+    kept_columns = returns.dropna(how="all", axis=1)
+    frame = kept_columns.dropna()
+    # Rows removed because SOME asset had no return there. One short
+    # history removed 400 of 512 rows on a live panel with warnings: []
+    # and moved risk-parity weights by 12.4% of NAV; the estimate is
+    # then of the short history's window, not of the requested one.
+    n_rows_dropped = int(len(kept_columns) - len(frame))
+    shortest = (
+        str(kept_columns.notna().sum().idxmin()) if kept_columns.shape[1] else None
+    )
     if frame.shape[0] < 2:
         raise ValidationError(
             f"covariance needs at least 2 complete observations, got "
@@ -158,7 +150,7 @@ def _estimate_covariance_array(
         raise ValidationError("covariance needs at least 2 assets with usable history")
 
     n_obs, n_assets = frame.shape
-    values = frame.to_numpy(dtype=float) if dense is None else dense
+    values = frame.to_numpy(dtype=float)
     shrinkage: Optional[float] = None
     effective = float(n_obs)
 
@@ -234,8 +226,12 @@ def _estimate_covariance_array(
 
 def _dense_values(returns: Any) -> Optional[np.ndarray]:
     """`returns.to_numpy(dtype=float)` when it is a non-empty frame that
-    holds no missing value, else None. Then neither `dropna` removes
-    anything, and the estimate reads the very array the frame gives.
+    holds no missing value, else None: a window whose bytes, shape and
+    strides identify its estimate exactly.
+
+    The estimate itself still reads the frame through `dropna`. On pandas 2
+    that returns a copy laid out differently from the frame even when it
+    drops nothing, and the matrix product's last bits follow the layout.
 
     The frame's own array must come out as plain numbers without being
     asked: a missing value in a column of any other kind (None in an object
