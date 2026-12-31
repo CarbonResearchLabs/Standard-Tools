@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-12-30 — Shared work removed across backtests, indicators, research, portfolios, modeling and the tool surface
+
+Profiling every runtime on the daily replay found work one call repeated.
+Against `82411a6`, all 14 indicator panels on 331 symbols took 332 ms
+instead of 2,168, a cost-model comparison 42 ms instead of 110, allocation
+rule selection 316 ms instead of 687 and `describe_tool` 29 ms instead of
+956. Every compared output, error message and audit record is unchanged,
+with the extension on and disabled. The [performance guide](Documentation/16_performance.md#shared-work-across-the-tool-surface-against-82411a6)
+gives the method, the full table and the controls.
+
+- **Backtests.** Single runs about 2.8× faster from array-based price
+  checks and direct column reads; cost sweeps 2.6×, strategy matrices 2×,
+  walk-forward 1.3–1.8×, trade resampling 1.9–2.8×.
+- **Indicators and microstructure.** Indicator panels compute every ticker
+  after the first in one frame through the wrappers' own steps, about 6.5×.
+  Trade signing, effective spread, summaries and Kyle lambda 3.3–3.8×.
+  Option books 1.1–1.4×.
+- **Research.** Engle–Granger batches run four pairs per AVX2 lane group,
+  pair scans 1.6–1.8×. PCA 1.5–1.8×, winsorized normalization up to 2.2×.
+- **Portfolio and allocation.** Candidate rules share each window's
+  covariance, about 2×. HRP 1.8×, EVT-GARCH VaR 2.7×, mean-variance
+  rebalances 1.1–1.3×.
+- **Modeling.** Dataset builds 1.1–1.3×, with stacking and panel features
+  3–4× in isolation. Feature-set comparisons 2.6×, walk-forward on 330
+  entities 1.1×.
+- **Every call.** Output schemas are built when read: `describe_tool` 33×,
+  the MCP server 3×. Frame hashes 3.6×, non-finite nulling in result models
+  7.7×.
+
 ## 2026-12-30 — Faster backtests, panel statistics and portfolio construction
 
 On a daily panel of 331 symbols and 939 dates, the 21-day factor report took

@@ -86,6 +86,103 @@ reported evidence once, using the last successful training mask. Against
 disabled. This separate replay used 50 symbols, 300 score dates, a five-bar
 target and 13 fits. Predictions and fit counts matched.
 
+## Shared work across the tool surface, against `82411a6`
+
+The pass above timed a few workflows end to end. This one profiled every
+runtime the same way and removed work that one call repeated: a covariance
+re-estimated for each candidate rule on the same window, a quoted spread
+computed three times in one summary, a column list rebuilt once per asset,
+output schemas built for all 282 tools to describe one. Most of the changes
+are in Python. One is native: Engle–Granger lag selection now runs four
+pairs at a time, one per AVX2 lane, each lane in the scalar order.
+
+**Method.** The same replay and coverage rules as above: 331 symbols on 939
+dates, with the full weekday panel as the mixed-gap control and 1,196 SPY
+bars for single-symbol cases. The baseline was a `git archive` of `82411a6`
+with its own extension. Old and new alternated in at least five pairs of
+fresh processes, with OpenMP, BLAS and the library each on one thread. Each
+cell is the median of the process medians after warm-up, excluding imports
+and data loading. Every workload was compared old against new with exact
+equality on its full output (frames by bytes, dictionaries by `==`, errors
+by type and message), with the extension on and with it disabled. The
+machine was shared with other benchmark processes, so differences under
+about 15% are reported as noise.
+
+| Workload | `82411a6` (ms) | Updated (ms) | Speedup |
+|---|---:|---:|---:|
+| `run_strategy`, SPY | 4.93 | 1.76 | 2.8× |
+| Cost-model comparison, three scenarios with break-even | 110.4 | 42.1 | 2.6× |
+| Strategy matrix, 20 tickers × 8 strategies | 847 | 433 | 2.0× |
+| RSI walk-forward, 11 folds | 144 | 79 | 1.8× |
+| Regime-adaptive walk-forward | 877 | 540 | 1.6× |
+| Random-entry comparison, 2,000 simulations | 113 | 41 | 2.8× |
+| All 14 indicator panels, 331 symbols | 2,168 | 332 | 6.5× |
+| All 14 indicator panels, extension disabled | 2,655 | 380 | 7.0× |
+| Trade signing, 200,000 zone-aware trades | 233 | 61 | 3.8× |
+| Microstructure summary, 400,000 quotes | 387 | 116 | 3.3× |
+| Option book, 1,904 lines on four names | 24.0 | 17.1 | 1.4× |
+| `scan_pairs`, 120 tickers | 3,722 | 2,309 | 1.6× |
+| `scan_pairs`, 40 tickers with mixed gaps | 1,901 | 1,069 | 1.8× |
+| `run_pca_analysis`, 331 symbols | 483 | 271 | 1.8× |
+| Winsorized z-score normalization, 331 symbols | 59.7 | 26.8 | 2.2× |
+| Allocation rule selection, 20 sleeves, five candidates | 687 | 316 | 2.2× |
+| Hierarchical risk parity, 331 symbols | 45.1 | 24.9 | 1.8× |
+| EVT-GARCH VaR forecast, SPY, 250-day window | 139 | 51 | 2.7× |
+| Mean-variance weights, 100 symbols, monthly, volatility cap | 900 | 681 | 1.3× |
+| Dataset build, 120 entities, forward-return rank target | 1,276 | 976 | 1.3× |
+| Feature-set comparison, 100 entities, four against four | 1,077 | 420 | 2.6× |
+| `describe_tool` | 956 | 29 | 33× |
+| MCP server build, all runtimes | 1,050 | 341 | 3.1× |
+| Frame hash, 939 bars × 5 columns | 0.64 | 0.18 | 3.6× |
+
+**What changed, by area.**
+
+- *Backtests.* `run_strategy` reads price columns directly when the price
+  and signal indices are equal, and runs its positivity, total-loss and
+  turnover checks on arrays for numeric columns. Every other column takes
+  the old path, so refusals keep their messages. Native grid results are
+  rounded as arrays and built into one frame. Trade resampling still draws
+  each path in order, so the random stream is unchanged, and scores the
+  paths in blocks of about a million values.
+- *Indicators.* The panel computes the first ticker through the wrapper, so
+  parameter errors arrive in the same order, then every other ticker in one
+  frame through the wrapper's own pandas steps. Rolling, `ewm`, `cumsum` and
+  `diff` work column by column, so each column equals its single-ticker
+  result. A panel that would raise keeps the per-ticker loop.
+- *Microstructure and options.* A zone-aware tape is ordered with a stable
+  `argsort` of the index instead of building a `Timestamp` per trade. The
+  quoted spread is computed once per call. Option-book lines are built
+  column-wise, and scenario P&L is summed with `math.fsum`, which is exactly
+  rounded and so independent of grouping.
+- *Research.* Engle–Granger batches run four pairs per AVX2 lane group and
+  fall back to the scalar code for the whole group if any lane would take a
+  different branch. A Gram-matrix lower bound skips the least-squares fit
+  for pairs that are provably far from affine. PCA builds its duplicate check
+  and design matrices once. Rows of winsorization with no missing value go
+  through one vectorized quantile.
+- *Portfolio and allocation.* One walk of candidate rules shares the
+  covariance of each complete window. Covariance estimates read a dense
+  frame's array directly. The rebalance solver writes its KKT system in
+  place. HRP takes cluster blocks with `take`. The EVT-GARCH forecast calls
+  the tail fit with the threshold it has already computed.
+- *Modeling.* Long frames are stacked column by column from concatenated
+  arrays. Panel features are transformed once per wide frame. Feature-set
+  comparisons reuse the statistics they have already measured. The
+  walk-forward builds the panel's row index once and gives each fold a mask.
+- *Every call.* Output schemas are built when first read, and
+  `describe_tool` builds only the entry it is asked for. Frame hashes take a
+  float64 block and a nanosecond index straight from their bytes. Result
+  models answer a plain `float` with one subtraction before the general
+  finiteness checks. Audit records from old and new code, with timestamps
+  fixed, were byte-identical, hash chain included.
+
+**Controls.** Pair trades, portfolio simulation, regime detection,
+stationarity tests, Ledoit–Wolf at 331 symbols, filtered historical VaR,
+RSI, ATR and ADX panels with the extension, quoted spreads and trivial tool
+calls showed no change outside noise. Package and MCP server imports were
+also unchanged; most of their time is spent importing statsmodels, scikit-learn
+and yfinance.
+
 ## Compiled kernels and their fallbacks
 
 The table below gives the comparison for each operation at the size shown.
