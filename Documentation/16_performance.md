@@ -125,10 +125,11 @@ about 15% are reported as noise.
 | `scan_pairs`, 40 tickers with mixed gaps | 1,901 | 1,069 | 1.8× |
 | `run_pca_analysis`, 331 symbols | 483 | 271 | 1.8× |
 | Winsorized z-score normalization, 331 symbols | 59.7 | 26.8 | 2.2× |
-| Allocation rule selection, 20 sleeves, five candidates | 687 | 316 | 2.2× |
-| Hierarchical risk parity, 331 symbols | 45.1 | 24.9 | 1.8× |
+| Allocation rule selection, 20 sleeves, five candidates | 521 | 253 | 2.1× |
+| Allocation rule evaluation, HRP, 50 sleeves | 547 | 227 | 2.4× |
+| Hierarchical risk parity, 331 symbols | 48.0 | 26.1 | 1.8× |
 | EVT-GARCH VaR forecast, SPY, 250-day window | 139 | 51 | 2.7× |
-| Mean-variance weights, 100 symbols, monthly, volatility cap | 900 | 681 | 1.3× |
+| Mean-variance weights, 100 symbols, monthly, volatility cap | 623 | 520 | 1.2× |
 | Dataset build, 120 entities, forward-return rank target | 1,276 | 976 | 1.3× |
 | Feature-set comparison, 100 entities, four against four | 1,077 | 420 | 2.6× |
 | `describe_tool` | 956 | 29 | 33× |
@@ -161,9 +162,8 @@ about 15% are reported as noise.
   and design matrices once. Rows of winsorization with no missing value go
   through one vectorized quantile.
 - *Portfolio and allocation.* One walk of candidate rules shares the
-  covariance of each complete window. Covariance estimates read a dense
-  frame's array directly. The rebalance solver writes its KKT system in
-  place. HRP takes cluster blocks with `take`. The EVT-GARCH forecast calls
+  covariance of each complete window. The rebalance solver writes its KKT
+  system in place. HRP takes cluster blocks with `take`. The EVT-GARCH forecast calls
   the tail fit with the threshold it has already computed.
 - *Modeling.* Long frames are stacked column by column from concatenated
   arrays. Panel features are transformed once per wide frame. Feature-set
@@ -177,7 +177,7 @@ about 15% are reported as noise.
   fixed, were byte-identical, hash chain included.
 
 **Controls.** Pair trades, portfolio simulation, regime detection,
-stationarity tests, Ledoit–Wolf at 331 symbols, filtered historical VaR,
+stationarity tests, single covariance estimates, Ledoit–Wolf at 331 symbols, filtered historical VaR,
 RSI, ATR and ADX panels with the extension, quoted spreads and trivial tool
 calls showed no change outside noise. Package and MCP server imports were
 also unchanged; most of their time is spent importing statsmodels, scikit-learn

@@ -5,7 +5,7 @@
 Profiling every runtime on the daily replay found work one call repeated.
 Against `82411a6`, all 14 indicator panels on 331 symbols took 332 ms
 instead of 2,168, a cost-model comparison 42 ms instead of 110, allocation
-rule selection 316 ms instead of 687 and `describe_tool` 29 ms instead of
+rule selection 253 ms instead of 521 and `describe_tool` 29 ms instead of
 956. Every compared output, error message and audit record is unchanged,
 with the extension on and disabled. The [performance guide](Documentation/16_performance.md#shared-work-across-the-tool-surface-against-82411a6)
 gives the method, the full table and the controls.
@@ -20,8 +20,8 @@ gives the method, the full table and the controls.
 - **Research.** Engle–Granger batches run four pairs per AVX2 lane group,
   pair scans 1.6–1.8×. PCA 1.5–1.8×, winsorized normalization up to 2.2×.
 - **Portfolio and allocation.** Candidate rules share each window's
-  covariance, about 2×. HRP 1.8×, EVT-GARCH VaR 2.7×, mean-variance
-  rebalances 1.1–1.3×.
+  covariance, 1.6–2.4×. HRP 1.8×, EVT-GARCH VaR 2.7×, mean-variance
+  rebalances about 1.2×.
 - **Modeling.** Dataset builds 1.1–1.3×, with stacking and panel features
   3–4× in isolation. Feature-set comparisons 2.6×, walk-forward on 330
   entities 1.1×.
