@@ -139,6 +139,20 @@ class TestCompletePanels:
 
 
 class TestMissingValues:
+    @pytest.mark.parametrize("rows", [31, 32, 33, 257])
+    @pytest.mark.parametrize("cols", [7, 8, 13])
+    def test_mixed_gaps_across_strided_columns(self, rows, cols):
+        values = _panel(2 * rows, 2 * cols, seed=97)[::-2, ::-2]
+        values += 1e8
+        values[::3, 0] = np.nan
+        values[1::5, 1] = np.inf
+        values[1::7, 2] = -np.inf
+        values[::11, 3] = np.nan
+        values[::2, -1] = np.nan
+        values.flags.writeable = False
+        for min_periods in (1, rows // 2, rows // 2 + 1):
+            _check(values, min_periods)
+
     @pytest.mark.parametrize("layout", ["C", "F", "reversed"])
     @pytest.mark.parametrize("retained", [0, 1, 19, 20, 21, 257])
     def test_shared_gaps_keep_row_order_and_count(self, layout, retained):

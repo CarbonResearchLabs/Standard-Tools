@@ -182,23 +182,32 @@ def _serve_group(
         indicators = [indicator for _, indicator, _, _ in batch]
         panel = technical_indicators_panel(group, indicators=indicators, **kwargs)
         for output_name, indicator, _, field in batch:
-            wide, named = _extract(
-                feature_ids[output_name], field, panel[indicator], close
+            feature_id = feature_ids[output_name]
+            wide, named = _extract(feature_id, field, panel[indicator], close)
+            # A nullable Close can make the derived frame's common NumPy
+            # dtype object, even for symbols whose own result is float64.
+            # Keep each column's array in that case.
+            extension = not named and any(
+                isinstance(dtype, pd.api.extensions.ExtensionDtype)
+                for dtype in wide.dtypes
             )
-            values = wide.to_numpy()
-            out[output_name] = {
-                symbol: pd.Series(
-                    values[:, position],
-                    index=wide.index,
-                    name=(
-                        (symbol if field is None else (symbol, field))
-                        if named
-                        else None
-                    ),
-                    copy=True,
+            values = None if extension else wide.to_numpy()
+            out[output_name] = {}
+            for position, symbol in enumerate(wide.columns):
+                # Series arithmetic keeps the left operand's index and
+                # retains a name only when both operands share it.
+                index = wide.index
+                name = None
+                if named:
+                    name = symbol if field is None else (symbol, field)
+                elif feature_id == "risk.bollinger_pct_b":
+                    index = group[symbol].index
+                elif feature_id == "risk.atr_pct" and symbol == "Close":
+                    name = symbol
+                data = wide[symbol].array if values is None else values[:, position]
+                out[output_name][symbol] = pd.Series(
+                    data, index=index, name=name, copy=True
                 )
-                for position, symbol in enumerate(wide.columns)
-            }
     return out
 
 

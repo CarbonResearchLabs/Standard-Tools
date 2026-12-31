@@ -7,15 +7,22 @@
 
 # <img src="assets/chip-04.svg" height="28" alt=""> Backtesting
 
-The backtesting engine is **fully vectorized** — it computes the entire equity curve in one NumPy operation instead of looping bar-by-bar. This makes it orders of magnitude faster than event-driven backtesting for signal-based strategies.
+The engine computes the equity curve from an ordered series of positions
+and prices. It can use a native kernel or vectorized NumPy and pandas operations.
 
-**Signal generators** (`rsi_mean_reversion`, `bollinger_reversion`, `donchian_breakout`, `vwap_reversion`) use a Numba JIT-compiled state machine for their entry/exit tracking loops, providing ~50–100× speedup over a plain Python loop on long series. This is especially impactful inside `backtest_grid` where the same loop runs thousands of times across parameter combinations. The JIT path requires `numba` installed with NumPy ≤ 2.0; pure Python is used otherwise. (`momentum_timeseries` and `adx_trend` need no state machine at all — every bar's signal depends only on that bar's own already-vectorized values — so they're plain pandas/numpy regardless of numba availability.)
+**Signal generators** track whether a position is open. Donchian and VWAP
+use a previously compiled Numba loop when available, otherwise the C++
+extension if installed. Without the extension they use Numba or ordinary
+Python. RSI and Bollinger use Numba when available. Momentum and ADX derive
+each position directly from the current indicator values.
 
 ---
 
 ## C++ Acceleration
 
-When the `_sqt_core` extension is built, `run_strategy` automatically routes to a compiled C++ kernel — **3–8× faster** than the NumPy/pandas vectorized fallback on typical series lengths. The signal generators and `backtest_grid`'s parallel executor remain in Python; only the per-bar return computation, equity curve, and all metrics run in C++.
+With `_sqt_core` installed, `run_strategy` uses C++ for the return
+calculation, equity curve and trade statistics. Python handles validation,
+date alignment and the optional trade log.
 
 ```python
 from standard_quant_tools.backtest.engine import HAS_CPP
@@ -28,9 +35,12 @@ print(f"C++ kernel active: {HAS_CPP}")
 - Strategy returns with transaction costs applied on position changes
 - Equity curve (cumulative product of `1 + strategy_return`)
 - All performance metrics: total return, annualized vol, Sharpe, Sortino, max drawdown, Calmar
-- Trade statistics: num trades (closed only), win rate, profit factor, avg trade return
+- Trade count, win rate, profit factor and average trade return. A lot still open at the end counts once at the final close.
 
-**`backtest_grid` batch kernel:** When `_sqt_core` is built, `backtest_grid` uses an additional C++ batch path. All signal arrays for every parameter combination are generated in Python (the strategy logic is Python), stacked into a single 2D matrix, and passed to `_sqt_core.batch_run_strategy` in **one call**. This eliminates Python re-entry overhead between combinations and is significantly faster than the previous approach of calling the C++ kernel once per combination from a `ProcessPoolExecutor` worker.
+**Grid execution** reuses indicators across parameter combinations. A
+native grid can evaluate supported strategies directly or pass aligned
+signal rows to `_sqt_core.batch_run_strategy` in one call. Custom signals
+with different calendars use individual backtests to preserve date alignment.
 
 The optional per-trade log (`include_trade_log=True`) still runs in Python — it requires DatetimeIndex-aware iteration to produce labeled entry/exit dates.
 
@@ -125,7 +135,11 @@ See [30_build_guide.md](30_build_guide.md) for build instructions.
 - `0` = flat (no position)
 - `-1` = short position (sell short)
 
-**Lookahead prevention:** Signals are automatically shifted by 1 bar — a signal generated at close of day *t* executes at the close of day *t+1*.
+**Signal timing** matters for lookahead. The position for bar *t + 1* uses
+the signal from bar *t*. With `fill_price="close"`, it earns the return
+from the close at *t* to the close at *t + 1*. This assumes execution at
+the signal bar's close. Use `next_open` if the signal can only be acted on
+after that close. The old position then earns the overnight return.
 
 **Transaction costs:** Applied each time the position changes. Going from flat (0) to long (+1) costs `1 × (commission + slippage)`. Going from long (+1) to short (−1) costs `2 ×` (full reversal).
 
@@ -542,9 +556,9 @@ take the C++ batch path — it passes the Open or HL2 reference array
 alongside the closes. See [Every fill mode runs
 natively](#every-fill-mode-runs-natively).
 
-**Validation:** `run_strategy` raises `ValidationError` if `fill_price` isn't
-one of `"close"`, `"next_open"`, `"hl2_exploratory"` — the same
-self-correcting-error pattern used everywhere else in this library.
+Both `run_strategy` and `backtest_grid` reject unsupported fill modes.
+Every price used for a fill must be positive and finite. The exploratory
+high-low midpoint is computed in float64, including for integer inputs.
 
 **Trade log price convention:** `entry_price`/`exit_price` use the same
 reference price the equity curve's P&L is actually computed from, per
@@ -750,6 +764,9 @@ result = run_macd_backtest(BacktestInput(
 
 ### Bollinger Band Mean Reversion
 
+A lower-band touch opens a long position only when the lower band lies
+below the mean. A flat window cannot trigger repeated entries and fees.
+
 ```python
 from standard_quant_tools.agent.tools import run_bollinger_backtest
 
@@ -774,18 +791,23 @@ signals = STRATEGY_REGISTRY["donchian_breakout"](df, entry_period=20, exit_perio
 result = run_strategy(df, signals, initial_capital=10_000)
 ```
 
-- **`donchian_breakout`** (`entry_period=20`, `exit_period=10`) — Turtle-style channel breakout. Long on a new `entry_period`-bar high (measured against the *prior* bars via `.shift(1)`, not today's own high — a genuine breakout past the already-established channel, not a tautology); flat again on a new `exit_period`-bar low. `entry_period > exit_period` is the classic asymmetric design (slower entry, faster exit).
+- **`donchian_breakout`** (`entry_period=20`, `exit_period=10`) enters when the close reaches or exceeds the highest high of the previous 20 bars and exits at or below the lowest low of the previous 10. Both windows exclude the current bar. If both thresholds are touched, the exit takes precedence.
 - **`momentum_timeseries`** (`lookback=90`, `threshold=0.0`) — time-series (absolute) momentum: long when the trailing `lookback`-bar return exceeds `threshold`. No per-bar state at all — a single vectorized `pct_change(periods=lookback)` call, the cheapest strategy in the registry on very large series.
-- **`vwap_reversion`** (`period=20`, `entry_threshold=0.02`) — mean reversion to a rolling VWAP rather than a plain price mean (contrast with `bollinger_reversion`). Aimed at intraday/tick data, where VWAP is the standard fair-value benchmark: enter long when Close drops `entry_threshold` below its own trailing VWAP, exit once it recovers to VWAP.
+- **`vwap_reversion`** (`period=20`, `entry_threshold=0.02`) enters when the close falls at least 2% below its rolling VWAP and exits at or above VWAP. A zero threshold still requires the close to fall below VWAP.
 - **`adx_trend`** (`adx_period=14`, `adx_threshold=25.0`) — trend-strength-filtered directional strategy: long only when ADX confirms a genuinely trending market *and* `+DI > -DI`. No state machine — a single vectorized boolean condition on the `adx()` indicator's own output.
 
-**Performance, stated explicitly (all four were written with per-tick/million-row series in mind):** `donchian_breakout` and `vwap_reversion` use the same numba-JIT entry/exit state-machine pattern as `rsi_mean_reversion`/`bollinger_reversion` — no interpreted Python loop over the series regardless of length. `momentum_timeseries` and `adx_trend` need no state machine at all (a bar's signal depends only on that bar's own already-vectorized indicator/rolling values), so they're pure pandas/numpy — O(n), not O(n·window). All four were benchmarked in `tests/backtest/test_strategies.py`'s `TestScalesToLargeSeries` on 500k-bar synthetic series and complete in well under a second.
+The large-series tests in `tests/backtest/test_strategies.py` exercise
+all four strategies on 500,000 synthetic bars.
 
 ---
 
 ## Parameter Grid Search
 
-`backtest_grid` runs every combination in `param_grid` in parallel using `ProcessPoolExecutor` and returns a ranked DataFrame. Each worker runs the full signal-generation + backtest pipeline independently, so the Numba JIT state machines (where available) multiply the benefit: JIT speedup × core count.
+`backtest_grid` returns a ranked DataFrame with one row per distinct
+parameter combination. With the extension installed, the native batch
+handles aligned signals in one process. The Python path can use a
+`ProcessPoolExecutor` for registered strategies. Custom callbacks run
+in the calling process.
 
 ```python
 from standard_quant_tools.backtest import backtest_grid
@@ -961,10 +983,12 @@ results = backtest_grid(
 print(results[["threshold", "sharpe_ratio", "total_return", "num_trades"]])
 ```
 
-A custom callable still gets the full C++ batch-kernel speedup when
-`_sqt_core` is built: the C++ path always calls `signal_fn(price_data, **params)`
-in-process to build the signal matrix before shipping it to C++ in one call —
-it never inspects *how* the signal was produced.
+Return a date-indexed Series or a mapping to select bars by label. The
+engine uses the intersection in price order, even when a signal arrives
+in reverse order. A plain vector, or a Series with a default RangeIndex
+on dated prices, must have one value per price bar. Aligned signals can
+use the C++ batch path. Otherwise the engine reuses each callback result
+for an individual run.
 
 **The signal is range-checked.** A registry strategy emits `{-1, 0, 1}` by
 construction; a caller's callable emits whatever it emits, and

@@ -160,6 +160,20 @@ def test_lead_lag_curve_with_rows_that_have_no_entity(backend):
     assert _same_bits(result["persistence"], persistence)
 
 
+def test_report_leakage_uses_each_features_values_in_entity_order(backend):
+    frame = _panel(layout="ragged", seed=8)
+    frame["bucket"] = frame["x"].fillna(0.0).round().astype(int)
+    frame = frame.sample(frac=1, random_state=18)
+    frame.index = np.arange(len(frame)) // 3
+    features = ["x", "bucket"]
+    report = FR.build_feature_report(frame, features, leakage_max_shift=2)
+    for feature in features:
+        curve, persistence = _reference_curve(frame, feature, 2, "spearman")
+        result = report["leakage"][feature]
+        assert _same_bits(list(result["curve"].values()), list(curve.values()))
+        assert _same_bits(result["persistence"], persistence)
+
+
 def test_lead_lag_curve_on_an_integer_feature_and_zoned_dates(backend):
     frame = _panel(seed=7).dropna(subset=["x"])
     frame["bucket"] = (frame["x"] * 3).round().astype(int)

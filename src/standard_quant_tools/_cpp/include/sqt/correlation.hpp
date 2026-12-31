@@ -49,7 +49,9 @@ namespace sqt {
  * chunk of rows, on AVX2 when the CPU has it -- which reorders nothing
  * within a pair. When the whole panel shares a missing-row pattern, the
  * same tiles can use just the jointly finite rows, in their original order.
- * Other gapped pairs run pandas' pairwise loop.
+ * Other gapped pairs run pandas' pairwise loop. On AVX2 four adjacent
+ * pairs can advance at once, maintaining each pair's own count, means
+ * and sums and skipping just the rows missing for that pair.
  *
  * THREADS. Pairs are independent and each cell is computed by one thread
  * from its own inputs in a fixed order, so the result is the same bits on

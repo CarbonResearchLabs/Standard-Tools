@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from standard_quant_tools.backtest import backtest_grid, run_strategy
+from standard_quant_tools.error import ValidationError
 
 
 def _momentum_signal(price_data: pd.DataFrame, threshold: float) -> pd.Series:
@@ -21,6 +22,62 @@ def price_df(sample_ohlcv) -> pd.DataFrame:
 
 
 class TestCustomCallableStrategy:
+    def test_signals_are_aligned_by_date_and_generated_once(self, price_df):
+        calls = []
+        signal = _momentum_signal(price_df, 0.0)
+
+        def custom(df, offset):
+            calls.append(offset)
+            return signal.iloc[offset:].iloc[::-1]
+
+        result = backtest_grid(price_df, custom, {"offset": [0, 5]}, interval="1d")
+        assert calls == [0, 5]
+        for offset in calls:
+            row = result.set_index("offset").loc[offset]
+            expected = run_strategy(price_df, signal.iloc[offset:], interval="1d")
+            assert row["total_return"] == expected["total_return"]
+            assert row["num_trades"] == expected["num_trades"]
+
+    def test_reversed_signal_is_not_applied_positionally(self, price_df):
+        signal = _momentum_signal(price_df, 0.0)
+        result = backtest_grid(price_df, lambda df: signal.iloc[::-1], {})
+        expected = run_strategy(price_df, signal)
+        assert result.iloc[0]["total_return"] == expected["total_return"]
+
+    @pytest.mark.parametrize("wrap", [np.asarray, pd.array, pd.Index, iter, pd.Series])
+    def test_unlabelled_vectors_use_the_price_calendar(self, price_df, wrap):
+        signal = _momentum_signal(price_df, 0.0)
+        result = backtest_grid(price_df, lambda df: wrap(signal.to_numpy()), {})
+        expected = run_strategy(price_df, signal)
+        assert result.iloc[0]["total_return"] == expected["total_return"]
+
+    def test_signal_mapping_keeps_dates(self, price_df):
+        signal = _momentum_signal(price_df, 0.0)
+        result = backtest_grid(price_df, lambda df: signal.iloc[::-1].to_dict(), {})
+        expected = run_strategy(price_df, signal)
+        assert result.iloc[0]["total_return"] == expected["total_return"]
+
+    def test_a_custom_signal_can_reuse_its_array_between_calls(self, price_df):
+        scratch = np.empty(len(price_df))
+
+        def signal(df, value):
+            scratch.fill(value)
+            return scratch
+
+        result = backtest_grid(price_df, signal, {"value": [0.0, 1.0]})
+        assert result.set_index("value").loc[0.0, "num_trades"] == 0
+        assert result.set_index("value").loc[1.0, "num_trades"] == 1
+
+    def test_an_unlabelled_partial_calendar_is_refused(self, price_df):
+        with pytest.raises(ValidationError, match="values for"):
+            backtest_grid(price_df, lambda df: np.zeros(len(df) - 1), {})
+
+    def test_duplicate_signal_dates_are_refused(self, price_df):
+        signal = _momentum_signal(price_df, 0.0)
+        signal.index = signal.index[:-1].append(signal.index[:1])
+        with pytest.raises(ValidationError, match="signal_series"):
+            backtest_grid(price_df, lambda df: signal, {})
+
     def test_returns_one_row_per_combo(self, price_df):
         result = backtest_grid(
             price_df,

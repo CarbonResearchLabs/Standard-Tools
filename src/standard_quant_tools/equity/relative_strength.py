@@ -44,13 +44,14 @@ from typing import Any, Dict, Hashable, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
-from numpy.lib.stride_tricks import sliding_window_view
 
 from standard_quant_tools.equity.normalize import _row_ranks
 from standard_quant_tools.equity.price_factors import (
     _SURVIVORSHIP_WARNING,
+    _CompoundWindows,
     _few_names_warning,
     _needed,
+    _rolling_compound,
     _split_market,
     _validate_coverage,
     _validate_returns,
@@ -115,29 +116,6 @@ def _validate_groups(groups: Any) -> Optional[Dict[Hashable, str]]:
     return {k: str(v) for k, v in groups.items()}
 
 
-def _rolling_compound(values: np.ndarray, window: int, need: int) -> np.ndarray:
-    """prod(1 + r) - 1 over the `window` rows ending at each t, over the
-    present returns; NaN where fewer than `need` are present and before the
-    first full window.
-
-    The product runs over a no-copy sliding view of the rows, multiplying
-    them in time order, and the counts come from an integer running sum, so
-    every value is the one a loop over the windows would compute."""
-    present = np.isfinite(values)
-    growth = np.where(present, 1.0 + values, 1.0)
-    out = np.full(values.shape, np.nan)
-    n_windows = values.shape[0] - window + 1
-    if n_windows <= 0:
-        return out
-    running = np.zeros((values.shape[0] + 1, values.shape[1]), dtype=np.int64)
-    np.cumsum(present, axis=0, out=running[1:])
-    counts = running[window:] - running[:n_windows]
-    compounded = np.prod(sliding_window_view(growth, window, axis=0), axis=-1) - 1.0
-    compounded[counts < need] = np.nan
-    out[window - 1 :] = compounded
-    return out
-
-
 def _percentile(frame: pd.DataFrame) -> pd.DataFrame:
     values = frame.to_numpy(dtype=np.float64)
     present = ~np.isnan(values)
@@ -198,22 +176,24 @@ def relative_strength(
     if few:
         warnings.append(few)
 
-    r = scored.to_numpy(dtype=float)
-    m = market.to_numpy(dtype=float)[:, None]
+    stocks = _CompoundWindows(scored.to_numpy(dtype=float))
+    market_values = market.to_numpy(dtype=float)[:, None]
 
-    raw: Dict[int, pd.DataFrame] = {}
+    raw: Dict[int, pd.Series] = {}
     excess: Dict[int, pd.DataFrame] = {}
     for w in wins:
         need = _needed(cov, w)
-        stock = _rolling_compound(r, w, need)
-        bench = _rolling_compound(m, w, need)
-        raw[w] = pd.DataFrame(stock, index=scored.index, columns=scored.columns)
-        excess[w] = pd.DataFrame(
-            stock - bench, index=scored.index, columns=scored.columns
-        )
+        stock = stocks.compound(w, need)
+        # Group comparisons use only the final date's raw return.
+        raw[w] = pd.Series(stock[-1].copy(), index=scored.columns)
+        stock -= _rolling_compound(market_values, w, need)
+        excess[w] = pd.DataFrame(stock, index=scored.index, columns=scored.columns)
 
-    pct = [_percentile(excess[w]) for w in wins]
-    score = sum(pct[1:], pct[0]) / float(len(pct))
+    del stocks
+    score = _percentile(excess[wins[0]])
+    for w in wins[1:]:
+        score = score + _percentile(excess[w])
+    score = score / float(len(wins))
 
     # ---- the last date ---------------------------------------------------
     last = scored.index[-1]
@@ -247,7 +227,7 @@ def relative_strength(
 
     group_median: Dict[int, Dict[str, float]] = {w: {} for w in wins}
     for w in wins:
-        row = raw[w].loc[last]
+        row = raw[w]
         for g, names in members.items():
             values = row[names].dropna()
             if len(values) >= 2:
@@ -259,7 +239,7 @@ def relative_strength(
     last_excess = {
         w: dict(zip(scored.columns, excess[w].loc[last].to_numpy())) for w in wins
     }
-    last_raw = {w: dict(zip(scored.columns, raw[w].loc[last].to_numpy())) for w in wins}
+    last_raw = {w: dict(zip(scored.columns, raw[w].to_numpy())) for w in wins}
     order = sorted(
         scored.columns,
         key=lambda t: (

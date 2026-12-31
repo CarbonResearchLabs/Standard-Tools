@@ -252,33 +252,54 @@ def _rolling(
     return out
 
 
+class _CompoundWindows:
+    """Growth factors and coverage shared by all lookbacks on one panel.
+
+    Storing each date contiguously lets NumPy multiply across assets
+    while keeping the multiplications for each asset in chronological
+    order. Prefix products would lose precision and fail at total losses.
+    """
+
+    def __init__(self, values: np.ndarray):
+        self.growth = np.add(1.0, values, order="C")
+        present = np.isfinite(values)
+        self.counts: Optional[np.ndarray] = None
+        if not present.all():
+            self.growth[~present] = 1.0
+            self.counts = np.zeros(
+                (len(values) + 1,) + values.shape[1:], dtype=np.int64
+            )
+            np.cumsum(present, axis=0, out=self.counts[1:])
+
+    def compound(
+        self, window: int, need: int, take: Optional[int] = None
+    ) -> np.ndarray:
+        take = window if take is None else take
+        out = np.full(self.growth.shape, np.nan)
+        starts = len(out) - window + 1
+        if starts <= 0 or need > take:
+            return out
+        windows = sliding_window_view(self.growth, take, axis=0)[:starts]
+        result = out[window - 1 :]
+        if self.growth.dtype == result.dtype:
+            np.prod(windows, axis=-1, out=result)
+            result -= 1.0
+        else:
+            # Preserve the input precision through the subtraction.
+            result[:] = np.prod(windows, axis=-1) - 1.0
+        if self.counts is not None:
+            counts = self.counts[take : take + starts] - self.counts[:starts]
+            result[counts < need] = np.nan
+        return out
+
+
 def _rolling_compound(
     values: np.ndarray, window: int, need: int, take: Optional[int] = None
 ) -> np.ndarray:
-    """
-    `_rolling(values, window, lambda s: _compound(values[s][:take], need))`
-    without the loop over dates, to the same bits.
-
-    Each window's product runs over a no-copy sliding view of the growth
-    factors in row order, the order `_compound`'s product runs in, and the
-    present counts come from an integer running sum, which is exact.
-    """
-    take = window if take is None else take
-    out = np.full(values.shape, np.nan)
-    rows = values.shape[0]
-    if rows < window:
-        return out
-    present = np.isfinite(values)
-    growth = np.where(present, 1.0 + values, 1.0)
-    counts = np.concatenate(
-        [np.zeros((1,) + values.shape[1:], dtype=np.int64), np.cumsum(present, axis=0)]
-    )
-    starts = rows - window + 1
-    compounded = np.prod(sliding_window_view(growth, take, axis=0)[:starts], axis=-1)
-    compounded -= 1.0
-    compounded[counts[take : take + starts] - counts[:starts] < need] = np.nan
-    out[window - 1 :] = compounded
-    return out
+    """Compound the first `take` observations of each full window."""
+    if len(values) < window:
+        return np.full(values.shape, np.nan)
+    return _CompoundWindows(values).compound(window, need, take)
 
 
 def _few_names_warning(count: int) -> Optional[str]:

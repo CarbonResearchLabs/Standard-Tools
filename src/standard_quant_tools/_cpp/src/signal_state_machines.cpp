@@ -30,8 +30,9 @@ void donchian_state_machine_into(
     for (std::size_t i = 0; i < n; ++i) {
         const unsigned valid = static_cast<unsigned>(
             !(numerics::is_nan(entry_max[i]) | numerics::is_nan(exit_min[i])));
-        const unsigned enter = static_cast<unsigned>(close[i] >= entry_max[i]);
         const unsigned stay  = static_cast<unsigned>(!(close[i] <= exit_min[i]));
+        // At a flat channel's common boundary only the exit may fire.
+        const unsigned enter = static_cast<unsigned>(close[i] >= entry_max[i]) & stay;
         in_pos = (enter & valid) ^ (in_pos & ((enter ^ stay) | (valid ^ 1u)));
         out[i] = static_cast<double>(in_pos);
     }
@@ -60,8 +61,8 @@ void vwap_reversion_state_machine_into(
     unsigned in_pos = 0;
     for (std::size_t i = 0; i < n; ++i) {
         const unsigned valid = static_cast<unsigned>(!numerics::is_nan(vwap[i]));
-        const unsigned enter = static_cast<unsigned>(close[i] <= vwap[i] * (1.0 - entry_threshold));
         const unsigned stay  = static_cast<unsigned>(!(close[i] >= vwap[i]));
+        const unsigned enter = static_cast<unsigned>(close[i] <= vwap[i] * (1.0 - entry_threshold)) & stay;
         in_pos = (enter & valid) ^ (in_pos & ((enter ^ stay) | (valid ^ 1u)));
         out[i] = static_cast<double>(in_pos);
     }

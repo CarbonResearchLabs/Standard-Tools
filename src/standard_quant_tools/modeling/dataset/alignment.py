@@ -199,8 +199,14 @@ def _stack_columns(
     lengths: List[int] = []
     for entity in entities:
         frame = per_entity_features[entity]
+        # A new DataFrame loses axis names, hierarchical columns, shared
+        # attributes and label flags. Let concat reconcile that metadata.
         if (
-            not frame.columns.equals(columns)
+            isinstance(frame.columns, pd.MultiIndex)
+            or frame.columns.name is not None
+            or frame.attrs
+            or not frame.flags.allows_duplicate_labels
+            or not frame.columns.equals(columns)
             or list(frame.dtypes) != dtypes
             or frame.index.dtype != index_dtype
         ):

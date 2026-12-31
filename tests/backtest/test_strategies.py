@@ -118,19 +118,22 @@ class TestDonchianBreakout:
         assert signals.iloc[-1] == 0.0  # flat again after the crash
 
     def test_entry_period_uses_prior_bars_not_current_bar(self):
-        """A single-bar spike should NOT trigger entry on its own bar --
-        the entry channel must be computed from data BEFORE today (shift(1)),
-        not include today's own high."""
+        """A touch of both levels stays flat. Only the spike breaks out."""
         close = np.full(50, 100.0)
         close[30] = 500.0  # one-bar spike far above everything else
-        df = _ohlcv(close)
+        df = _ohlcv(close, spread=0.0)
         signals = _donchian_signals(df, entry_period=10, exit_period=5)
-        # The spike bar itself compares against the PRIOR 10-bar high (~100),
-        # so it does trigger entry -- but the very next bar (back to 100)
-        # must immediately exit, since 100 <= exit_min from the prior window
-        # which now includes the spike... the key invariant is just that
-        # this doesn't raise and produces a valid 0/1 series.
-        assert set(signals.dropna().unique()).issubset({0.0, 1.0})
+        expected = np.zeros(len(close))
+        expected[30] = 1.0
+        np.testing.assert_array_equal(signals.to_numpy(), expected)
+
+    def test_no_fees_on_flat_bars_in_a_grid(self):
+        df = _ohlcv(np.full(250, 100.0), spread=0.0)
+        grid = backtest_grid(
+            df, "donchian_breakout", {"entry_period": [10, 20], "exit_period": [5]}
+        )
+        assert (grid["num_trades"] == 0).all()
+        assert (grid["total_return"] == 0.0).all()
 
 
 class TestMomentumTimeseries:
@@ -184,6 +187,21 @@ class TestMomentumTimeseries:
 
 
 class TestVwapReversion:
+    def test_zero_threshold_requires_a_drop_below_vwap(self):
+        close = np.full(100, 100.0)
+        close[50] = 99.0
+        signals = _vwap_reversion_signals(_ohlcv(close), period=20, entry_threshold=0.0)
+        expected = np.zeros(len(close))
+        expected[50] = 1.0
+        np.testing.assert_array_equal(signals.to_numpy(), expected)
+
+        flat = _ohlcv(np.full(250, 100.0))
+        grid = backtest_grid(
+            flat, "vwap_reversion", {"period": [10, 20], "entry_threshold": [0.0]}
+        )
+        assert (grid["num_trades"] == 0).all()
+        assert (grid["total_return"] == 0.0).all()
+
     def test_output_shape_and_values(self):
         np.random.seed(4)
         close = 100 + np.cumsum(np.random.normal(0, 1, 200))
@@ -252,7 +270,8 @@ class TestNewStrategiesThroughEngine:
     the original 4 -- no special-casing needed anywhere in the engine."""
 
     @pytest.fixture(scope="class")
-    def trending_df(self):
+    @classmethod
+    def trending_df(cls):
         np.random.seed(8)
         n = 400
         returns = np.random.normal(0.0006, 0.012, n)
@@ -302,7 +321,8 @@ class TestScalesToLargeSeries:
     something fell back to a pure-Python per-bar loop)."""
 
     @pytest.fixture(scope="class")
-    def huge_df(self):
+    @classmethod
+    def huge_df(cls):
         # Minute-frequency, tick-scale index -- 500k business days would
         # overflow pandas' nanosecond datetime64 range (max ~year 2262).
         np.random.seed(9)

@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-31 — Faster panel analysis and backtests, corrected trade signals and scores
+
+- **Correlation.** On 338 symbols with different missing dates, native
+  Pearson correlation on a column-major panel took 49 ms on one thread,
+  down from 180 ms.
+  High and low pair summaries now select defined correlations when
+  other pairs are unavailable.
+- **Backtests.** Bollinger, Donchian and zero-threshold VWAP no longer
+  alternate between entry and exit at a common boundary. The grid honors
+  custom calendars and wrapped strategies, validates periods and fill
+  modes, and accepts numeric NumPy parameters. Single runs and grids
+  compute high-low midpoints without integer wraparound or sum overflow.
+  Reusing overnight returns cut a next-open SPY run with a trade log
+  from 2.89 to 1.93 ms.
+- **Equity and portfolios.** Rolling returns share growth factors.
+  Composites sort defined scores before taking the top names and handle
+  extreme finite weights without losing the available factors. The
+  position cap redistributes weight only on dates above the limit.
+- **Modeling.** Feature reports share ordering and ranking work. Panel
+  operations preserve nullable columns, Series labels, frame attributes
+  and duplicate-label protections.
+
+The [performance guide](Documentation/16_performance.md#december-31-results-against-3f74afd)
+details the Databento replay, timing method and Python fallback results.
+
 ## 2026-12-30 — Shared work removed across backtests, indicators, research, portfolios, modeling and the tool surface
 
 Profiling every runtime on the daily replay found work one call repeated.

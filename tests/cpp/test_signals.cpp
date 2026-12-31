@@ -89,6 +89,15 @@ static void test_donchian_nan_does_not_update_state() {
     CHECK(result[3] == 0.0);  // still in_pos=true carried from bar 1, exits now
 }
 
+static void test_donchian_flat_channel_requires_a_breakout() {
+    const double closes[] = {100.0, 100.0, 101.0, 100.0, 100.0};
+    const double upper[]  = {100.0, 100.0, 100.0, 101.0, 100.0};
+    const double lower[]  = {100.0, 100.0, 100.0, 100.0, 100.0};
+    const auto result = sqt::donchian_state_machine(closes, upper, lower, 5);
+    for (std::size_t i = 0; i < 5; ++i)
+        CHECK(result[i] == (i == 2 ? 1.0 : 0.0));
+}
+
 static void test_donchian_stays_flat_without_breakout() {
     std::vector<double> close     = {100.0, 100.2, 100.1};
     std::vector<double> entry_max = {101.0, 101.0, 101.0};
@@ -102,6 +111,14 @@ static void test_donchian_stays_flat_without_breakout() {
 
 
 // ── Tests: vwap_reversion_state_machine ─────────────────────────────────────────
+
+static void test_vwap_zero_threshold_requires_a_drop() {
+    const double close[] = {100.0, 100.0, 99.0, 100.0, 100.0};
+    const double vwap[]  = {100.0, 100.0, 100.0, 100.0, 100.0};
+    const auto result = sqt::vwap_reversion_state_machine(close, vwap, 0.0, 5);
+    for (std::size_t i = 0; i < 5; ++i)
+        CHECK(result[i] == (i == 2 ? 1.0 : 0.0));
+}
 
 static void test_vwap_empty_input() {
     auto result = sqt::vwap_reversion_state_machine(nullptr, nullptr, 0.02, 0);
@@ -195,8 +212,8 @@ static void test_machines_match_the_if_else_rules() {
         bool long_d = false, long_v = false;
         for (std::size_t i = 0; i < n; ++i) {
             if (!std::isnan(hi[i]) && !std::isnan(lo[i])) {
-                if (!long_d && close[i] >= hi[i]) long_d = true;
-                else if (long_d && close[i] <= lo[i]) long_d = false;
+                if (close[i] <= lo[i]) long_d = false;
+                else if (close[i] >= hi[i]) long_d = true;
             }
             if (!std::isnan(vwap[i])) {
                 if (!long_v && close[i] <= vwap[i] * (1.0 - 0.01)) long_v = true;
@@ -215,8 +232,10 @@ int main() {
     test_donchian_nan_warmup_outputs_zero();
     test_donchian_nan_does_not_update_state();
     test_donchian_stays_flat_without_breakout();
+    test_donchian_flat_channel_requires_a_breakout();
 
     test_vwap_empty_input();
+    test_vwap_zero_threshold_requires_a_drop();
     test_vwap_enters_long_on_drop_below_threshold();
     test_vwap_exits_on_recovery();
     test_vwap_nan_warmup_outputs_zero();

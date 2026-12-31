@@ -187,3 +187,34 @@ class TestCorrelationMatrixIsPandasBitForBit:
             frame.corr().to_numpy(),
             equal_nan=True,
         )
+
+    def test_undefined_pairs_do_not_hide_the_defined_extremes(self):
+        x = np.arange(10, dtype=float)
+        frame = pd.DataFrame({"flat": 0.0, "a": x, "b": -x, "c": -x, "d": x})
+        result = pairwise_correlation_summary(frame)
+        assert np.isnan(result["avg_pairwise_correlation"])
+        assert result["highest_correlated_pair"] == dict(a="a", b="d", correlation=1.0)
+        assert result["lowest_correlated_pair"] == dict(a="a", b="b", correlation=-1.0)
+
+    def test_all_pairs_undefined_preserves_the_first_pair_and_null_value(self):
+        frame = pd.DataFrame(np.zeros((10, 3)), columns=["x", "y", "z"])
+        result = pairwise_correlation_summary(frame)
+        for key in ("highest_correlated_pair", "lowest_correlated_pair"):
+            pair = result[key]
+            assert (pair["a"], pair["b"]) == ("x", "y")
+            assert np.isnan(pair["correlation"])
+
+    @pytest.mark.parametrize("width", [2, 3, 23, 331])
+    def test_pair_positions_and_mean_match_the_upper_triangle(self, width):
+        frame = pd.DataFrame(np.random.default_rng(width).normal(size=(49, width)))
+        result = pairwise_correlation_summary(frame)
+        rows, cols = np.triu_indices(width, k=1)
+        values = result["correlation_matrix"].to_numpy()[rows, cols]
+        assert result["avg_pairwise_correlation"] == values.mean()
+        for key, pos in [
+            ("highest_correlated_pair", values.argmax()),
+            ("lowest_correlated_pair", values.argmin()),
+        ]:
+            assert result[key] == dict(
+                a=rows[pos], b=cols[pos], correlation=values[pos]
+            )

@@ -233,6 +233,22 @@ class TestGrouping:
 
 
 class TestRaggedUniverse:
+    @pytest.mark.parametrize("dtype", ["float64", "Float64", "Float32"])
+    def test_derived_features_keep_each_series_dtype_and_labels(self, dtype):
+        frames = {symbol: make_ohlcv(symbol, 70) for symbol in ("A", "B", "Close")}
+        for symbol, frame in frames.items():
+            frame.index = frame.index.rename(symbol)
+        frames["A"]["Close"] = frames["A"]["Close"].astype(dtype)
+        requests = _resolved(["risk.atr_pct", "risk.bollinger_pct_b"])
+        reference = _reference_compute_panel_features(*requests, frames)
+        actual = compute_panel_features(*requests, frames)
+        assert reference and _served(actual) == _served(reference)
+        for feature, by_symbol in reference.items():
+            for symbol, expected in by_symbol.items():
+                pd.testing.assert_series_equal(
+                    actual[feature][symbol], expected, check_exact=True
+                )
+
     def test_shared_indices_are_served_and_the_rest_left_to_the_loop(self):
         """Planted: six aligned names and two late listings on one date are
         served; the lone late listing and the delisting are not."""

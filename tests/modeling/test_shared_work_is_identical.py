@@ -116,6 +116,36 @@ def test_entities_that_differ_in_dtype_take_the_per_entity_path(monkeypatch):
     assert_frame_equal(fast, alignment._stack(features, targets, ends, None, None))
 
 
+def test_stacking_retains_column_name(monkeypatch):
+    features, targets, ends = _entity_frames(np.random.default_rng(8), 2, 20)
+    for frame in features.values():
+        frame.columns.name = "signal"
+    fast, slow = _stack_both_ways(monkeypatch, features, targets, ends)
+    assert_frame_equal(fast, slow, check_exact=True)
+
+
+def test_stacking_retains_shared_frame_attributes(monkeypatch):
+    features, targets, ends = _entity_frames(np.random.default_rng(8), 2, 20)
+    for frame in features.values():
+        frame.attrs["feed"] = "test"
+    fast, slow = _stack_both_ways(monkeypatch, features, targets, ends)
+    assert fast.attrs == slow.attrs == {"feed": "test"}
+
+
+def test_stacking_retains_duplicate_label_protection(monkeypatch):
+    features, targets, ends = _entity_frames(np.random.default_rng(8), 2, 20)
+    features["E01"].flags.allows_duplicate_labels = False
+    fast, slow = _stack_both_ways(monkeypatch, features, targets, ends)
+    assert_frame_equal(fast, slow, check_exact=True)
+
+
+def test_column_stack_does_not_flatten_a_multiindex():
+    features, _, _ = _entity_frames(np.random.default_rng(8), 2, 20)
+    for frame in features.values():
+        frame.columns = pd.MultiIndex.from_product([["group"], frame.columns])
+    assert alignment._stack_columns(features, []) is None
+
+
 def test_entity_output_with_a_label_the_entity_lacks_is_still_refused():
     index = pd.bdate_range("2022-01-03", periods=5)
     ohlcv = pd.DataFrame({"Close": np.arange(5.0)}, index=index)
@@ -209,6 +239,42 @@ def _awkward_panel(rng, n_dates, n_entities, *, wide_date=False):
             "target": target,
         }
     )
+
+
+@pytest.mark.parametrize("dtype", ["float64", "Float64"])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_distribution_keeps_original_lag_pairs_and_sorted_turnover(
+    monkeypatch, dtype, fallback
+):
+    from standard_quant_tools.modeling.features import transforms
+
+    if fallback:
+        monkeypatch.setattr(transforms, "HAS_CPP", False)
+        monkeypatch.setattr(feature_report, "_nancorr", None)
+    rng = np.random.default_rng(24)
+    panel = _awkward_panel(rng, 61, 19)
+    panel["x"] = panel["x"].replace([np.inf, -np.inf], np.nan).astype(dtype)
+    panel["y"] = rng.normal(size=len(panel))
+    panel.loc[panel.index[::11], "date"] = pd.NaT
+    panel.loc[panel.index[::17], "entity"] = None
+    panel.loc[panel.index[::7], "y"] = np.nan
+    panel.index = np.arange(len(panel)) // 2
+    result = feature_report.feature_distribution_stats(panel, ["x", "y"])
+    for name in ("x", "y"):
+        grouped = panel.groupby("entity", sort=False)[name]
+        autocorr = grouped.apply(lambda s: s.autocorr(lag=1)).mean()
+        assert result[name]["autocorrelation"] == autocorr
+
+        frame = panel[["entity", "date", name]].dropna()
+        dates = frame["date"].to_numpy()
+        counts = transforms.cross_sectional_counts(frame[[name]], dates)[name]
+        ranks = transforms.rank_within_date(frame[[name]], dates)[name]
+        normalized = ((ranks - 1) / (counts - 1)).where(counts > 1)
+        ordered = (
+            frame.assign(_rank=normalized).dropna().sort_values(["entity", "date"])
+        )
+        delta = ordered.groupby("entity", sort=False)["_rank"].diff().abs()
+        assert result[name]["turnover"] == delta.mean()
 
 
 @pytest.mark.parametrize("seed", range(6))

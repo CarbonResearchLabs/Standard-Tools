@@ -58,6 +58,15 @@ SQT_NOINLINE void high_lanes_avx2(const double* growth, std::size_t window, doub
 SQT_NOINLINE void correlation_tile_avx2(const double* d, const double* e, std::size_t rows,
                                         double* c);
 
+// Pair x with four adjacent columns y..y+3. Each lane skips just its
+// own non-finite rows, using the same strides as pearson_correlation_into.
+struct CorrelationQuad {
+    double xy[4], xx[4], yy[4], count[4];
+};
+SQT_NOINLINE void correlation_gapped_avx2(const double* x, const double* y,
+                                          std::size_t rows, std::ptrdiff_t row_stride,
+                                          std::ptrdiff_t col_stride, CorrelationQuad& out);
+
 // Four of qr::lstsq_nested_rss's factorizations at once, lane l being the
 // design of one series: A is k columns of T rows, A[4 * (c * T + i) + l],
 // b the responses, b[4 * i + l], and v room for two reflectors, 8 * T. Each

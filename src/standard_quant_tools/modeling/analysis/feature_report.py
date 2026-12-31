@@ -51,13 +51,17 @@ from standard_quant_tools.modeling.validation.metrics import (
     check_ic_method,
 )
 
-from ..features.transforms import (
-    cross_sectional_counts,
-    rank_within_date,
-)
+from ..features.transforms import _ranks_and_counts
 from ..specs import _parse_date
 from ..validation import metrics as _metrics
 from ..validation.metrics import cross_sectional_ic, summarize_cross_sectional_ic
+
+try:
+    # Series.corr's own reduction. pandas changed the Pearson arithmetic
+    # between releases, so replacing it with np.corrcoef can move the result.
+    from pandas.core.nanops import nancorr as _nancorr
+except ImportError:  # pragma: no cover - private helper absent
+    _nancorr = None
 
 logger = logging.getLogger(__name__)
 
@@ -235,6 +239,7 @@ def feature_distribution_stats(
     out: Dict[str, Dict[str, float]] = {}
     n_rows = len(panel)
     grouped = panel.groupby("entity", sort=False)
+    turnover = None
 
     for feature in feature_ids:
         column = panel[feature]
@@ -270,7 +275,24 @@ def feature_distribution_stats(
         # terms, and one entity's 12,000 dates took other last bits at two
         # threads than at one.
         with single_threaded_blas():
-            autocorr = grouped[feature].apply(lambda s: s.autocorr(lag=1))
+            if (
+                _nancorr is not None
+                and column.dtype == np.dtype("float64")
+                and not isinstance(panel["entity"].dtype, pd.CategoricalDtype)
+            ):
+                # groupby.indices preserves the entity and observation order.
+                # Slice the original adjacent pairs *before* removing missing
+                # values, just as s.corr(s.shift(1)) does for each group.
+                array = column.to_numpy()
+                correlations = []
+                for rows in grouped.indices.values():
+                    group = array[rows]
+                    correlations.append(_nancorr(group[1:], group[:-1]))
+                autocorr = pd.Series(correlations, dtype=float)
+            else:
+                autocorr = grouped[feature].apply(lambda s: s.autocorr(lag=1))
+        if turnover is None:
+            turnover = _RankTurnover(panel)
         out[feature] = {
             "coverage": _safe(n_present / n_rows) if n_rows else 0.0,
             "n_missing": float(n_rows - n_present),
@@ -280,40 +302,46 @@ def feature_distribution_stats(
             "kurtosis": _safe(values.kurt()),
             "outlier_rate": _safe(outlier_rate),
             "autocorrelation": _safe(autocorr.mean()),
-            "turnover": _safe(_rank_turnover(panel, feature)),
+            "turnover": _safe(turnover(column)),
         }
     return out
 
 
-def _rank_turnover(panel: pd.DataFrame, feature: str) -> float:
-    """
-    Mean absolute change in within-date rank, on a 0-1 scale.
+class _RankTurnover:
+    """Mean absolute change in normalized rank, ordered once per panel.
 
-    Ranks are normalized to [0, 1] inside each date first, so the number does
-    not depend on how many entities happen to be present that day — otherwise
-    a universe that grows over time would look like it turned over more.
+    Sorting the keys once and taking the rows carrying a rank produces
+    the same entity/date order as dropping missing ranks before each sort.
+    Average ranks within a date are independent of that row order.
     """
-    frame = panel[["date", "entity", feature]].dropna()
-    if frame.empty:
-        return float("nan")
-    # Through the shared per-date ranking, which the ensemble combiner and
-    # the cross-sectional rank target also use. Ranking within a date was
-    # written three times in this package before there was one of it.
-    column = frame[[feature]]
-    dates = frame["date"].to_numpy()
-    counts = cross_sectional_counts(column, dates)[feature]
-    if (counts <= 1).all():
-        return float("nan")
-    ranks = rank_within_date(column, dates)[feature]
-    # (rank - 1) / (n - 1) maps to [0, 1]; a single-entity date has no
-    # ordering to change and drops out.
-    normalized = ((ranks - 1.0) / (counts - 1.0)).where(counts > 1)
-    frame = frame.assign(_rank=normalized).dropna(subset=["_rank"])
-    if frame.empty:
-        return float("nan")
-    frame = frame.sort_values(["entity", "date"])
-    delta = frame.groupby("entity", sort=False)["_rank"].diff().abs()
-    return float(delta.mean()) if delta.notna().any() else float("nan")
+
+    def __init__(self, panel: pd.DataFrame) -> None:
+        keys = panel[["entity", "date"]].reset_index(drop=True).dropna()
+        keys = keys.sort_values(["entity", "date"])
+        self.rows = keys.index.to_numpy()
+        self.entity = pd.factorize(keys["entity"])[0]
+        self.dates = keys["date"].to_numpy()
+
+    def __call__(self, column: pd.Series) -> float:
+        if not self.rows.size:
+            return float("nan")
+        values = column.iloc[self.rows]
+        dates, entity = self.dates, self.entity
+        # Some object columns only convert to float after dropping pd.NA.
+        if values.dtype == object:
+            present = values.notna().to_numpy()
+            values, dates, entity = values[present], dates[present], entity[present]
+        ranks, counts = _ranks_and_counts(values.to_frame(), dates)
+        rank, count = ranks.iloc[:, 0], counts.iloc[:, 0]
+        # A missing observation or a date with only one name contributes no
+        # rank. Bridge the gap to the preceding usable rank for that entity.
+        valid = ((count > 1) & rank.notna()).to_numpy()
+        if not valid.any():
+            return float("nan")
+        normalized = (rank[valid] - 1.0) / (count[valid] - 1.0)
+        # Retain pandas' reduction for extension dtypes such as Float64.
+        delta = normalized.groupby(entity[valid], sort=False).diff().abs()
+        return float(delta.mean()) if delta.notna().any() else float("nan")
 
 
 # ── Predictive ────────────────────────────────────────────────────────────
@@ -1112,19 +1140,38 @@ def lead_lag_ic_curve(
     and a uniformly shifted feature is just a different feature. It is a
     SCREEN, not a proof: it tells an agent where to look.
     """
+    return _lead_lag_curves(panel, [feature], max_shift, method)[feature]
+
+
+def _lead_lag_curves(
+    panel: pd.DataFrame, features: Sequence[str], max_shift: int, method: str
+) -> Dict[str, Dict[str, Any]]:
+    """Share the sorted keys, date codes and target across a report's curves."""
     check_ic_method(method, what="lead_lag_ic_curve")
     if max_shift < 1:
         raise ValidationError(f"max_shift must be >= 1, got {max_shift}")
 
-    frame = panel[["date", "entity", feature, "target"]].sort_values(["entity", "date"])
-    values = frame[feature].to_numpy(dtype=float)
+    frame = panel[["date", "entity", "target"]].reset_index(drop=True)
+    frame = frame.sort_values(["entity", "date"])
+    rows = frame.index.to_numpy()
     mean_ic = _MeanIC(frame["target"].to_numpy(dtype=float), frame["date"], method)
+    entity = pd.factorize(frame["entity"])[0]
+    return {
+        feature: _shift_curve(
+            panel[feature].to_numpy(dtype=float)[rows], entity, mean_ic, max_shift
+        )
+        for feature in features
+    }
+
+
+def _shift_curve(
+    values: np.ndarray, entity: np.ndarray, mean_ic: "_MeanIC", max_shift: int
+) -> Dict[str, Any]:
     # Each entity's rows are contiguous in `frame`, so shifting within an
     # entity is the whole column moved `shift` rows, kept only where the
     # row it came from belongs to the same entity. A row with no entity
     # belongs to none and is NaN once shifted; unshifted, every row keeps
     # its value.
-    entity = pd.factorize(frame["entity"])[0]
     n_rows = len(values)
 
     curve: Dict[int, float] = {}
@@ -1307,10 +1354,7 @@ def build_feature_report(
     )
 
     if include_leakage:
-        leakage = {
-            feature: lead_lag_ic_curve(panel, feature, max_shift=leakage_max_shift)
-            for feature in feature_ids
-        }
+        leakage = _lead_lag_curves(panel, feature_ids, leakage_max_shift, "spearman")
         report["leakage"] = leakage
         report["leakage_flagged"] = sorted(
             f for f, v in leakage.items() if v["flagged"]

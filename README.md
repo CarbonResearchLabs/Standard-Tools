@@ -64,7 +64,7 @@ The runtimes and the references between them are in [Documentation/19_runtimes.m
 | `meta` | 25 | 25 KB | what does this library hold, and what did this session do |
 | `feature_lab` | 11 | 51 KB | what each feature measures and predicts, before fitting |
 
-- **Tested in nine layers, and the layers earn their place** — correctness against PLANTED answers rather than recorded outputs (second-order greeks against central finite differences, put-call parity against the model's own prices, risk parity against its closed form); whole-surface invariants that catch a tool registered halfway; schema-synthesized adversarial fuzzing that found six real bugs on its first run; metamorphic relations that catch a function which is *consistently* wrong; determinism checks that catch a `seed` being silently ignored; a second oracle for every C++ kernel, because a parity test cannot catch two backends agreeing on the wrong answer and one of them did not; generated documentation that cannot go stale; a whole-suite run with the compiled extension switched off, because a fallback that only exists behind a monkeypatch is not covered and is easily mistaken for dead code; and mutation testing, because a passing suite proves the tests RUN and not that they would notice. 20,789 Python tests across nine layers. The mutation suite caught all 21 planted defects. See [Documentation/25_testing.md](Documentation/25_testing.md).
+- **Tested in nine layers, and the layers earn their place** — correctness against PLANTED answers rather than recorded outputs (second-order greeks against central finite differences, put-call parity against the model's own prices, risk parity against its closed form); whole-surface invariants that catch a tool registered halfway; schema-synthesized adversarial fuzzing that found six real bugs on its first run; metamorphic relations that catch a function which is *consistently* wrong; determinism checks that catch a `seed` being silently ignored; a second oracle for every C++ kernel, because a parity test cannot catch two backends agreeing on the wrong answer and one of them did not; generated documentation that cannot go stale; a whole-suite run with the compiled extension switched off, because a fallback that only exists behind a monkeypatch is not covered and is easily mistaken for dead code; and mutation testing, because a passing suite proves the tests RUN and not that they would notice. 21,264 Python tests across nine layers. The mutation suite caught all 21 planted defects. See [Documentation/25_testing.md](Documentation/25_testing.md).
 - **Point-in-time by declaration, not by hope** — a source says what it can tell you about *when* its facts became knowable, and `describe_temporal_contract` answers that before anything is fetched. A quarterly filing describes 30 September and is published on 25 October; joining it on the quarter end is three weeks of hindsight per row, and the contract refuses rather than degrading silently.
 - **Comprehensive coverage** — 14 indicators, 14 risk/return metrics + 5 backtest diagnostics, 16 analysis functions plus Black-Scholes-Merton pricing/Greeks/implied volatility, portfolio analysis and optimization (Markowitz mean-variance, risk parity, Black-Litterman), a stock screener, 8 backtest strategies with parameter grid search, a shared-cash portfolio simulation engine with pluggable cost and constraint models, a pairs backtest, and walk-forward/robustness diagnostics. Grid search and the signal-panel backtester also accept your own signal-generating callable or matrix, not just the built-in strategies. See the [module map](#-module-map).
 - **Robust infrastructure** — retry with exponential backoff, TTL + Parquet caching, a custom exception hierarchy, the `@validate_series` decorator, a hash-chained decision-record audit trail with the `sqt` CLI, and graceful degradation when C++/scipy/numba are absent.
@@ -150,13 +150,14 @@ editable install keeps after the code moves on — is refused at import with a
 warning naming the file and the command that rebuilds it, so it cannot answer
 with old kernels.
 
-On 939 daily bars for 331 symbols, the December update cut median time for a
-21-day factor report from **112 to 59 ms**. A 250-combination MACD backtest on
-one symbol fell from **169 to 25 ms**. Pearson correlation with a shared
-missing first row fell from **146 to 5.7 ms**. Dense panels and irregular gaps
-showed no clear change. These measurements compare two builds with the
-extension enabled. The [performance guide](Documentation/16_performance.md)
-also covers the Python fallback and the cost of individual kernels.
+On 945 daily bars for 338 symbols with different missing dates, the latest
+native Pearson update reduced single-threaded time on a column-major
+panel from **180 to 49 ms**. A four-feature report fell from **1,862 to
+1,430 ms** and a next-open SPY backtest with a trade log from **2.89 to
+1.93 ms**. These comparisons
+use `3f74afd` as the baseline with the extension enabled. The
+[performance guide](Documentation/16_performance.md#december-31-results-against-3f74afd)
+also covers the Python fallback, coverage filters and earlier benchmarks.
 
 | Where | What is there |
 |---|---|
@@ -246,17 +247,17 @@ python tests/bench/bench_universe.py                    # 2,000-ticker shapes
 pytest tests/ -m "not integration" --cov=src/standard_quant_tools
 ```
 
-**20,789 Python tests collected** on Windows with Python 3.12 and the native
-extension. The standard selection above covers 18,866 tests. Across the
-December run and the final portfolio regression check, **18,798 passed and
-68 skipped**. The other 1,923 carry integration, slow or benchmark markers.
+**21,264 Python tests collected** on Windows with Python 3.12 and the native
+extension. Across the December 31 runs, **19,273 distinct cases passed
+and 68 were skipped** in the standard selection. The remaining 1,923
+carry integration, slow or benchmark markers.
 Set `SQT_EXPECT_NATIVE=1` to require the extension. To exercise the Python
 fallback, start a fresh process with `SQT_DISABLE_NATIVE=1`. See the
 [testing guide](Documentation/25_testing.md) for the scope of each run.
 
 `tests/` mirrors `src/standard_quant_tools/` — one directory per package (`agent/`, `allocation/`, `analysis/`, `audit/`, `backtest/`, `backtesting/`, `data/`, `delta_one/`, `equity/`, `finance/`, `indicators/`, `mcp/`, `metrics/`, `modeling/`, `portfolio/`, `screener/`), plus `core/` for cross-cutting suites, `surface/` for the whole-surface layers (invariants, adversarial fuzzing, metamorphic relations, determinism), `docs/` for the generated-documentation checks, `bench/` for the performance harnesses, `cpp/` for the C++ gtest sources CMake compiles, and `cpp_bindings/` for the Python-side backend-parity tests. Run one group with `pytest tests/backtest`.
 
-**20 C++ test executables** run via `ctest` (Hurst and its portable four-lane path, panel statistics, the OpenMP policy, indicators, cointegration, backtest, Monte Carlo, the GARCH recursion and the GARCH fit, signal state machines, rolling regression, options, CUSUM, Pearson correlation, order events, regime EM, the reality check's bootstrap, the rolling price factors, plus a randomized-input cointegration fuzz harness) — **128,482** assertion-level checks between them, 50,663 of which come from the fuzz harness alone.
+**20 C++ test executables** run via `ctest` (Hurst and its portable four-lane path, panel statistics, the OpenMP policy, indicators, cointegration, backtest, Monte Carlo, the GARCH recursion and the GARCH fit, signal state machines, rolling regression, options, CUSUM, Pearson correlation, order events, regime EM, the reality check's bootstrap, the rolling price factors, plus a randomized-input cointegration fuzz harness) — **128,512** assertion-level checks between them, 50,663 of which come from the fuzz harness alone.
 
 Note what the fuzz harness does *not* generate: non-finite inputs. Every shape it builds is
 finite, which is why a NaN-handling defect once survived it alongside every other suite. The

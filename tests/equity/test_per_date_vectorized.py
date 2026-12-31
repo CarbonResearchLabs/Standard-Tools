@@ -312,6 +312,72 @@ def test_combine_scores_rank_is_unchanged(native):
         )
 
 
+def test_composite_shares_only_ranks_with_matching_coverage(native):
+    rng = np.random.default_rng(321)
+    panels = {}
+    for i in range(7):
+        values = rng.integers(0, 6, (25, 19)).astype(float)
+        if i < 3:
+            values[:i] = np.nan
+        elif i < 6:
+            values[::2, :5] = np.nan
+        else:
+            values[:, 1::3] = np.nan
+        values[10] = 0.1
+        panels[str(i)] = pd.DataFrame(values, index=pd.bdate_range("2022", periods=25))
+    result = combine_scores(panels, {k: 1.0 for k in panels})
+    for pair, value in result["factor_correlations"].items():
+        left, right = pair.split("|")
+        assert value == composite._spearman_mean(
+            panels[left].to_numpy(), panels[right].to_numpy()
+        )
+
+
+@pytest.mark.parametrize("missing", ["require_all", "renormalize"])
+def test_composite_normalizes_finite_weights_even_when_their_sum_overflows(missing):
+    panel = pd.DataFrame([[1.0, 2.0, 3.0]], index=pd.date_range("2024", periods=1))
+    panels = {"a": panel, "b": -panel}
+    result = combine_scores(
+        panels, {"a": 1e308, "b": -1e308}, standardize="none", missing=missing
+    )
+    assert result["weights"] == {"a": 0.5, "b": -0.5}
+    pd.testing.assert_frame_equal(result["composite"], panel)
+    assert result["breakdown"]["rows"][0]["contributions"] == {"a": 1.5, "b": 1.5}
+
+
+@pytest.mark.parametrize("large", [1.0, 1e308])
+def test_renormalization_recovers_tiny_weights_when_the_large_one_is_absent(large):
+    idx = pd.date_range("2024", periods=1)
+    panels = {
+        "a": pd.DataFrame([[3.0, 6.0, np.nan, 1.0]], index=idx),
+        "b": pd.DataFrame([[-3.0, np.nan, np.nan, 2.0]], index=idx),
+        "large": pd.DataFrame([[np.nan, np.nan, np.nan, 5.0]], index=idx),
+        "zero": pd.DataFrame([[0.0, 0.0, 2.0, 1.0]], index=idx),
+    }
+    weights = {"a": 1e-310, "b": -2e-310, "large": large, "zero": 0.0}
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        result = combine_scores(
+            panels, weights, standardize="none", missing="renormalize"
+        )
+    np.testing.assert_array_equal(
+        result["composite"].to_numpy(), [[3.0, 6.0, np.nan, 5.0]]
+    )
+    rows = result["breakdown"]["rows"]
+    assert [row["ticker"] for row in rows] == ["1", "3", "0"]
+    assert rows[-1]["contributions"] == {"a": 1.0, "b": 2.0, "large": None, "zero": 0.0}
+    assert rows[0]["contributions"] == {"a": 6.0, "b": None, "large": None, "zero": 0.0}
+
+
+def test_composite_sorts_the_scored_names_before_selecting_the_top_rows():
+    panel = pd.DataFrame(
+        [[1.0, np.nan, 3.0, 3.0]],
+        columns=list("ABDC"),
+        index=pd.bdate_range("2022", periods=1),
+    )
+    result = combine_scores({"x": panel}, {"x": 1}, standardize="none", top_n=2)
+    assert [r["ticker"] for r in result["breakdown"]["rows"]] == ["C", "D"]
+
+
 # --------------------------------------------------------------------------
 # normalize_scores' per-date steps
 # --------------------------------------------------------------------------
@@ -522,6 +588,34 @@ def test_rolling_compound_matches_the_window_loop(window, need):
 def test_rolling_compound_of_a_window_longer_than_the_history_is_nan():
     values = np.zeros((4, 2))
     assert np.isnan(rs._rolling_compound(values, 5, 1)).all()
+
+
+def test_single_precision_compounds_round_before_storing_the_result():
+    values = np.random.default_rng(641).normal(0, 0.02, (30, 7)).astype(np.float32)
+    np.testing.assert_array_equal(
+        rs._rolling_compound(values, 12, 7), ref_rolling_compound(values, 12, 7)
+    )
+
+
+@pytest.mark.parametrize("layout", ["C", "F", "strided"])
+@pytest.mark.parametrize("gaps", [False, True])
+def test_shared_compounds_keep_order_and_recover_from_total_losses(layout, gaps):
+    values = np.random.default_rng(78).normal(0.0, 0.03, (300, 42))
+    if gaps:
+        values[::7, 1::2] = np.nan
+    values[35, :] = -1.0
+    if layout == "strided":
+        values = values[:, ::-2]
+    else:
+        values = np.array(values, order=layout)
+    values.flags.writeable = False
+    prepared = rs._CompoundWindows(values)
+    for width, take, need in ((63, 63, 58), (252, 231, 190), (21, 21, 10)):
+        reference = ref_rolling_compound(values, take, need)
+        expected = np.full(values.shape, np.nan)
+        expected[width - 1 :] = reference[take - 1 : len(values) - width + take]
+        result = prepared.compound(width, need, take)
+        assert result.tobytes() == expected.tobytes()
 
 
 def ref_percentile(frame):

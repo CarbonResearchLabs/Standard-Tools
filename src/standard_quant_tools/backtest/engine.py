@@ -1,6 +1,7 @@
 import logging
 import os
 import time
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 from itertools import product
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -26,8 +27,10 @@ from standard_quant_tools.backtest.screens import (  # noqa: F401
 )
 from standard_quant_tools.backtest.strategies import (
     _BUILTIN_GRID_ROWS,
+    _BUILTIN_STRATEGIES,
     STRATEGY_REGISTRY,
 )
+from standard_quant_tools.backtest.strategy_params import resolve_strategy_params
 from standard_quant_tools.data.adjustment import return_basis_of, split_adjusted_of
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.indicators.trend import sma
@@ -49,7 +52,12 @@ from standard_quant_tools.numeric_contract import (
 )
 from standard_quant_tools.validation import require_finite_array
 
-_VALID_FILL_PRICES = ("close", "next_open", "hl2_exploratory")
+_FILL_COLUMNS = {
+    "close": ("Close",),
+    "next_open": ("Close", "Open"),
+    "hl2_exploratory": ("Close", "High", "Low"),
+}
+_VALID_FILL_PRICES = tuple(_FILL_COLUMNS)
 
 # Column order for _cpp_core.batch_run_strategy's flat (num_tests, 11) array
 # return -- MUST stay in sync with bindings.cpp's batch_run_strategy binding,
@@ -128,6 +136,31 @@ def _require_positive_prices(
     require_positive_price_series(series, name, where, allow_nan=False)
 
 
+def _require_fill_columns(price_data: pd.DataFrame, fill_price: str) -> None:
+    missing_cols = [c for c in _FILL_COLUMNS[fill_price] if c not in price_data.columns]
+    if missing_cols:
+        raise ValidationError(
+            f"price_data is missing column(s) {missing_cols} required for "
+            f"fill_price={fill_price!r}"
+        )
+
+
+def _hl2_prices(high: pd.Series, low: pd.Series) -> np.ndarray:
+    """Midpoints of aligned, validated price columns for single and grid fills."""
+    # Promote before adding: even 200 + 198 wraps in a uint8 column.
+    hi = high.to_numpy(dtype=np.float64)
+    lo = low.to_numpy(dtype=np.float64)
+    with np.errstate(over="ignore"):
+        midpoint = hi + lo
+    midpoint *= 0.5
+    # The sum can overflow float64 even though the midpoint is finite.
+    # Halve first only on those bars to preserve ordinary and subnormal sums.
+    overflow = np.isinf(midpoint)
+    if overflow.any():
+        midpoint[overflow] = hi[overflow] * 0.5 + lo[overflow] * 0.5
+    return midpoint
+
+
 def _lagged(values: np.ndarray) -> np.ndarray:
     """`Series.shift(1).fillna(0.0)` on a float array: 0.0, then values[:-1]."""
     out = np.empty(values.shape, dtype=np.float64)
@@ -142,6 +175,14 @@ def _simple_returns(values: np.ndarray) -> np.ndarray:
     values[:-1] - 1, the same two IEEE operations in the same order."""
     with np.errstate(divide="ignore", invalid="ignore"):
         return values[1:] / values[:-1] - 1.0
+
+
+def _overnight_growth(
+    close_prices: pd.Series, executed: pd.Series, fill_prices: pd.Series
+) -> pd.Series:
+    prev_close = close_prices.shift(1)
+    overnight_leg = ((fill_prices - prev_close) / prev_close).fillna(0.0)
+    return 1.0 + executed.shift(1).fillna(0.0) * overnight_leg
 
 
 def _strategy_bar_returns(
@@ -173,11 +214,8 @@ def _strategy_bar_returns(
     pos_diff = executed.diff().fillna(executed.iloc[0])
     transaction_costs = pos_diff.abs() * cost_per_unit
     if fill_prices is not None:
-        prev_close = close_prices.shift(1)
-        overnight_leg = ((fill_prices - prev_close) / prev_close).fillna(0.0)
+        held_leg = _overnight_growth(close_prices, executed, fill_prices)
         intraday_leg = (close_prices - fill_prices) / fill_prices
-        executed_prev = executed.shift(1).fillna(0.0)
-        held_leg = 1.0 + executed_prev * overnight_leg
         gross_returns = held_leg * (1.0 + executed * intraday_leg) - 1.0
     else:
         returns = close_prices.pct_change(fill_method=None).fillna(0.0)
@@ -194,6 +232,8 @@ def _build_trade_log(
     *,
     two_leg: bool = False,
     equity_curve: Optional[pd.Series] = None,
+    held_leg: Optional[pd.Series] = None,
+    returns_only: bool = False,
 ) -> pd.DataFrame:
     """
     Build a per-trade log from the same events, legs and costs the equity
@@ -309,12 +349,13 @@ def _build_trade_log(
     positions = executed.to_numpy(dtype=np.float64)
     refs = _aligned(ref_prices)
     closes = _aligned(close_prices)
-    fills = ref_prices if two_leg else None
-    strategy_returns, held_leg, _, _ = _strategy_bar_returns(
-        close_prices.reindex(index), executed, cost_per_unit, fills
-    )
-    held = held_leg.to_numpy(dtype=np.float64)
     if equity_curve is None:
+        strategy_returns, held_leg, _, _ = _strategy_bar_returns(
+            close_prices.reindex(index),
+            executed,
+            cost_per_unit,
+            ref_prices if two_leg else None,
+        )
         # run_strategy's own Python curve, from 1.0: the same floor at zero
         # for a bar that loses everything.
         equity = (1.0 + strategy_returns).clip(lower=0.0).cumprod().to_numpy()
@@ -325,7 +366,12 @@ def _build_trade_log(
         # 0), so the curve's first value is the equity every lot starts from.
         initial = float(equity[0])
 
+    # Only a flip splits a bar between two lots. The Python path has
+    # already computed its held leg. The native path needs no extra bar
+    # arithmetic for close fills, or for runs without a flip.
+    held = None if held_leg is None else _aligned(held_leg)
     records: List[Dict[str, Any]] = []
+    returns: List[float] = []
     # The open lot: None when flat. Mirrors backtest.cpp's PositionState,
     # plus the reporting fields (entry_date / peak_size / cost_basis) the
     # C++ side has no need for because it only accumulates scalar stats.
@@ -337,6 +383,9 @@ def _build_trade_log(
         peak = lot["peak_size"]
         start = lot["start_equity"]
         growth = end_equity / start - 1.0 if start > 0.0 else -1.0
+        if returns_only:
+            returns.append(round(float(growth) * 100, 4))
+            return
         records.append(
             {
                 "entry_date": lot["entry_date"],
@@ -350,7 +399,7 @@ def _build_trade_log(
         )
 
     for p in events:
-        date = index[p]
+        date = None if returns_only else index[p]
         ref_price = float(refs[p])
         new_pos = float(positions[p])
         pdiff = float(diffs[p])
@@ -373,7 +422,13 @@ def _build_trade_log(
                 if new_pos == 0.0:
                     end = after
                 else:
-                    end = before * (float(held[p]) - closing_qty * cost_per_unit)
+                    if two_leg and held is None:
+                        # Use exactly the same pandas operations as the curve.
+                        held = _overnight_growth(
+                            close_prices.reindex(index), executed, ref_prices
+                        ).to_numpy(dtype=np.float64)
+                    factor = float(held[p]) if held is not None else 1.0
+                    end = before * (factor - closing_qty * cost_per_unit)
                     split = end
                 _close_record(date, ref_price, end)
                 lot = None
@@ -405,6 +460,8 @@ def _build_trade_log(
     if lot is not None:
         _close_record(index[-1], float(closes[-1]), float(equity[-1]))
 
+    if returns_only:
+        return pd.DataFrame({"return_pct": returns})
     return pd.DataFrame(records)
 
 
@@ -423,12 +480,13 @@ def _compute_trade_stats(trade_log: pd.DataFrame) -> Dict[str, float]:
         }
 
     num_trades = len(trade_log)
-    winners = trade_log[trade_log["return_pct"] > 0]
-    losers = trade_log[trade_log["return_pct"] <= 0]
+    returns = trade_log["return_pct"].to_numpy(dtype=float)
+    winners = returns[returns > 0]
+    losers = returns[returns <= 0]
 
     win_rate = len(winners) / num_trades
-    gross_profit = float(winners["return_pct"].to_numpy(dtype=float).sum())
-    gross_loss = float(np.abs(losers["return_pct"].to_numpy(dtype=float)).sum())
+    gross_profit = float(winners.sum())
+    gross_loss = float(np.abs(losers).sum())
     # x/0 with x > 0 is +inf, the "never lost" reading. 0/0 -- every trade
     # returned exactly 0.0, so there is neither a gross profit nor a gross
     # loss -- is undefined, and NaN like every other 0/0 ratio in this
@@ -968,17 +1026,7 @@ def run_strategy(
     # Columns each fill mode actually reads — checked up front so a missing
     # one is a clear error naming the mode that needs it, not a raw KeyError
     # from deep inside the return calculation.
-    _required_cols = {
-        "close": ("Close",),
-        "next_open": ("Close", "Open"),
-        "hl2_exploratory": ("Close", "High", "Low"),
-    }[fill_price]
-    missing_cols = [c for c in _required_cols if c not in price_data.columns]
-    if missing_cols:
-        raise ValidationError(
-            f"price_data is missing column(s) {missing_cols} required for "
-            f"fill_price={fill_price!r}"
-        )
+    _require_fill_columns(price_data, fill_price)
 
     # Bar order is time order on both paths below, and the intersection
     # keeps price_data's own order, so an unsorted price index is refused
@@ -1008,7 +1056,9 @@ def run_strategy(
             return price_data.loc[idx, name]
 
     prices = column("Close")
-    signals = signal_series.loc[idx]
+    # Derived signals typically share the price index object. For equal
+    # but distinct indexes keep .loc's version-specific metadata behavior.
+    signals = signal_series if signal_series.index is idx else signal_series.loc[idx]
 
     # Finite-input contract, enforced once here for EVERY path.
     #
@@ -1050,11 +1100,16 @@ def run_strategy(
     # negative price), and a Close of 0.0 produced a silent -1.0 wipeout.
     _require_positive_prices(prices, "Close", "run_strategy", prices_arr)
     require_finite_array(signals_arr, "signals", "run_strategy")
+    fill_series = None
     if fill_price == "next_open":
-        _require_positive_prices(column("Open"), "Open", "run_strategy")
+        fill_series = column("Open")
+        _require_positive_prices(fill_series, "Open", "run_strategy")
     elif fill_price == "hl2_exploratory":
-        _require_positive_prices(column("High"), "High", "run_strategy")
-        _require_positive_prices(column("Low"), "Low", "run_strategy")
+        high = column("High")
+        _require_positive_prices(high, "High", "run_strategy")
+        low = column("Low")
+        _require_positive_prices(low, "Low", "run_strategy")
+        fill_series = pd.Series(_hl2_prices(high, low), index=high.index)
 
     # The spec's per-bar fractions, on the bars actually backtested, built
     # once and read by both paths. None without a spec.
@@ -1187,13 +1242,9 @@ def run_strategy(
 
     if HAS_CPP and _cpp_core is not None:
         logger.debug("[run_strategy] using C++ kernel  fill_price=%s", fill_price)
-        ref_arr = None
-        if fill_price == "next_open":
-            ref_arr = column("Open").to_numpy(dtype=np.float64)
-        elif fill_price == "hl2_exploratory":
-            ref_arr = ((column("High") + column("Low")) / 2.0).to_numpy(
-                dtype=np.float64
-            )
+        ref_arr = (
+            None if fill_series is None else fill_series.to_numpy(dtype=np.float64)
+        )
         # prices_arr/signals_arr were built and validated above, for every
         # path — not just this one.
         r = _cpp_core.run_strategy(
@@ -1289,12 +1340,7 @@ def run_strategy(
             # return over Close[i-1] -> Close[i]), or that bar's own fill
             # price under the fill-aware modes, where the two-leg
             # decomposition already prices entries and exits there.
-            if fill_price == "next_open":
-                ref_for_log = column("Open")
-            elif fill_price == "hl2_exploratory":
-                ref_for_log = (column("High") + column("Low")) / 2.0
-            else:
-                ref_for_log = prices.shift(1)
+            ref_for_log = fill_series if fill_series is not None else prices.shift(1)
             # Reconciled with THIS curve -- the kernel's -- so the log's lots
             # multiply back to exactly the equity the result reports.
             result["trade_log"] = _build_trade_log(
@@ -1319,7 +1365,7 @@ def run_strategy(
     executed = signals.shift(1).fillna(0.0)
     cost_per_unit = commission_pct + slippage_pct
 
-    if fill_price in ("next_open", "hl2_exploratory"):
+    if fill_series is not None:
         # Two-leg decomposition, correct for entries, continuations, exits,
         # and same-bar flips alike:
         #   overnight leg (Close[t-1] -> ref_price[t]) priced at YESTERDAY's
@@ -1341,15 +1387,12 @@ def run_strategy(
         # bar's Open as the reference price; "hl2_exploratory" uses (High + Low) / 2 —
         # NOT a real bid/ask midpoint, and only knowable after the bar has
         # already completed (see the look-ahead warning above).
-        if fill_price == "next_open":
-            ref_prices = column("Open")
-        else:
-            ref_prices = (column("High") + column("Low")) / 2.0
-        strategy_returns, _, pos_diff, transaction_costs = _strategy_bar_returns(
+        ref_prices = fill_series
+        strategy_returns, held_leg, pos_diff, transaction_costs = _strategy_bar_returns(
             prices, executed, cost_per_unit, ref_prices
         )
     else:
-        strategy_returns, _, pos_diff, transaction_costs = _strategy_bar_returns(
+        strategy_returns, held_leg, pos_diff, transaction_costs = _strategy_bar_returns(
             prices, executed, cost_per_unit
         )
         # executed[i] = signals[i-1], so a position "appearing" in `executed`
@@ -1439,6 +1482,8 @@ def run_strategy(
         cost_per_unit,
         two_leg=fill_price != "close",
         equity_curve=equity_curve,
+        held_leg=held_leg,
+        returns_only=not include_trade_log,
     )
     result.update(_compute_trade_stats(trade_log))
 
@@ -1583,9 +1628,30 @@ def _run_grid_job(job: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
-def _checked_custom_signal(signals: Any, label: str) -> pd.Series:
+def _checked_custom_signal(signals: Any, label: str, index: pd.Index) -> pd.Series:
     """Refuse a custom callable's signal outside [-1, 1] by name."""
-    series = pd.Series(signals)
+    series = pd.Series(signals, copy=True)
+    # A default RangeIndex carries positions when the price bars are
+    # dated. Preserve explicit label mappings and integer price calendars.
+    default_positions = (
+        isinstance(signals, pd.Series)
+        and isinstance(index, pd.DatetimeIndex)
+        and isinstance(series.index, pd.RangeIndex)
+        and series.index.equals(pd.RangeIndex(len(series)))
+    )
+    if default_positions or (
+        not isinstance(signals, (pd.Series, Mapping))
+        and pd.api.types.is_list_like(signals)
+    ):
+        # A plain vector has no dates. Its values belong to the bars that
+        # the callback received, even when the native batch is unavailable.
+        if len(series) != len(index):
+            raise ValidationError(
+                f"backtest_grid: custom strategy {label!r} returned "
+                f"{len(series)} values for {len(index)} price bars. Return a "
+                "Series indexed by date to use a shorter calendar."
+            )
+        series.index = index
     values = series.to_numpy(dtype=np.float64)
     finite = values[np.isfinite(values)]
     if finite.size and float(np.abs(finite).max()) > 1.0 + 1e-9:
@@ -1603,7 +1669,7 @@ def _checked_custom_signal(signals: Any, label: str) -> pd.Series:
 
 def _run_signal_fn_job(
     price_data: pd.DataFrame,
-    signal_fn: Callable[..., pd.Series],
+    signals: pd.Series,
     params: Dict[str, Any],
     initial_capital: float,
     commission_pct: float,
@@ -1624,7 +1690,6 @@ def _run_signal_fn_job(
     `_run_grid_job`; it used to be dropped on this path alone, so a
     callable strategy's grid Sharpe disagreed with its single run.
     """
-    signals = signal_fn(price_data, **params)
     scalars: Dict[str, Any] = (
         {
             "cash_rate": financing[0],
@@ -1778,10 +1843,11 @@ def backtest_grid(
                         own signal-generating callable with signature
                         `(price_data: pd.DataFrame, **params)
                         -> pd.Series` (values in {-1, 0, 1}). A custom callable
-                        still gets the full C++ batch-kernel speedup when
-                        `_sqt_core` is built — only the metric computation runs
-                        in C++, so it has no idea whether the signal came from
-                        a built-in strategy or your own model.
+                        gets the C++ batch-kernel speedup when `_sqt_core`
+                        is built and its signal dates match the price dates
+                        in order. Other calendars use run_strategy's label
+                        alignment for each combination. Plain vectors need
+                        one position per price bar in the same order.
         param_grid:     Dict mapping parameter name → list of values.
                         e.g. {'fast_period': [5, 10, 20], 'slow_period': [30, 50]}
                         A value repeated on an axis is run once (10 and 10.0
@@ -1870,6 +1936,10 @@ def backtest_grid(
             param_grid={"threshold": [0.1, 0.2, 0.3]},
         )
     """
+    if fill_price not in _VALID_FILL_PRICES:
+        raise ValidationError(
+            f"fill_price must be one of {_VALID_FILL_PRICES}, got {fill_price!r}"
+        )
     if not np.isfinite(initial_capital) or initial_capital <= 0:
         raise ValidationError(
             f"initial_capital must be positive and finite, got {initial_capital!r}"
@@ -1883,6 +1953,7 @@ def backtest_grid(
                 f"{name} must be non-negative and finite, got {value!r}"
             )
     require_finite_scalar(risk_free_rate, "risk_free_rate", "backtest_grid")
+    _require_fill_columns(price_data, fill_price)
     spec = _spec_or_none(
         financing,
         "backtest_grid",
@@ -1931,7 +2002,7 @@ def backtest_grid(
         # reads the callable.
         def signal_fn(price_data_, **params):
             return _checked_custom_signal(
-                raw_signal_fn(price_data_, **params), strategy_label
+                raw_signal_fn(price_data_, **params), strategy_label, price_data_.index
             )
 
     else:
@@ -1945,17 +2016,36 @@ def backtest_grid(
 
     # Build every DISTINCT parameter combination -- see _distinct_axes.
     axes, dropped = _distinct_axes(param_grid)
+    builtin = not is_custom and signal_fn is _BUILTIN_STRATEGIES.get(strategy_label)
+    if builtin and dropped:
+        # Equality alone can hide invalid values, e.g. [1, True] becomes
+        # [1]. Check the original values on axes that lost an entry.
+        for name in dropped:
+            for value in param_grid[name]:
+                resolve_strategy_params(
+                    strategy_label, {name: value}, check_relations=False
+                )
     keys = list(axes.keys())
     combos = list(product(*[axes[k] for k in keys]))
 
     t0 = time.perf_counter()
+
+    # The batch kernel consumes a positional matrix. A custom signal may
+    # arrive in reverse order or on a smaller calendar, in which case the
+    # label alignment in run_strategy must happen before computing returns.
+    # Keep the callback results for that path instead of calling it twice.
+    use_batch = HAS_CPP and _cpp_core is not None
+    custom_rows = None
+    if use_batch and is_custom:
+        custom_rows = [signal_fn(price_data, **dict(zip(keys, c))) for c in combos]
+        use_batch = all(row.index.equals(price_data.index) for row in custom_rows)
 
     # ── C++ batch path ────────────────────────────────────────────────────────
     # Generate all signal arrays in Python, then ship the entire batch to C++
     # in a single call — no subprocess overhead, no per-combo boundary crossing.
     # NOT scoped to fill_price="close": `grid_ref_arr` below carries the Open
     # or HL2 series for the other two, so every fill price takes this path.
-    if HAS_CPP and _cpp_core is not None:
+    if use_batch:
         # Checked before the try/except below -- that except catches
         # Exception broadly (to fall back to the Python grid loop on any
         # C++ failure), which would otherwise silently swallow a
@@ -1972,7 +2062,8 @@ def backtest_grid(
         _require_positive_prices(
             close_series, "Close", "batch_run_strategy", prices_arr
         )
-        require_finite_array(prices_arr, "prices", "batch_run_strategy")
+        for name in _FILL_COLUMNS[fill_price][1:]:
+            _require_positive_prices(price_data[name], name, "batch_run_strategy")
         try:
             # Reference (fill) prices, resolved BEFORE either branch below
             # uses them. They were originally computed just above the batch
@@ -1984,9 +2075,7 @@ def backtest_grid(
             if fill_price == "next_open":
                 grid_ref_arr = price_data["Open"].to_numpy(dtype=np.float64)
             elif fill_price == "hl2_exploratory":
-                grid_ref_arr = (
-                    (price_data["High"] + price_data["Low"]) / 2.0
-                ).to_numpy(dtype=np.float64)
+                grid_ref_arr = _hl2_prices(price_data["High"], price_data["Low"])
 
             logger.debug(
                 "[backtest_grid] strategy=%s  combos=%d  path=C++  sort_by=%s",
@@ -2000,7 +2089,24 @@ def backtest_grid(
             # entirely -- see _fused_crossover_metrics for the profile that
             # motivated it.
             metrics_arr = None
-            if not is_custom and strategy_label == "sma_crossover":
+            grid_rows = getattr(signal_fn, "grid_signal_rows", None)
+            if not builtin and grid_rows is _BUILTIN_GRID_ROWS.get(strategy_label):
+                # A wrapped registry entry can still carry the original
+                # strategy's row builder even when its signals differ.
+                grid_rows = None
+            if (
+                builtin
+                and strategy_label == "sma_crossover"
+                and grid_rows is _BUILTIN_GRID_ROWS[strategy_label]
+                and sorted(keys) == ["fast_period", "slow_period"]
+            ):
+                # The fused kernel skips the registry wrapper. Validate
+                # each distinct period before int() could truncate it.
+                for name, values in axes.items():
+                    for value in values:
+                        resolve_strategy_params(
+                            strategy_label, {name: value}, check_relations=False
+                        )
                 metrics_arr = _fused_crossover_metrics(
                     price_data,
                     keys,
@@ -2016,12 +2122,15 @@ def backtest_grid(
                 )
 
             if metrics_arr is None:
-                param_dicts = [dict(zip(keys, combo)) for combo in combos]
+                param_dicts = (
+                    [dict(zip(keys, combo)) for combo in combos]
+                    if custom_rows is None
+                    else []
+                )
                 # A registry strategy builds its rows with each indicator
                 # computed once per distinct value (the same rows the
                 # per-combination call gives); anything else is called per
                 # combination.
-                grid_rows = getattr(signal_fn, "grid_signal_rows", None)
                 if (
                     grid_rows is not None
                     and grid_rows is _BUILTIN_GRID_ROWS.get(strategy_label)
@@ -2029,7 +2138,11 @@ def backtest_grid(
                 ):
                     signals_mat = grid_rows._matrix(price_data, param_dicts)
                 else:
-                    if grid_rows is not None:
+                    if custom_rows is not None:
+                        sig_rows = [
+                            row.to_numpy(dtype=np.float64) for row in custom_rows
+                        ]
+                    elif grid_rows is not None:
                         sig_rows = grid_rows(price_data, param_dicts)
                     else:
                         sig_rows = [
@@ -2150,16 +2263,11 @@ def backtest_grid(
 
     # ── Python fallback ───────────────────────────────────────────────────────
     if is_custom:
-        # A raw callable may not be picklable (lambda, closure, notebook-defined
-        # function) — always run sequentially in this process rather than risk
-        # an opaque PicklingError from a ProcessPoolExecutor worker. The C++
-        # batch path above (when built) already handles custom callables at
-        # full speed with no subprocessing involved, so this only gives up
-        # parallelism in the one uncommon case: no C++ extension AND >1 workers
-        # requested AND a custom strategy.
+        # A callable may be unpicklable. Also keep its results in this process
+        # when different calendars require individual alignment.
         if n_workers is not None and n_workers != 1:
             logger.debug(
-                "[backtest_grid] custom strategy without C++ extension — "
+                "[backtest_grid] custom strategy outside native batch — "
                 "forcing sequential execution (n_workers=%s ignored)",
                 n_workers,
             )
@@ -2172,8 +2280,12 @@ def backtest_grid(
         results = [
             _run_signal_fn_job(
                 price_data,
-                signal_fn,
-                dict(zip(keys, combo)),
+                (
+                    custom_rows[i]
+                    if custom_rows is not None
+                    else signal_fn(price_data, **params)
+                ),
+                params,
                 initial_capital,
                 commission_pct,
                 slippage_pct,
@@ -2184,7 +2296,7 @@ def backtest_grid(
                 spec=spec,
                 asset=asset,
             )
-            for combo in combos
+            for i, params in enumerate(dict(zip(keys, c)) for c in combos)
         ]
     else:
         # Under a spec the three scalars stay at their defaults, so the
@@ -2220,6 +2332,10 @@ def backtest_grid(
             for combo in combos
         ]
         workers = n_workers if n_workers is not None else (os.cpu_count() or 4)
+        if not builtin:
+            # A spawned worker imports the original registry. Only the
+            # current process knows about run-time strategy replacements.
+            workers = 1
         logger.debug(
             "[backtest_grid] strategy=%s  combos=%d  workers=%d  path=Python  sort_by=%s",
             strategy_label,

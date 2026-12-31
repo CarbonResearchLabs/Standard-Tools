@@ -10,8 +10,9 @@ namespace sqt {
 /**
  * Donchian breakout entry/exit hysteresis.
  *
- * Enter long when close[i] >= entry_max[i]; exit to flat when
- * close[i] <= exit_min[i]. A NaN in entry_max[i]/exit_min[i] (rolling
+ * Enter long when close[i] >= entry_max[i] and close[i] > exit_min[i].
+ * Exit to flat when close[i] <= exit_min[i], including a tie on a flat
+ * channel. A NaN in entry_max[i]/exit_min[i] (rolling
  * warmup) does NOT update the position state for that bar, and the output
  * for that bar carries the position already held (1.0 if in_pos, else
  * 0.0) rather than hardcoding 0.0 -- a caller reading this as a real
@@ -46,8 +47,9 @@ void donchian_state_machine_into(
 /**
  * VWAP mean-reversion entry/exit hysteresis.
  *
- * Enter long when close[i] <= vwap[i] * (1 - entry_threshold); exit to
- * flat once close[i] >= vwap[i]. A NaN in vwap[i] (rolling warmup) does
+ * Enter long when close[i] <= vwap[i] * (1 - entry_threshold) and
+ * close[i] < vwap[i]. Exit to flat once close[i] >= vwap[i].
+ * A NaN in vwap[i] (rolling warmup) does
  * NOT update the position state for that bar, and the output for that bar
  * carries the position already held (1.0 if in_pos, else 0.0) rather than
  * hardcoding 0.0 -- a caller reading this as a real position series sees

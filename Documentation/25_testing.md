@@ -150,17 +150,23 @@ compared with 6:54 for the compiled run. The suite has grown since then.
 ### December 2026 verification
 
 On Windows with Python 3.12 and `SQT_EXPECT_NATIVE=1`, pytest collected
-**20,789 tests**. The standard selection excludes 1,923 integration, slow
-and benchmark cases. The seven-process run passed 18,797 tests and skipped
-68. One subsequent portfolio regression case also passed, bringing the
-verified total to **18,798 passes and 68 skips**.
+**21,264 tests**. The standard selection covers 19,341 tests, excluding
+1,923 integration, slow and benchmark cases. Across the December 31 runs,
+**19,273 distinct cases passed and 68 were skipped**.
 
-A focused run with `SQT_DISABLE_NATIVE=1` passed 781 tests and skipped
-159. All 85 portfolio reference and validation cases passed on both
-backends with runtime warnings treated as errors. These checks overlap
-the standard selection. The native build also passed all 20 CTest targets,
-which reported 124,498 checks including 50,663 in the cointegration fuzz
-harness.
+The seven-process run passed 19,268 cases and skipped 69. Of those skips,
+one OpenMP policy test passed when repeated with default thread settings.
+Four additional grid regressions passed in the final backtest run, which
+passed all 1,639 selected cases. The separate run with default thread
+settings passed all nine OpenMP policy tests and all 31 strategy tests,
+including four large-series cases outside the standard selection.
+
+The focused compatibility selection passed 457 tests and skipped 68 with
+`SQT_DISABLE_NATIVE=1` on pandas 3.1.2. All 525 passed with the extension
+on pandas 2.3.3. These checks overlap the standard selection. Both the
+Python 3.11 and 3.12 native builds matched the source digest. All 20
+CTest targets passed, reporting 128,512 checks including 50,663 in the
+cointegration fuzz harness.
 
 ### Why this is a testing concern and not a packaging one
 

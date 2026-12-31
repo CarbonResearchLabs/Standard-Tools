@@ -243,6 +243,51 @@ CAP = 0.5
 
 
 class TestTheCapRedistributesRatherThanTruncating:
+    @pytest.mark.parametrize("order", ["C", "F"])
+    def test_multiple_passes_match_series_arithmetic_and_leave_inputs_alone(
+        self, order
+    ):
+        rng = np.random.default_rng(16)
+        values = np.array(rng.normal(size=(12, 31)), order=order)
+        values[:, 1] = np.nan
+        values[:, 2] = -0.0
+        values[1::2] *= 0.05
+        values[::2, 0] = 6.0
+        values.flags.writeable = False
+        frame = pd.DataFrame(values, index=pd.date_range("2024-01-01", periods=12))
+        original = frame.copy()
+        cap = 1.1
+        rows = []
+        clipped = shortfall = 0.0
+        for _, row in frame.iterrows():
+            goal = float(row.abs().sum())
+            working = row.clip(-cap, cap)
+            clipped += goal - float(working.abs().sum())
+            for _ in range(len(row) + 1):
+                deficit = goal - float(working.abs().sum())
+                free = working.abs() < cap - 1e-12
+                gross = float(working[free].abs().sum())
+                if deficit <= 1e-12 or gross <= 1e-12:
+                    break
+                working = working.where(~free, working * (1 + deficit / gross)).clip(
+                    -cap, cap
+                )
+            shortfall += max(goal - float(working.abs().sum()), 0.0)
+            rows.append(working)
+        result, summary = _cap_constructed_weights(frame, cap)
+        pd.testing.assert_frame_equal(frame, original, check_exact=True)
+        assert result.to_numpy().tobytes() == np.array(rows).tobytes()
+        # A row-major matrix can pass elementwise equality but change
+        # the simulator's gross leverage by one ulp at the limit.
+        expected = pd.DataFrame(rows, index=frame.index, columns=frame.columns)
+        np.testing.assert_array_equal(
+            np.abs(result.to_numpy()).sum(axis=1),
+            np.abs(expected.to_numpy()).sum(axis=1),
+        )
+        assert summary["n_dates"] == 6
+        assert summary["clipped_weight"] == clipped
+        assert summary["shortfall"] == shortfall
+
     def test_no_breach_preserves_nan_signed_zero_and_exact_threshold(self, monkeypatch):
         limit = CAP + 1e-12
         frame = pd.DataFrame([[np.nan, -0.0], [limit, -limit]])

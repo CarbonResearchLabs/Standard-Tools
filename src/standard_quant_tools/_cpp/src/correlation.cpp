@@ -307,6 +307,10 @@ void pearson_correlation_into(const double* values,
     // written, over that pair's own complete rows.
     if (complete.size() < n_cols) {
         const unsigned char* const complete_flag = is_complete.data();
+        // The extra call and four sets of state only pay on longer panels.
+        // The vector counters are exact integer doubles through 2^53.
+        const bool quads = n_cols >= 8 && total_rows >= 32 &&
+                           input_rows <= (1LL << 53) && detect_isa_features().avx2;
         const omp_policy::parallel_call gapped_call(
             n_cols, total_rows * n_cols / 2, omp_policy::cost::correlation_gapped_pairs);
 #ifdef _OPENMP
@@ -318,6 +322,27 @@ void pearson_correlation_into(const double* values,
             const auto x = static_cast<std::size_t>(xl);
             for (std::size_t y = 0; y <= x; ++y) {
                 if (complete_flag[x] && complete_flag[y]) continue;
+                // Four adjacent pairs, all in the lower triangle and none
+                // already covered by the blocked loop. Leave tails and
+                // isolated gaps between complete pairs to nancorr_pair.
+                if (quads && x - y >= 3 &&
+                    (!complete_flag[x] ||
+                     !(complete_flag[y + 1] || complete_flag[y + 2] || complete_flag[y + 3]))) {
+                    CorrelationQuad q;
+                    correlation_gapped_avx2(
+                        values + static_cast<std::ptrdiff_t>(x) * col_stride,
+                        values + static_cast<std::ptrdiff_t>(y) * col_stride,
+                        total_rows, row_stride, col_stride, q);
+                    for (std::size_t lane = 0; lane < 4; ++lane) {
+                        const double r = finish(q.xy[lane], q.xx[lane], q.yy[lane],
+                                                static_cast<long long>(q.count[lane]),
+                                                min_periods);
+                        out[x * n_cols + y + lane] = r;
+                        out[(y + lane) * n_cols + x] = r;
+                    }
+                    y += 3;
+                    continue;
+                }
                 const double r =
                     nancorr_pair(values, row_stride, col_stride, total_rows, x, y, min_periods);
                 out[x * n_cols + y] = r;

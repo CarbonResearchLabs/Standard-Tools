@@ -101,6 +101,31 @@ def test_grid_table_equals_the_per_combination_table(name, monkeypatch):
     pd.testing.assert_frame_equal(fast, slow)
 
 
+def test_flat_bollinger_bands_close_a_lot_without_reopening_it():
+    frame = _frame(n=30, gap=False)
+    frame["Close"] = 100.0
+    strategy = STRATEGY_REGISTRY["bollinger_reversion"]
+    params = {"period": 4, "num_std": 1.0}
+    assert not strategy(frame, **params).any()
+    frame.iloc[10:, frame.columns.get_loc("Close")] = 95.0
+    expected = np.zeros(len(frame))
+    expected[10:13] = 1.0
+    np.testing.assert_array_equal(strategy(frame, **params), expected)
+    rows = strategy.grid_signal_rows(frame, [params])
+    np.testing.assert_array_equal(rows[0], expected)
+
+    # The first three bars have mean 100 and sample standard deviation
+    # exactly 1, so the third close touches a distinct lower band.
+    frame["Close"] = [101.0, 100.0] + [99.0] * (len(frame) - 2)
+    params = {"period": 3, "num_std": 1.0}
+    expected[:] = 0.0
+    expected[2:4] = 1.0
+    np.testing.assert_array_equal(strategy(frame, **params), expected)
+    np.testing.assert_array_equal(
+        strategy.grid_signal_rows(frame, [params])[0], expected
+    )
+
+
 def test_a_replaced_registry_entry_is_still_called_per_combination(monkeypatch):
     frame = _frame(gap=False)
     calls = []
@@ -116,12 +141,28 @@ def test_a_replaced_registry_entry_is_still_called_per_combination(monkeypatch):
     assert len(calls) == len(list(product(*grid.values())))
 
 
-def test_decorated_grid_rows_take_precedence_over_copied_matrix(monkeypatch):
+@pytest.mark.parametrize("name", ["sma_crossover", "macd_crossover"])
+def test_wrapped_strategy_cannot_inherit_unrelated_signals(monkeypatch, name):
+    calls = []
+
+    @wraps(STRATEGY_REGISTRY[name])
+    def flat(frame, **params):
+        calls.append(params)
+        return pd.Series(0.0, index=frame.index)
+
+    monkeypatch.setitem(STRATEGY_REGISTRY, name, flat)
+    grid = {key: values[:2] for key, values in GRIDS[name].items()}
+    result = backtest_grid(_frame(gap=False), name, grid, n_workers=2)
+    assert len(calls) == len(result) == 2 ** len(grid)
+    assert (result["num_trades"] == 0).all()
+
+
+@pytest.mark.parametrize("name", ["sma_crossover", "macd_crossover"])
+def test_decorated_grid_rows_take_precedence_over_copied_matrix(monkeypatch, name):
     from standard_quant_tools.backtest import engine
 
     if not engine.HAS_CPP:
         pytest.skip("Only the native batch uses the grid row hook")
-    name = "macd_crossover"
     strategy = STRATEGY_REGISTRY[name]
     calls = []
 

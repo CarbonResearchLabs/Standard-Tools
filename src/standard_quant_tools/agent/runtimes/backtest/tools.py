@@ -276,7 +276,6 @@ from standard_quant_tools.metrics.risk_metrics import (
     information_ratio,
     max_drawdown,
     sharpe_ratio,
-    sortino_ratio,
     var_historical,
 )
 from standard_quant_tools.portfolio.portfolio import (
@@ -1598,39 +1597,44 @@ def _cap_constructed_weights(
     ):
         return frame, {"tickers": [], "n_dates": 0}
 
+    # Only the offending dates need the waterfall. Keep each working row
+    # contiguous, then store it in the column layout pandas builds from a
+    # list of Series. That layout affects the last bits of the simulator's
+    # axis-1 leverage checks near the limit.
+    hits = (np.fmax.reduce(values, axis=1, initial=-np.inf) > limit) | (
+        np.fmin.reduce(values, axis=1, initial=np.inf) < -limit
+    )
+    result = values.copy(order="F")
     capped_rows: Dict[Any, List[str]] = {}
     clipped_weight = 0.0
     shortfall = 0.0
-    rows = []
-    for date, row in frame.iterrows():
-        over = row.abs() > limit
-        if not bool(over.any()):
-            rows.append(row)
-            continue
-        capped_rows[date] = [str(c) for c in row.index[over]]
-        target_gross = float(row.abs().sum())
-        working = row.clip(-max_position_pct, max_position_pct)
-        clipped_weight += target_gross - float(working.abs().sum())
+    for i in np.flatnonzero(hits):
+        working = values[i].copy()
+        magnitude = np.abs(working)
+        capped_rows[frame.index[i]] = [str(c) for c in frame.columns[magnitude > limit]]
+        target_gross = float(np.nansum(magnitude))
+        np.clip(working, -max_position_pct, max_position_pct, out=working)
+        np.abs(working, out=magnitude)
+        gross = float(np.nansum(magnitude))
+        clipped_weight += target_gross - gross
         # At most one pass per asset can newly reach the cap, so the loop
         # terminates in n_assets steps; the bound is explicit anyway.
-        for _ in range(len(row) + 1):
-            deficit = target_gross - float(working.abs().sum())
+        for _ in range(len(working) + 1):
+            deficit = target_gross - gross
             if deficit <= 1e-12:
                 break
-            free = working.abs() < max_position_pct - 1e-12
-            free_gross = float(working[free].abs().sum())
+            free = magnitude < max_position_pct - 1e-12
+            free_gross = float(magnitude[free].sum())
             if free_gross <= 1e-12:
                 break
-            working = working.where(~free, working * (1.0 + deficit / free_gross)).clip(
-                -max_position_pct, max_position_pct
-            )
-        shortfall += max(target_gross - float(working.abs().sum()), 0.0)
-        rows.append(working)
+            working[free] *= 1.0 + deficit / free_gross
+            np.clip(working, -max_position_pct, max_position_pct, out=working)
+            np.abs(working, out=magnitude)
+            gross = float(np.nansum(magnitude))
+        shortfall += max(target_gross - gross, 0.0)
+        result[i] = working
 
-    if not capped_rows:
-        return frame, {"tickers": [], "n_dates": 0}
-
-    capped = pd.DataFrame(rows, index=frame.index, columns=frame.columns)
+    capped = pd.DataFrame(result, index=frame.index, columns=frame.columns, copy=False)
     tickers = sorted({t for names in capped_rows.values() for t in names})
     return capped, {
         "tickers": tickers,

@@ -83,7 +83,9 @@ def _bollinger_state_machine(
         if np.isnan(lower_arr[i]):
             values[i] = 1.0 if in_pos else 0.0
             continue
-        if not in_pos and close_arr[i] <= lower_arr[i]:
+        # A flat window has the same entry and exit level. Treat it as a
+        # return to the mean, or the strategy pays fees every other bar.
+        if not in_pos and close_arr[i] <= lower_arr[i] < middle_arr[i]:
             in_pos = True
         elif in_pos and close_arr[i] >= middle_arr[i]:
             in_pos = False
@@ -102,7 +104,12 @@ def _donchian_state_machine(
         if np.isnan(entry_max_arr[i]) or np.isnan(exit_min_arr[i]):
             values[i] = 1.0 if in_pos else 0.0
             continue
-        if not in_pos and close_arr[i] >= entry_max_arr[i]:
+        # The exit level takes precedence when the channel has collapsed.
+        if (
+            not in_pos
+            and close_arr[i] >= entry_max_arr[i]
+            and close_arr[i] > exit_min_arr[i]
+        ):
             in_pos = True
         elif in_pos and close_arr[i] <= exit_min_arr[i]:
             in_pos = False
@@ -121,10 +128,10 @@ def _vwap_reversion_state_machine(
         if np.isnan(vwap_arr[i]):
             values[i] = 1.0 if in_pos else 0.0
             continue
-        if not in_pos and close_arr[i] <= vwap_arr[i] * (1.0 - entry_threshold):
-            in_pos = True
-        elif in_pos and close_arr[i] >= vwap_arr[i]:
+        if close_arr[i] >= vwap_arr[i]:
             in_pos = False
+        elif not in_pos and close_arr[i] <= vwap_arr[i] * (1.0 - entry_threshold):
+            in_pos = True
         values[i] = 1.0 if in_pos else 0.0
     return values
 
@@ -259,7 +266,7 @@ def _bollinger_signals(
     num_std: float = 2.0,
     **_,
 ) -> pd.Series:
-    """Enter long when price touches lower band; exit at middle band."""
+    """Enter on a lower-band touch below the mean and exit at the mean."""
     logger.debug(
         "[signal] bollinger_reversion  period=%d  std=%.1f  bars=%d",
         period,
@@ -284,18 +291,13 @@ def _donchian_signals(
     **_,
 ) -> pd.Series:
     """
-    Turtle-style Donchian channel breakout. Enter long when Close makes a
-    new entry_period-bar high (compared against the PRIOR entry_period bars
-    via .shift(1), not including today — a genuine breakout beyond the
-    already-established channel, not the tautology "today's close is >=
-    today's own rolling max"). Exit to flat on a new exit_period-bar low,
-    same shift(1) convention. entry_period > exit_period is the classic
-    asymmetric-channel design (slower entry, faster exit).
+    Enter long when Close reaches or exceeds the highest High of the prior
+    entry_period bars. Exit when Close reaches or falls below the lowest
+    Low of the prior exit_period bars. Both channels exclude today's bar.
+    If both levels are touched, the exit takes precedence.
 
-    Fully vectorized rolling max/min (pandas, O(n) — not O(n*window)) feed
-    a numba-JIT state machine for the entry/exit hysteresis, the same
-    pattern as _rsi_signals/_bollinger_signals — no interpreted Python loop
-    regardless of series length.
+    _donchian_positions uses a warm Numba loop or the C++ kernel when
+    available. The same rules run in Python without either accelerator.
     """
     logger.debug(
         "[signal] donchian_breakout  entry=%d  exit=%d  bars=%d",
@@ -356,14 +358,14 @@ def _vwap_reversion_signals(
     """
     Rolling-VWAP mean reversion. Enter long when Close has dropped
     entry_threshold (fractional) below its own trailing period-bar
-    volume-weighted average; exit back to flat once price recovers to VWAP.
+    volume-weighted average. Exit once price recovers to VWAP. Even at
+    a zero threshold, entry requires a price strictly below VWAP.
     Aimed specifically at intraday/tick data, where VWAP — not a plain
     price mean — is the standard fair-value benchmark; contrast with
     bollinger_reversion, which reverts to a plain (unweighted) rolling mean.
 
-    Reuses indicators.volume.vwap (already a single vectorized rolling-sum
-    ratio, O(n)); the entry/exit hysteresis runs through the same
-    numba-JIT state-machine pattern as bollinger_reversion/donchian_breakout.
+    Reuses indicators.volume.vwap for the rolling sums and the same choice
+    of C++, Numba or Python as donchian_breakout for position tracking.
     """
     logger.debug(
         "[signal] vwap_reversion  period=%d  entry_threshold=%.4f  bars=%d",
@@ -681,8 +683,9 @@ STRATEGY_REGISTRY = {
     name: _validating(name, fn) for name, fn in _RAW_STRATEGIES.items()
 }
 
-# Keep the original row builders by identity. A replacement decorated with
-# functools.wraps inherits the _matrix attribute but can emit different rows.
+# functools.wraps copies attributes. A strategy can inherit grid_signal_rows,
+# and a row builder can inherit _matrix, while emitting different signals.
+_BUILTIN_STRATEGIES = STRATEGY_REGISTRY.copy()
 _BUILTIN_GRID_ROWS = {
     name: fn.grid_signal_rows for name, fn in STRATEGY_REGISTRY.items()
 }

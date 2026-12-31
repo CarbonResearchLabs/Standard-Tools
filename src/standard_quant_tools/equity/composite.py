@@ -42,7 +42,7 @@ ascending DatetimeIndex, an `explain_date` the panels do not hold, and a
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -73,7 +73,9 @@ __all__ = ["combine_scores"]
 _CORRELATION_WARNING = 0.7
 
 
-def _spearman_mean(a: np.ndarray, b: np.ndarray) -> Optional[float]:
+def _spearman_mean(
+    a: np.ndarray, b: np.ndarray, *, ranked: bool = False
+) -> Optional[float]:
     """Mean over dates of the Spearman correlation of two rows, over the
     names present in both; a date with fewer than 3 such names, or with
     either side constant across them, has no correlation and is skipped."""
@@ -86,7 +88,7 @@ def _spearman_mean(a: np.ndarray, b: np.ndarray) -> Optional[float]:
             np.ascontiguousarray(b).ravel(),
             codes,
             n_dates,
-            True,
+            not ranked,
         )
         # The kernel reports a date with a constant side as 0.0, or as a
         # rounding residue of order 1e-16 when the mean rank is not exact
@@ -97,11 +99,35 @@ def _spearman_mean(a: np.ndarray, b: np.ndarray) -> Optional[float]:
             & _row_varies(np.where(both, b, np.nan))
         )
     else:
-        corr = _row_corr(
-            _row_ranks(np.where(both, a, np.nan)), _row_ranks(np.where(both, b, np.nan))
-        )
+        if not ranked:
+            a = _row_ranks(np.where(both, a, np.nan))
+            b = _row_ranks(np.where(both, b, np.nan))
+        corr = _row_corr(a, b)
         keep = (both.sum(axis=1) >= 3) & np.isfinite(corr)
     return float(np.mean(corr[keep])) if keep.any() else None
+
+
+def _shared_ranks(raw: Dict[str, np.ndarray]) -> Dict[str, Tuple[int, np.ndarray]]:
+    """Rank once for factors with identical name coverage on common dates.
+
+    A date missing all names cannot contribute to a pair, so full-width
+    panels may have different warm-up periods. Ragged panels must match
+    cell for cell. Other pairs still drop missing observations before ranking.
+    """
+    if len(raw) < 3:
+        return {}
+    groups: Dict[bytes, List[str]] = {}
+    for name, values in raw.items():
+        valid = ~np.isnan(values)
+        dense_dates = np.array_equal(valid.any(axis=1), valid.all(axis=1))
+        key = b"" if dense_dates else np.packbits(valid).tobytes()
+        groups.setdefault(key, []).append(name)
+    ranks = {}
+    for group, names in enumerate(groups.values()):
+        if len(names) >= 3:
+            for name in names:
+                ranks[name] = (group, _row_ranks(raw[name]))
+    return ranks
 
 
 def combine_scores(
@@ -171,7 +197,15 @@ def combine_scores(
             f"weights={weights!r} are all zero; a composite needs at least one "
             "non-zero weight."
         )
-    w_norm = {f: raw_w[f] / total for f in factors}
+    if math.isfinite(total):
+        w_norm = {f: raw_w[f] / total for f in factors}
+    else:
+        # Finite weights can overflow when added. Divide out their common
+        # magnitude first, keeping the usual arithmetic for ordinary weights.
+        largest = max(abs(w) for w in raw_w.values())
+        scaled = {f: w / largest for f, w in raw_w.items()}
+        mass = sum(abs(w) for w in scaled.values())
+        w_norm = {f: w / mass for f, w in scaled.items()}
 
     checked = {f: _check_panel(panels[f], f"panels[{f!r}]") for f in factors}
     index = checked[factors[0]].index
@@ -182,7 +216,7 @@ def combine_scores(
     index = index.sort_values()
 
     warnings: List[str] = []
-    negative = [f for f in factors if w_norm[f] < 0]
+    negative = [f for f in factors if raw_w[f] < 0]
     if negative:
         warnings.append(
             f"Factor(s) {negative} have a negative weight, so a HIGHER score on "
@@ -190,7 +224,7 @@ def combine_scores(
             "for, e.g., low volatility from a volatility panel; otherwise a "
             "sign error."
         )
-    zero = [f for f in factors if w_norm[f] == 0]
+    zero = [f for f in factors if raw_w[f] == 0]
     if zero:
         warnings.append(
             f"Factor(s) {zero} have weight 0 and contribute nothing, but under "
@@ -212,25 +246,52 @@ def combine_scores(
     shape = (len(index), len(columns))
     present = {f: ~np.isnan(standardized[f]) for f in factors}
     n_present = np.zeros(shape, dtype=np.int64)
-    present_abs = np.zeros(shape)
     for f in factors:
         n_present += present[f]
-        present_abs = present_abs + np.where(present[f], abs(w_norm[f]), 0.0)
 
+    local_divisor = None
     if missing == "require_all":
         scale = np.where(n_present == len(factors), 1.0, np.nan)
     else:
+        present_abs = np.zeros(shape)
+        for f in factors:
+            present_abs += np.where(present[f], abs(w_norm[f]), 0.0)
+        # When the dominant factors are missing, even the reciprocal of the
+        # available mass may overflow. A weight can also have underflowed to
+        # zero globally. Recover those cells from the original weights, using
+        # the largest available magnitude in each as the common divisor.
+        tiny = np.finfo(float).tiny
+        if any(raw_w[f] and abs(w_norm[f]) < tiny for f in factors):
+            small = present_abs < tiny
+            if small.any():
+                local_divisor = np.zeros(shape)
+                for f in factors:
+                    np.maximum(
+                        local_divisor,
+                        abs(raw_w[f]),
+                        out=local_divisor,
+                        where=small & present[f],
+                    )
+                small = local_divisor > 0.0
+                present_abs[small] = 0.0
+                for f in factors:
+                    active = small & present[f]
+                    with np.errstate(under="ignore"):
+                        present_abs[active] += abs(raw_w[f]) / local_divisor[active]
         with np.errstate(divide="ignore", invalid="ignore"):
             scale = np.where(present_abs > 0, 1.0 / present_abs, np.nan)
         # A name present only on zero-weight factors has nothing to scale.
 
-    contributions: Dict[str, np.ndarray] = {}
     composite = np.zeros(shape)
     for f in factors:
-        c = scale * w_norm[f] * standardized[f]
-        contributions[f] = c
-        composite = composite + np.where(present[f], c, 0.0)
-    composite = np.where(np.isnan(scale), np.nan, composite)
+        c = scale * w_norm[f]
+        if local_divisor is not None:
+            active = (local_divisor > 0.0) & present[f]
+            with np.errstate(under="ignore"):
+                c[active] = scale[active] * (raw_w[f] / local_divisor[active])
+        c *= standardized[f]
+        composite += np.where(present[f], c, 0.0)
+    composite[np.isnan(scale)] = np.nan
 
     composite_frame = pd.DataFrame(composite, index=index, columns=columns)
 
@@ -266,14 +327,14 @@ def combine_scores(
     if row is not None:
         date_str = str(index[row].date())
         comp_row = composite[row]
-        order = [
-            j
-            for j in sorted(
-                range(len(columns)), key=lambda j: (-comp_row[j], str(columns[j]))
-            )
-            if not np.isnan(comp_row[j])
-        ]
+        # NaN compares neither above nor below a score. Remove it before
+        # sorting so it cannot separate two names that should swap places.
+        order = sorted(
+            np.flatnonzero(~np.isnan(comp_row)),
+            key=lambda j: (-comp_row[j], str(columns[j])),
+        )
         for rank, j in enumerate(order[:top_n], start=1):
+            divisor = float(local_divisor[row, j]) if local_divisor is not None else 0.0
             rows.append(
                 {
                     "ticker": str(columns[j]),
@@ -281,7 +342,11 @@ def combine_scores(
                     "rank": rank,
                     "contributions": {
                         f: (
-                            float(contributions[f][row, j])
+                            float(
+                                scale[row, j]
+                                * (raw_w[f] / divisor if divisor else w_norm[f])
+                                * standardized[f][row, j]
+                            )
                             if present[f][row, j]
                             else None
                         )
@@ -313,10 +378,15 @@ def combine_scores(
                 )
 
     # ---- factor correlations ---------------------------------------------
+    del standardized, present
+    ranks = _shared_ranks(raw_values)
     correlations: Dict[str, Optional[float]] = {}
     for a_i, a in enumerate(factors):
         for b in factors[a_i + 1 :]:
-            rho = _spearman_mean(raw_values[a], raw_values[b])
+            if a in ranks and b in ranks and ranks[a][0] == ranks[b][0]:
+                rho = _spearman_mean(ranks[a][1], ranks[b][1], ranked=True)
+            else:
+                rho = _spearman_mean(raw_values[a], raw_values[b])
             correlations[f"{a}|{b}"] = rho
             if rho is None:
                 continue

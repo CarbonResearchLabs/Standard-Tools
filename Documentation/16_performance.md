@@ -7,9 +7,10 @@
 
 # <img src="assets/chip-16.svg" height="28" alt=""> Performance
 
-The C++ extension is optional. The first table compares two revisions with
-the extension enabled. The next section measures compiled kernels against
-their Python fallbacks. The [benchmark guide](../tests/bench/README.md)
+The C++ extension is optional. The workflow tables compare successive
+revisions. The [kernel comparison](#compiled-kernels-and-their-fallbacks)
+measures compiled code against its Python fallback.
+The [benchmark guide](../tests/bench/README.md)
 lists the runnable harnesses and the [changelog](../CHANGELOG.md) records
 the implementation changes.
 
@@ -182,6 +183,70 @@ RSI, ATR and ADX panels with the extension, quoted spreads and trivial tool
 calls showed no change outside noise. Package and MCP server imports were
 also unchanged; most of their time is spent importing statsmodels, scikit-learn
 and yfinance.
+
+## December 31 results against `3f74afd`
+
+The largest change in the correlation benchmark was on panels with
+**different gaps for different assets**. On AVX2 machines the native loop
+updates four pairs at a time, with separate valid observations, counts and
+running means for each pair. It keeps the order of each pair's observations.
+Small panels, leftover pairs and machines without AVX2 use the scalar loop.
+Dense and shared-gap panels keep their existing paths.
+
+| Workload | Baseline (ms) | Updated (ms) | Speedup |
+|---|---:|---:|---:|
+| Pearson, mixed gaps, column-major, one thread | 179.84 | 49.08 | 3.66× |
+| Pearson, mixed gaps, row-major, one thread | 182.86 | 59.36 | 3.08× |
+| Pearson, mixed gaps, column-major, four threads | 64.65 | 23.61 | 2.74× |
+| Pearson, mixed gaps, row-major, four threads | 70.30 | 21.49 | 3.27× |
+| SPY, close fill, no trade log | 0.687 | 0.534 | 1.29× |
+| SPY, next open, with trade log | 2.894 | 1.933 | 1.50× |
+| Feature distributions, four predictors | 626.48 | 313.90 | 2.00× |
+| Full feature report with lead and lag checks | 1,861.73 | 1,429.67 | 1.30× |
+| Relative strength | 187.97 | 104.97 | 1.79× |
+| Momentum and one-month reversal together | 71.26 | 31.97 | 2.23× |
+| Composite of five z-scored factors | 321.64 | 216.76 | 1.48× |
+| Composite of five ranked factors | 339.71 | 241.10 | 1.41× |
+| Weight cap alone, 82 dates above 4% | 230.46 | 8.83 | 26.11× |
+| Weight cap alone, 894 dates above 1.2% | 2,259.68 | 85.82 | 26.33× |
+
+**Inputs.** The Databento XNAS.ITCH daily replay above supplied 945 UTC
+weekdays and 338 symbols for the mixed-gap Pearson benchmark. Returns
+used no forward filling and each pair required 20 observations. Keeping
+dates with at least 300 closes left 939 dates and 317,382 date-symbol
+rows. The report used 1-, 5-, 21- and 63-bar features and shifts from
+−2 through +2 bars. The composite used 938 return dates, 331 complete
+symbols and rolling means over 1, 5, 10, 21 and 63 bars. The cap test
+scaled each day's returns to unit gross exposure across 338 symbols and
+timed only the redistribution step. The separate SPY replay used 1,196
+daily bars and a precomputed 5/20 moving-average signal.
+
+**Method.** Windows x64, CPython 3.12, pandas 3.1.2 and a Release build
+with the extension enabled. Times are medians of alternating baseline
+and updated runs after warm-up, excluding data loading. We used nine
+pairs for correlation, ten groups for the SPY calls, six pairs for
+distributions, four for reports and composites, and five for the other
+equity and weight calculations. These native measurements ran sequentially
+after the test workers finished, with one thread unless noted. Correlation
+used the two compiled extensions. Python comparisons loaded the baseline
+and updated modules in one process. Compare the two columns within a row.
+Earlier tables use other baselines and different process schedules.
+
+**Python fallback.** In separate runs that overlapped other tests, the
+full report went from 7,060 to 6,139 ms and relative strength from 322 to
+187 ms with the extension disabled. The report
+shares entity and date ordering across features. Where pandas exposes
+its correlation reduction, the float64 path uses it on adjacent pairs.
+Other cases use `Series.autocorr`. Rolling returns share growth factors
+and counts while multiplying in time order, including after a total loss.
+
+**Correctness checks.** Timed comparisons used matching outputs. Separate
+regressions cover deliberate behavior changes, including signals on flat
+bars, integer midpoint prices, label alignment, missing scores, extreme
+factor weights and undefined correlations. The cap test compared both
+the weights and the clipping summaries. The resulting column layout also
+matters when a subsequent leverage check is within one rounding step
+of its limit.
 
 ## Compiled kernels and their fallbacks
 

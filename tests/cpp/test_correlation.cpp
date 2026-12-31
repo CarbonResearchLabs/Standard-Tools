@@ -319,6 +319,31 @@ static void test_one_thread_and_many_give_the_same_bits() {
 #endif
 }
 
+static void test_gapped_pairs_keep_independent_counts() {
+    constexpr std::size_t rows = 257, cols = 17;
+    auto m = noise(rows, cols, 30);
+    for (std::size_t i = 0; i < rows; ++i) {
+        // Every 4-bit combination of valid and missing lanes. One group
+        // has no observations, others have partial and complete histories.
+        for (std::size_t j = 0; j < 4; ++j) {
+            m[i * cols + j] = kNaN;
+            if (i & (std::size_t{1} << j))
+                m[i * cols + 4 + j] = (j % 2) ? kInf : -kInf;
+        }
+        if (i % 7 == 1) m[i * cols + 12] = kNaN;
+        if (i % 3 == 0) m[i * cols + 15] = kInf;
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) sqt::force_isa_features_for_testing({false, false});
+        for (long long minp : {1, 128, 129, 130, 257}) {
+            const auto expected = reference(m, rows, cols, minp);
+            CHECK(all_same(kernel(m, rows, cols, minp), expected));
+            CHECK(all_same(kernel_fortran(m, rows, cols, minp), expected));
+        }
+    }
+    sqt::reset_isa_features_override_for_testing();
+}
+
 // The complete-pair sums run as 4 x 8 tiles over chunks of 256 rows. Rows
 // either side of a chunk, and column counts that leave 1 to 7 columns in the
 // last block of 8 (a lone half tile at 1 to 4, two at 5 to 7): the AVX2 tile
@@ -356,6 +381,7 @@ int main() {
     test_shared_missing_rows();
     test_the_result_is_exactly_symmetric();
     test_one_thread_and_many_give_the_same_bits();
+    test_gapped_pairs_keep_independent_counts();
     test_the_pair_tiles_are_the_reference_on_either_isa_path();
 
     std::printf("%d/%d checks passed\n", g_tests_run - g_tests_failed, g_tests_run);

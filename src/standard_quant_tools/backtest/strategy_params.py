@@ -43,6 +43,8 @@ Design notes:
 import math
 from typing import Any, Dict, Optional, Tuple
 
+import numpy as np
+
 from standard_quant_tools.error import ValidationError
 
 # A window longer than this is a request no realistic series can serve, and
@@ -272,6 +274,10 @@ def resolve_strategy_params(
             resolved[name] = spec.default
             continue
         value = supplied[name]
+        # NumPy grid axes can supply integer periods and real thresholds.
+        # Unbox only numeric scalars, keeping booleans invalid for both.
+        if isinstance(value, (np.integer, np.floating)):
+            value = value.item()
         if spec.kind == "window":
             resolved[name] = _resolve_window(strategy, name, value)
             if spec.minimum is not None and resolved[name] < spec.minimum:

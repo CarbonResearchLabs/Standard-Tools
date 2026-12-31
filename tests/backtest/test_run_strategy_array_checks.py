@@ -92,6 +92,145 @@ def test_a_signal_index_keeps_its_own_name_on_the_python_path(fill, monkeypatch)
 
 @pytest.mark.parametrize("fill", FILLS)
 @pytest.mark.parametrize("native", [False, True])
+def test_bars_are_priced_once_when_reporting_trades(fill, native, monkeypatch):
+    if native and not engine.HAS_CPP:
+        pytest.skip("native extension not built")
+    if not native:
+        monkeypatch.setattr(engine, "HAS_CPP", False)
+    bars = _bars()
+    signal = pd.Series(
+        np.resize([0.0, 0.5, 1.0, -1.0, -0.5, 0.5, 0.0], len(bars)), index=bars.index
+    )
+    calls = []
+    raw = engine._strategy_bar_returns
+
+    def count(*args, **kwargs):
+        calls.append(1)
+        return raw(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_strategy_bar_returns", count)
+    kwargs = dict(fill_price=fill, cash_rate=0.02, borrow_fee_bps=17)
+    logged = run_strategy(bars, signal, include_trade_log=True, **kwargs)
+    assert len(calls) == (0 if native else 1)
+    compact = run_strategy(bars, signal, **kwargs)
+    assert len(calls) == (0 if native else 2)
+    assert "trade_log" not in compact
+    assert logged.pop("trade_log").shape[0] == compact["num_trades"]
+    pd.testing.assert_series_equal(
+        logged.pop("equity_curve"), compact.pop("equity_curve"), check_exact=True
+    )
+    assert compact == logged
+
+
+@pytest.mark.parametrize(
+    "fill, column, bad",
+    [
+        ("next_open", "Open", -1.0),
+        ("hl2_exploratory", "Low", 0.0),
+        ("hl2_exploratory", "High", -1.0),
+        ("next_open", "Open", np.nan),
+    ],
+)
+@pytest.mark.parametrize("strategy", ["sma_crossover", "momentum_timeseries"])
+def test_a_grid_checks_each_fill_component(fill, column, bad, strategy):
+    bars = _bars()
+    bars.iloc[10, bars.columns.get_loc(column)] = bad
+    axes = (
+        {"fast_period": [5], "slow_period": [10]}
+        if strategy == "sma_crossover"
+        else {"lookback": [5]}
+    )
+    with pytest.raises(ValidationError, match=column):
+        backtest_grid(bars, strategy, axes, fill_price=fill, n_workers=1)
+
+
+def test_an_unknown_grid_fill_does_not_silently_become_close():
+    with pytest.raises(ValidationError, match="fill_price must be"):
+        backtest_grid(_bars(), "sma_crossover", {"fast_period": [5]}, fill_price="typo")
+
+
+@pytest.mark.parametrize(
+    "dtype, high, low, close",
+    [
+        (np.uint8, 200, 198, 199),
+        (np.int16, 21_000, 19_000, 20_000),
+        (np.float64, 1.1e308, 9e307, 1e308),
+    ],
+)
+def test_hl2_fill_cannot_overflow_before_averaging(dtype, high, low, close):
+    bars = pd.DataFrame(
+        {"High": high, "Low": low, "Close": close},
+        dtype=dtype,
+        index=pd.bdate_range("2024-01-02", periods=20),
+    )
+    # Enter and hold through the last close. An incorrect entry price shows
+    # up in both the trade log and the return on this flat market.
+    signal = pd.Series(1.0, index=bars.index)
+    kwargs = {"fill_price": "hl2_exploratory", "commission_pct": 0, "slippage_pct": 0}
+    result = run_strategy(bars, signal, include_trade_log=True, **kwargs)
+    assert result["trade_log"].iloc[0]["entry_price"] == close
+    assert result["total_return"] == 0.0
+    grid = backtest_grid(bars, lambda df: signal, {}, n_workers=1, **kwargs)
+    assert grid.iloc[0]["total_return"] == 0.0
+
+
+def test_hl2_preserves_float64_midpoints_when_the_sum_is_finite():
+    bars = _bars()
+    high, low = bars["High"].copy(), bars["Low"].copy()
+    high.iloc[0] = low.iloc[0] = np.nextafter(0.0, 1.0)
+    np.testing.assert_array_equal(engine._hl2_prices(high, low), (high + low) / 2.0)
+
+
+@pytest.mark.parametrize("period", [2.7, True, "5", 100_001])
+def test_a_fused_grid_checks_periods_as_the_registry_does(period):
+    with pytest.raises(ValidationError, match="fast_period"):
+        backtest_grid(
+            _bars(),
+            "sma_crossover",
+            {"fast_period": [period], "slow_period": [20]},
+            n_workers=1,
+        )
+
+
+def test_grid_validates_values_that_compare_equal_to_a_valid_period():
+    with pytest.raises(ValidationError, match="fast_period"):
+        backtest_grid(
+            _bars(),
+            "sma_crossover",
+            {"fast_period": [1, True], "slow_period": [20]},
+            n_workers=1,
+        )
+
+
+def test_numpy_thresholds_work_like_python_numbers():
+    grid = {
+        "period": [np.int32(10)],
+        "oversold": [np.float32(25)],
+        "overbought": [np.int64(70)],
+    }
+    actual = backtest_grid(_bars(), "rsi_mean_reversion", grid, n_workers=1)
+    expected = backtest_grid(
+        _bars(),
+        "rsi_mean_reversion",
+        {"period": [10], "oversold": [25.0], "overbought": [70]},
+        n_workers=1,
+    )
+    pd.testing.assert_frame_equal(actual, expected, check_dtype=False)
+
+
+def test_valid_numpy_period_axes_keep_their_values():
+    got = backtest_grid(
+        _bars(),
+        "sma_crossover",
+        {"fast_period": np.arange(3, 6), "slow_period": [np.float32(12)]},
+        n_workers=1,
+    )
+    assert sorted(got["fast_period"]) == [3, 4, 5]
+    assert (got["slow_period"] == 12).all()
+
+
+@pytest.mark.parametrize("fill", FILLS)
+@pytest.mark.parametrize("native", [False, True])
 def test_bad_prices_are_refused_with_the_validator_message(fill, native, monkeypatch):
     if native and not engine.HAS_CPP:
         pytest.skip("native extension not built")

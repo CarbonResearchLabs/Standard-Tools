@@ -78,6 +78,10 @@ def pairwise_correlation_summary(returns_df: pd.DataFrame) -> Dict[str, Any]:
     Full correlation matrix plus derived summary stats: average pairwise
     correlation, and the most/least correlated off-diagonal pair.
 
+    A missing pair leaves the all-pairs mean undefined. Extremes use
+    defined pairs, breaking ties in column order. If no pair is defined,
+    both extremes name the first pair with a NaN correlation.
+
     Returns:
         Dict with keys: correlation_matrix (pd.DataFrame),
         avg_pairwise_correlation (float), highest_correlated_pair (dict
@@ -104,21 +108,26 @@ def pairwise_correlation_summary(returns_df: pd.DataFrame) -> Dict[str, Any]:
 
     corr = correlation_matrix(returns_df)
 
-    # Read the upper triangle out in ONE numpy step rather than with a
-    # nested loop of `corr.iloc[i, j]`. The matrix is already computed by
-    # the line above; the loop this replaces existed only to find an argmax
-    # and an argmin over it, and spent 19,900 pandas scalar lookups doing
-    # that on a 200-name universe -- 368 ms to answer a question the matrix
-    # already contained. `np.triu_indices(n, k=1)` walks (i, j) in exactly
-    # the order the nested loop did, so argmax and argmin break ties on the
-    # same pair the old `max()`/`min()` returned.
-    rows, cols = np.triu_indices(n, k=1)
-    values = corr.to_numpy()[rows, cols]
+    # Pack the upper triangle in row order. Only the two extreme positions
+    # need coordinates, so store one offset per row instead of two index
+    # arrays as large as the triangle itself.
+    matrix = corr.to_numpy()
+    values = np.concatenate([row[i + 1 :] for i, row in enumerate(matrix[:-1])])
+    ends = np.cumsum(np.arange(n - 1, 0, -1))
+
+    def pair(position: int) -> tuple:
+        row = int(ends.searchsorted(position, side="right"))
+        col = n - (ends[row] - position)
+        return tickers[row], tickers[col], float(values[position])
 
     avg_corr = float(np.mean(values))
-    hi, lo = int(np.argmax(values)), int(np.argmin(values))
-    highest = (tickers[rows[hi]], tickers[cols[hi]], float(values[hi]))
-    lowest = (tickers[rows[lo]], tickers[cols[lo]], float(values[lo]))
+    if np.isnan(avg_corr) and np.isfinite(values).any():
+        # argmax and argmin would both select the first undefined pair.
+        highest = pair(int(np.nanargmax(values)))
+        lowest = pair(int(np.nanargmin(values)))
+    else:
+        highest = pair(int(np.argmax(values)))
+        lowest = pair(int(np.argmin(values)))
 
     logger.debug(
         "[pairwise_correlation_summary] assets=%d  avg_corr=%.4f  highest=%s/%s=%.4f  lowest=%s/%s=%.4f",

@@ -18,6 +18,7 @@
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     #define SQT_PANEL_AVX2_REAL 1
+    #include "sqt/numerics.hpp"
     #include "sqt/numpy_sum.hpp"
     #include <immintrin.h>
     #include <limits>
@@ -170,6 +171,68 @@ SQT_NOINLINE void correlation_tile_avx2(const double* d, const double* e, std::s
         _mm256_storeu_pd(c + 8 * q, acc[q][0]);
         _mm256_storeu_pd(c + 8 * q + 4, acc[q][1]);
     }
+}
+
+namespace {
+
+// One pair per lane, using correlation.cpp's nancorr_pair recurrence.
+struct PairState {
+    __m256d mx, my, xx, yy, xy, count;
+
+    SQT_FORCEINLINE void advance(__m256d vx, __m256d vy) {
+        const auto one = _mm256_set1_pd(1.0);
+        count = _mm256_add_pd(count, one);
+        const auto inv = _mm256_div_pd(one, count);
+        const auto dx = _mm256_sub_pd(vx, mx);
+        const auto dy = _mm256_sub_pd(vy, my);
+        mx = _mm256_add_pd(mx, _mm256_mul_pd(inv, dx));
+        my = _mm256_add_pd(my, _mm256_mul_pd(inv, dy));
+        const auto rx = _mm256_sub_pd(vx, mx);
+        xx = _mm256_add_pd(xx, _mm256_mul_pd(rx, dx));
+        yy = _mm256_add_pd(yy, _mm256_mul_pd(_mm256_sub_pd(vy, my), dy));
+        xy = _mm256_add_pd(xy, _mm256_mul_pd(rx, dy));
+    }
+};
+
+}  // namespace
+
+SQT_NOINLINE void correlation_gapped_avx2(const double* x, const double* y,
+                                          std::size_t rows, std::ptrdiff_t row_stride,
+                                          std::ptrdiff_t col_stride, CorrelationQuad& out) {
+    const auto exponent = _mm256_set1_epi64x(0x7ff0000000000000LL);
+    PairState s{};
+    for (std::size_t i = 0; i < rows; ++i) {
+        const std::ptrdiff_t pos = static_cast<std::ptrdiff_t>(i) * row_stride;
+        if (!numerics::is_finite(x[pos])) continue;
+        const auto vx = _mm256_set1_pd(x[pos]);
+        const double* row = y + pos;
+        const auto vy = col_stride == 1
+            ? _mm256_loadu_pd(row)
+            : _mm256_set_pd(row[3 * col_stride], row[2 * col_stride], row[col_stride], row[0]);
+        const auto bits = _mm256_and_si256(_mm256_castpd_si256(vy), exponent);
+        const auto missing = _mm256_castsi256_pd(_mm256_cmpeq_epi64(bits, exponent));
+        const int mask = _mm256_movemask_pd(missing);
+        if (mask == 0) {
+            s.advance(vx, vy);
+        } else if (mask != 15) {
+            // Use zero values and means for skipped lanes to avoid spurious
+            // overflow. Keep their original state, including signed zeros.
+            auto t = s;
+            t.mx = _mm256_andnot_pd(missing, s.mx);
+            t.my = _mm256_andnot_pd(missing, s.my);
+            t.advance(_mm256_andnot_pd(missing, vx), _mm256_andnot_pd(missing, vy));
+            s.mx = _mm256_blendv_pd(t.mx, s.mx, missing);
+            s.my = _mm256_blendv_pd(t.my, s.my, missing);
+            s.xx = _mm256_blendv_pd(t.xx, s.xx, missing);
+            s.yy = _mm256_blendv_pd(t.yy, s.yy, missing);
+            s.xy = _mm256_blendv_pd(t.xy, s.xy, missing);
+            s.count = _mm256_blendv_pd(t.count, s.count, missing);
+        }
+    }
+    _mm256_storeu_pd(out.xx, s.xx);
+    _mm256_storeu_pd(out.yy, s.yy);
+    _mm256_storeu_pd(out.xy, s.xy);
+    _mm256_storeu_pd(out.count, s.count);
 }
 
 namespace {
@@ -404,6 +467,10 @@ SQT_NOINLINE void high_lanes_avx2(const double*, std::size_t, double*, double*) 
     std::abort();
 }
 SQT_NOINLINE void correlation_tile_avx2(const double*, const double*, std::size_t, double*) {
+    std::abort();
+}
+SQT_NOINLINE void correlation_gapped_avx2(const double*, const double*, std::size_t,
+                                          std::ptrdiff_t, std::ptrdiff_t, CorrelationQuad&) {
     std::abort();
 }
 SQT_NOINLINE bool nested_rss_quad_avx2(double*, double*, int, int, double*) {
