@@ -206,7 +206,7 @@ class TestSeasonality:
         series = pd.Series(
             np.random.default_rng(0).normal(0, 0.01, 1500), index=self.IDX
         )
-        series[series.index.dayofweek == 0] += 0.004
+        series[series.index.day_of_week == 0] += 0.004
         result = seasonality(series, by="weekday")
         assert result["joint_significant"]
         assert result["by_period"][0]["period"] == "Monday"

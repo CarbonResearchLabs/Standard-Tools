@@ -99,10 +99,10 @@ def _close(stamp: pd.Timestamp) -> float:
 
 def _session_hours(dataset: str, stamps: pd.DatetimeIndex) -> pd.DatetimeIndex:
     if dataset == GLOBEX:
-        day, hour = stamps.weekday, stamps.hour
+        day, hour = stamps.day_of_week, stamps.hour
         closed = (day == 5) | ((day == 6) & (hour < 22)) | ((day == 4) & (hour >= 21))
         return stamps[~closed & (hour != 21)]
-    return stamps[(stamps.weekday < 5) & (stamps.hour >= 14) & (stamps.hour <= 20)]
+    return stamps[(stamps.day_of_week < 5) & (stamps.hour >= 14) & (stamps.hour <= 20)]
 
 
 class Vendor:

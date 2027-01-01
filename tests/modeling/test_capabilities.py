@@ -163,7 +163,7 @@ class TestSampleWeighting:
         weighting, so it is what gets asserted.
         """
         dates = pd.date_range("2020-01-01", periods=40).to_numpy()
-        label_end = np.r_[dates[5:], np.repeat(np.datetime64("NaT"), 5)]
+        label_end = np.r_[dates[5:], np.full(5, "NaT", dtype=dates.dtype)]
         entities = np.array(["AAA"] * 40)
         weights = label_uniqueness_weights(dates, label_end, entities)
         assert weights.shape == (40,)
@@ -176,7 +176,7 @@ class TestSampleWeighting:
         """Two entities' labels are different series and do not make each
         other redundant, so adding an entity must not change weights."""
         dates = pd.date_range("2020-01-01", periods=30).to_numpy()
-        label_end = np.r_[dates[5:], np.repeat(np.datetime64("NaT"), 5)]
+        label_end = np.r_[dates[5:], np.full(5, "NaT", dtype=dates.dtype)]
         solo = label_uniqueness_weights(dates, label_end, np.array(["AAA"] * 30))
         both = label_uniqueness_weights(
             np.r_[dates, dates],

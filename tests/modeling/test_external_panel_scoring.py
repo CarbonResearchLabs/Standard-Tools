@@ -79,7 +79,7 @@ def _pending():
                 DECISION,
                 DECISION,
                 DECISION + pd.Timedelta("1ns"),
-                DECISION + pd.Timedelta("1d"),
+                DECISION + pd.Timedelta(days=1),
             ],
             "entity": ["C", "B", "A", "A", "B"],
             "order_quantity": [3, 2, 1, 999, 888],
@@ -165,7 +165,7 @@ def test_external_scoring_checks_identity_schema_and_time(tmp_path, trained):
         (_pending().assign(extra=3), "features"),
         (_pending().assign(side=np.inf), "infinity"),
         (_pending().assign(side="sell"), "numeric"),
-        (_pending().assign(date=_pending()["date"] - pd.Timedelta("3d")), "cutoff"),
+        (_pending().assign(date=_pending()["date"] - pd.Timedelta(days=3)), "cutoff"),
     ]
     for i, (frame, problem) in enumerate(cases):
         dataset_id = _register(tmp_path, frame, name=f"invalid{i}")

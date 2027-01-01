@@ -202,7 +202,7 @@ class TestNDCG:
             if trial % 3 == 0:
                 scores[rng.random(n) < 0.1] = np.nan
                 grades[rng.random(n) < 0.1] = np.nan
-                dates[rng.random(n) < 0.05] = np.datetime64("NaT")
+                dates[rng.random(n) < 0.05] = "NaT"
             for k in (1, 3, 5, 10, 50):
                 expected = _ndcg_by_stable_sort(scores, grades, dates, k)
                 got = ndcg_at_k(scores, grades, dates, k)

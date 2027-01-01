@@ -119,20 +119,19 @@ asserts a floor multiple, so the claim and the check are the same artifact.
 
 ## Layer 1c — the configuration that could not be run
 
-Twenty-three modules each decide `HAS_CPP` for themselves by probing
-`_sqt_core`. That is the right design — a kernel added later falls back on
-its own rather than all-or-nothing — but for a long time it meant the
-**no-extension configuration could not be executed at all**. Every fallback
-was reachable only by monkeypatching one module's flag inside one test, so
-roughly half the C++-adjacent code had no end-to-end coverage.
+The fallback suite discovers the module-level `_sqt_core` imports,
+including their aliases, and checks that they have a matching `HAS_CPP`
+flag. Separate processes import each module with native loading allowed
+and with the switch below enabled.
 
 ```bash
-SQT_DISABLE_NATIVE=1 pytest        # every kernel on its Python path
+SQT_DISABLE_NATIVE=1 pytest
 ```
 
-One name made unimportable flips all twenty, because they all import the
-same one, and each takes the `except ImportError` branch it already had. No
-module needed changing.
+A separate process blocks extension imports directly. It verifies that
+each probe disables native dispatch and initializes its handle to
+`None`. The same discovery step supplies all three checks. This expands
+the blocked-import check from seven modules to all 29 current probes.
 
 The same mechanism refuses an extension built from other sources. The
 package compares the source digest stamped into `_sqt_core` with a digest of
@@ -158,6 +157,11 @@ no failures. Native CI verifies the imported file, configuration and digest
 before the suite and again inside pytest. The sanitizer jobs also verify the
 extension's dynamic dependencies. The wheel job clears pytest's default
 source path, so the installed package has to pass independently.
+A separate local Release wheel on Windows passed 68 tests with four
+skips. This selection checked the installed extension, the standalone
+audit verifier, dispatch and build options. The verifier test reads the
+file beside the imported audit package and compares its bytes against
+the checkout and the exported bundle.
 
 A separate run of the whole-surface tests and native build-option tests,
 including slow cases, passed 2,294 and skipped 88. It overlaps the standard

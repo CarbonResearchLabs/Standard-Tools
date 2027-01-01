@@ -222,7 +222,7 @@ class TestTradeExcursionsMatchesThePerTradeSlice:
     def test_dates_absent_from_the_price_index(self):
         price = _prices(n_bars=40)
         index = price.index
-        weekend = index[3] + pd.Timedelta(days=(5 - index[3].dayofweek) % 7 or 7)
+        weekend = index[3] + pd.Timedelta(days=(5 - index[3].day_of_week) % 7 or 7)
         log = pd.DataFrame(
             {
                 "entry_date": [

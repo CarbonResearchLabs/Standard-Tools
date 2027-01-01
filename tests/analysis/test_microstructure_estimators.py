@@ -813,7 +813,7 @@ class TestBarsOutOfTimeOrder:
     def test_a_bar_with_no_stamp_is_refused(self):
         bars = _dated_bars()
         index = bars.index.to_numpy().copy()
-        index[7] = np.datetime64("NaT")
+        index[7] = "NaT"
         with pytest.raises(ValidationError, match="NaT"):
             roll_spread(bars.set_axis(pd.DatetimeIndex(index))["close"])
 

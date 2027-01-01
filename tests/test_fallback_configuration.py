@@ -1,66 +1,67 @@
-"""
-The configuration this package could not run, and the surveys it broke.
+"""Check native dispatch and the Python fallback in fresh interpreters.
 
-Twenty-three modules each decide `HAS_CPP` for themselves by probing
-`_sqt_core`. That per-symbol design is right -- a kernel added later falls
-back on its own rather than all-or-nothing -- but it meant the NO-EXTENSION
-configuration could not be executed. Every fallback was reachable only by
-monkeypatching one module's flag inside one test, so roughly half the
-C++-adjacent code had no end-to-end coverage at all.
-
-That is also what made this codebase easy to survey wrongly. Instrument
-which functions execute on a machine where the extension is present and
-every fallback reports as dead -- and a reachability analysis did exactly
-that, then recommended deleting two of them. `n_workers`'s process pool and
-eight of ten `@njit` kernels are not dead code; they are the `else:` arm of
-`if HAS_CPP`.
-
-`SQT_DISABLE_NATIVE=1` closes that. It is checked in a SUBPROCESS here
-because the flags are read at import time, so flipping the variable inside a
-running interpreter proves nothing about what a fresh one would do.
+Modules choose their backends at import time. Each probe must honor the
+switch and remain importable if the extension is unavailable. This also
+exercises code that a native-only function trace can miss.
 """
 
 from __future__ import annotations
 
+import ast
 import os
 import subprocess
 import sys
 import textwrap
+from functools import lru_cache
+from pathlib import Path
 
 import pytest
 
-#: Every module that makes its own HAS_CPP decision.
-NATIVE_AWARE_MODULES = (
-    "agent.runtimes._shared",
-    "analysis.cointegration",
-    "analysis.derivatives",
-    "analysis.garch",
-    "analysis.hurst",
-    "analysis.liquidity_events",
-    "analysis.multi_factor",
-    "analysis.options_batch",
-    "analysis.order_events",
-    "analysis.pricing",
-    "analysis.regression",
-    "analysis.stationarity",
-    "backtesting.overfitting",
-    "backtest.engine",
-    "backtest.monte_carlo",
-    "backtest.portfolio_engine",
-    "backtest.strategies",
-    "equity.composite",
-    "equity.liquidity",
-    "equity.normalize",
-    "equity.price_factors",
-    "indicators.momentum",
-    "indicators.panel",
-    "indicators.trend",
-    "indicators.volatility",
-    "modeling.features.transforms",
-    "modeling.validation.metrics",
-    "modeling.validation.weights",
-    "portfolio.construction",
-)
+
+@lru_cache(maxsize=1)
+def native_probes() -> dict[str, str]:
+    """Map each native probe to its imported extension alias.
+
+    Scan the checkout even in wheel tests. The child processes import
+    exactly those modules from the package under test. Parse only source
+    files that mention a probe or the extension.
+    """
+    root = Path(__file__).resolve().parents[1] / "src" / "standard_quant_tools"
+    probes = {}
+    for path in sorted(root.rglob("*.py")):
+        source = path.read_text(encoding="utf-8-sig")
+        if "HAS_CPP" not in source and "_sqt_core" not in source:
+            continue
+        tree = ast.parse(source, filename=str(path))
+        # Ignore function-local diagnostic imports and flags on other objects.
+        pending = list(tree.body)
+        aliases = set()
+        sets_flag = False
+        while pending:
+            node = pending.pop()
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+            ):
+                continue
+            if (
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Store)
+                and node.id == "HAS_CPP"
+            ):
+                sets_flag = True
+            if isinstance(node, (ast.ImportFrom, ast.Import)):
+                for alias in node.names:
+                    if alias.name.split(".")[-1] == "_sqt_core":
+                        aliases.add(alias.asname or alias.name.split(".")[0])
+            pending.extend(ast.iter_child_nodes(node))
+        if not aliases and not sets_flag:
+            continue
+        assert sets_flag and len(aliases) == 1, f"Check native dispatch in {path}"
+        parts = path.relative_to(root).with_suffix("").parts
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        probes[".".join(parts)] = aliases.pop()
+    return probes
 
 
 def _run(script: str, disable: bool) -> str:
@@ -86,9 +87,12 @@ _FLAGS = """
     import importlib
     mods = {mods!r}
     on = []
-    for name in mods:
+    for name, alias in mods.items():
         module = importlib.import_module("standard_quant_tools." + name)
-        if getattr(module, "HAS_CPP", False):
+        flag = module.HAS_CPP
+        handle = getattr(module, alias)
+        assert flag is (handle is not None), (name, alias, flag)
+        if flag:
             on.append(name)
     import json
     print(json.dumps({{"total": len(mods), "still_native": on}}))
@@ -97,12 +101,11 @@ _FLAGS = """
 
 class TestTheSwitchReachesEveryModule:
     def test_all_of_them_fall_back_together(self):
-        """One name made unimportable flips all twenty-five, because they all
-        import the same one. No module needed changing."""
+        """The environment switch must reach every module-level probe."""
         import json
 
-        got = json.loads(_run(_FLAGS.format(mods=NATIVE_AWARE_MODULES), disable=True))
-        assert got["total"] == len(NATIVE_AWARE_MODULES)
+        got = json.loads(_run(_FLAGS.format(mods=native_probes()), disable=True))
+        assert got["total"] == len(native_probes())
         assert not got[
             "still_native"
         ], f"these ignored the switch: {got['still_native']}"
@@ -113,27 +116,15 @@ class TestTheSwitchReachesEveryModule:
         import json
 
         pytest.importorskip("standard_quant_tools._sqt_core")
-        got = json.loads(_run(_FLAGS.format(mods=NATIVE_AWARE_MODULES), disable=False))
-        assert got["still_native"], "nothing is using the extension without the switch"
+        got = json.loads(_run(_FLAGS.format(mods=native_probes()), disable=False))
+        assert set(got["still_native"]) == set(native_probes())
 
-    def test_the_module_list_here_is_the_whole_list(self):
-        """A new module that probes `_sqt_core` and is not listed above would
-        be untested in the configuration this file exists to cover."""
-        import pathlib
-
-        root = (
-            pathlib.Path(__file__).resolve().parents[1] / "src" / "standard_quant_tools"
-        )
-        found = set()
-        for path in root.rglob("*.py"):
-            text = path.read_text(encoding="utf-8", errors="ignore")
-            if "HAS_CPP = " in text:
-                rel = path.relative_to(root).with_suffix("")
-                found.add(str(rel).replace("\\", ".").replace("/", "."))
-        assert found == set(NATIVE_AWARE_MODULES), (
-            f"missing from the list: {sorted(found - set(NATIVE_AWARE_MODULES))}; "
-            f"listed but gone: {sorted(set(NATIVE_AWARE_MODULES) - found)}"
-        )
+    def test_probe_discovery_includes_distinct_handle_names(self):
+        """Keep independent checks for narrow, broad and renamed probes."""
+        probes = native_probes()
+        assert probes["analysis.hurst"] == "_cpp"
+        assert probes["agent.runtimes._shared"] == "_cpp_core"
+        assert probes["modeling.validation.weights"] == "_cpp_core"
 
 
 class TestTheFallbackActuallyComputes:

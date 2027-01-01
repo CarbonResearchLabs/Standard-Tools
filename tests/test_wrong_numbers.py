@@ -508,7 +508,7 @@ class TestSeasonalityPValuesAreNotDoubled:
         rng = np.random.default_rng(16)
 
         series = pd.Series(
-            rng.normal(0.0002, 0.011, n) + (index.dayofweek.to_numpy() == 0) * 0.003,
+            rng.normal(0.0002, 0.011, n) + (index.day_of_week.to_numpy() == 0) * 0.003,
             index=index,
         )
 
@@ -517,7 +517,7 @@ class TestSeasonalityPValuesAreNotDoubled:
         # is: a small period with a larger variance than the rest was tested
         # as if its variance were known, and rejected too often.
         weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
-        day = index.dayofweek.to_numpy()
+        day = index.day_of_week.to_numpy()
         for row in seasonality(series)["by_period"]:
 
             key = weekdays.index(row["period"])

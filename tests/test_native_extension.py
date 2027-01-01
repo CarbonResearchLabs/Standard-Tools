@@ -47,11 +47,11 @@ def test_every_module_that_probes_agrees_with_the_others():
     """A missing symbol can send one module down its fallback in isolation."""
     import importlib
 
-    from tests.test_fallback_configuration import NATIVE_AWARE_MODULES
+    from tests.test_fallback_configuration import native_probes
 
     flags = {
         name: bool(importlib.import_module(f"standard_quant_tools.{name}").HAS_CPP)
-        for name in NATIVE_AWARE_MODULES
+        for name in native_probes()
     }
     assert flags, "no module exposed HAS_CPP; the probe pattern moved"
     assert len(set(flags.values())) == 1, (
@@ -61,28 +61,20 @@ def test_every_module_that_probes_agrees_with_the_others():
 
 
 def test_every_probing_module_imports_without_the_extension():
-    """The invariant, tested by BEHAVIOUR rather than by pattern-matching.
+    """Block extension imports independently of the environment switch.
 
-    Every probe site must survive the extension being absent: the module
-    still imports, `HAS_CPP` is False, and the core handle is None rather
-    than undefined. An ImportError that leaves the handle unbound makes the
-    module raise NameError at first use instead of taking its fallback --
-    which was a real bug here once, fixed by moving the initializers above
-    the `try`.
-
-    My first version of this test scanned the source for "HAS_CPP assigned
-    inside a try" and flagged three modules that are correct: assigning it
-    in BOTH the try and the except is fine, and the thing that must precede
-    the try is the core handle, not the flag. Running the import with the
-    extension blocked tests what actually matters and cannot be fooled by
-    the shape of the code.
+    Each module must still import, disable native dispatch and initialize
+    its handle. An unbound handle used to raise at first call.
     """
+    import json
     import subprocess
     import sys
     import textwrap
 
+    from tests.test_fallback_configuration import native_probes
+
     program = textwrap.dedent("""
-        import builtins, importlib, sys
+        import builtins, importlib, json, sys
 
         _real = builtins.__import__
 
@@ -93,17 +85,9 @@ def test_every_probing_module_imports_without_the_extension():
 
         builtins.__import__ = _blocked
 
-        modules = [
-            "standard_quant_tools.agent.runtimes._shared",
-            "standard_quant_tools.analysis.cointegration",
-            "standard_quant_tools.analysis.hurst",
-            "standard_quant_tools.backtest.engine",
-            "standard_quant_tools.indicators.panel",
-            "standard_quant_tools.indicators.momentum",
-            "standard_quant_tools.indicators.trend",
-        ]
         problems = []
-        for name in modules:
+        for short_name, alias in json.loads(sys.argv[1]).items():
+            name = "standard_quant_tools." + short_name
             try:
                 module = importlib.import_module(name)
             except Exception as exc:
@@ -112,10 +96,15 @@ def test_every_probing_module_imports_without_the_extension():
             flag = getattr(module, "HAS_CPP", "MISSING")
             if flag is not False:
                 problems.append(f"{name}: HAS_CPP is {flag!r}, expected False")
+            if getattr(module, alias, "MISSING") is not None:
+                problems.append(f"{name}: {alias} must be initialized to None")
         print("PROBLEMS:" + "|".join(problems))
         """)
     result = subprocess.run(
-        [sys.executable, "-c", program], capture_output=True, text=True, timeout=180
+        [sys.executable, "-c", program, json.dumps(native_probes())],
+        capture_output=True,
+        text=True,
+        timeout=180,
     )
     assert result.returncode == 0, result.stderr[-2000:]
     line = [ln for ln in result.stdout.splitlines() if ln.startswith("PROBLEMS:")]

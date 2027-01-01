@@ -248,7 +248,9 @@ class TestTheTimeIndexIsRestored:
         indexed = pd.DataFrame({"price": [1.0, 2, 3, 4], "size": [1] * 4}, index=stamps)
         ref = handoff.publish(indexed, kind="tick_tape", run_id="r1", name="idx")
         frame = resolve_frame(ref, expect="tick_tape", who="t")
-        pd.testing.assert_index_equal(frame.index, stamps)
+        # Published indices retain their timestamps and timezone. Parquet
+        # does not store the inferred sampling frequency.
+        pd.testing.assert_index_equal(frame.index, pd.DatetimeIndex(stamps, freq=None))
 
     def test_a_pandas_written_index_column_is_recognised(self, tmp_path):
         """`__index_level_0__` is what pandas names an unnamed index in

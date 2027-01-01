@@ -27,9 +27,9 @@ from standard_quant_tools import audit
 
 from .. import REPO_ROOT
 
-_SCRIPT_PATH = (
-    REPO_ROOT / "src" / "standard_quant_tools" / "audit" / "verify_audit_log.py"
-)
+# Exercise the verifier from the same distribution as the audit writer.
+# An installed wheel and the checkout can be in different directories.
+_SCRIPT_PATH = Path(audit.__file__).resolve().with_name("verify_audit_log.py")
 
 
 def _load_standalone_module() -> ModuleType:
@@ -218,8 +218,11 @@ class TestTheVerifierTravelsWithThePackage:
     the package shipped without the verifier it names."""
 
     def test_it_lives_inside_the_package(self):
-        package = Path(audit.__file__).resolve().parent
-        assert _SCRIPT_PATH.resolve().parent == package
+        source = (
+            REPO_ROOT / "src" / "standard_quant_tools" / "audit" / _SCRIPT_PATH.name
+        )
+        assert _SCRIPT_PATH.is_file(), f"Missing packaged verifier: {_SCRIPT_PATH}"
+        assert _SCRIPT_PATH.read_bytes() == source.read_bytes()
 
     def test_it_imports_the_standard_library_only(self):
         tree = ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8"))

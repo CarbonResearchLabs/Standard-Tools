@@ -131,7 +131,7 @@ def test_block_label_end_falls_back_to_the_last_date(panel):
     the block itself — the honest behaviour is the old one.
     """
     row_dates, _ = panel
-    nat = np.full(N_DATES, np.datetime64("NaT"), dtype="datetime64[ns]")
+    nat = np.full(N_DATES, np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
     assert (
         block_label_end(row_dates, nat, row_dates[20], row_dates[39]) == row_dates[39]
     )
@@ -148,7 +148,7 @@ def test_a_row_whose_label_never_resolves_is_not_purged(panel):
     """
     row_dates, label_end = panel
     ends = label_end.copy()
-    ends[10] = np.datetime64("NaT")
+    ends[10] = np.datetime64("NaT", "ns")
     train_mask = np.zeros(N_DATES, dtype=bool)
     train_mask[:20] = True
     mask = label_overlap_mask(train_mask, row_dates, ends, row_dates[20], row_dates[39])
