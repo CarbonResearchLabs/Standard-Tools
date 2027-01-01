@@ -5,6 +5,10 @@
 // it changes whenever any file under the native tree does.
 #include "sqt_build_stamp.hpp"
 
+#if defined(SQT_REQUIRE_OPENMP_51) && (!defined(_OPENMP) || _OPENMP < 202011)
+#error "SQT_REQUIRE_OPENMP_51 requires _OPENMP >= 202011 in the compiled extension"
+#endif
+
 // The configuration comes from a compile definition rather than the stamp:
 // a multi-config generator (Visual Studio, Ninja Multi-Config) picks it when
 // building, not when configuring, so one generated header cannot carry it

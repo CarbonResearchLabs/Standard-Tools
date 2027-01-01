@@ -1113,6 +1113,10 @@ Garch11FitResult garch11_fit(
     double        gtol,
     int           maxiter)
 {
+    // Preserve the empty search result (start = -1, no evaluations).
+    // OpenMP requires a positive num_threads even for a serialized region.
+    if (n_starts == 0) return {};
+
     Box box;
     for (int i = 0; i < 3; ++i) {
         box.l[i] = lower[i];

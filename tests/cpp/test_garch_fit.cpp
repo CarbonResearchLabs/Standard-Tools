@@ -227,7 +227,18 @@ static void test_starts_run_together_as_they_run_alone() {
 #endif
 }
 
+static void test_empty_start_set() {
+    const auto z2 = simulate_z2(512, 0.05, 0.10, 0.85, 42);
+    const auto fit = sqt::garch11_fit(z2.data(), z2.size(), nullptr, 0,
+                                      kLower, kUpper, 1e-12, 1e-8, 2000);
+    CHECK(fit.start == -1);
+    CHECK(fit.nfev == 0 && fit.nit == 0);
+    CHECK(fit.stop == sqt::Garch11FitStop::none);
+    CHECK(fit.status == sqt::Garch11FitStatus::line_search);
+}
+
 int main() {
+    test_empty_start_set();
     test_value_and_gradient_match_the_gradient_kernel();
     test_hessian_matches_differenced_gradient();
     test_fit_reaches_the_maximum();

@@ -18,6 +18,7 @@ set(SQT_SOURCES
     src/garch_fit.cpp
     src/libm_exp.cpp
     src/signal_state_machines.cpp
+    src/signals_avx2.cpp
     src/isa_dispatch.cpp
     src/rolling_beta_avx2.cpp
     src/panel_avx2.cpp
@@ -32,6 +33,7 @@ set(SQT_SOURCES
     src/equity_liquidity.cpp
     src/option_surface.cpp
     src/option_paths.cpp
+    src/option_paths_avx2.cpp
     bindings/option_paths_bindings.cpp
     bindings/option_surface_bindings.cpp
     src/build_info.cpp
@@ -40,9 +42,15 @@ set(SQT_SOURCES
 
 pybind11_add_module(_sqt_core MODULE ${SQT_SOURCES})
 
-# The package directory the extension is written into (see the output
-# directories at the end of this file).
-set(_pkg_dir "${CMAKE_SOURCE_DIR}/src/standard_quant_tools")
+# A pip build can use a different compiler or Python from the in-place
+# build. Keep its outputs, including the OpenMP DLL, in its own tree.
+# Otherwise a new wheel can overwrite a working extension with a newer
+# timestamp and a subsequent incremental developer build can skip linking.
+if(SKBUILD)
+    set(_pkg_dir "${CMAKE_CURRENT_BINARY_DIR}/python")
+else()
+    set(_pkg_dir "${CMAKE_SOURCE_DIR}/src/standard_quant_tools")
+endif()
 
 # ── Which compiler: cl, clang-cl, or a GCC-style driver ─────────────────────
 # clang-cl is Clang behind MSVC's command line, and CMake sets MSVC for it:
@@ -112,19 +120,23 @@ endif()
 # the guarantee is enforced in source rather than left to the optimizer, by
 # marking rolling_beta_reduce_avx2 SQT_NOINLINE. See that file's header.
 #
-# panel_avx2.cpp is the same arrangement for the price-factor windows and
-# the Pearson pair sums. It needs AVX2 and not FMA -- its kernels hold every
-# product and sum to its own rounding -- so GCC and Clang get -mavx2 alone
-# and could not fuse even if contraction were on.
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i686|X86|i386)$")
-    if(MSVC)
-        set_source_files_properties(src/rolling_beta_avx2.cpp src/panel_avx2.cpp
-            PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    else()
-        set_source_files_properties(src/rolling_beta_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
-        set_source_files_properties(src/panel_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
+# The C++ tests compile the same sources in a different directory.
+# CMake source properties are directory-scoped, so apply this list twice.
+function(sqt_configure_isa_sources)
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|x86|i686|X86|i386|x64)$")
+        return()
     endif()
-endif()
+    set(dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/src")
+    set(beta "${dir}/rolling_beta_avx2.cpp")
+    set(exact "${dir}/panel_avx2.cpp" "${dir}/option_paths_avx2.cpp" "${dir}/signals_avx2.cpp")
+    if(MSVC)
+        set_source_files_properties(${beta} ${exact} PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(${beta} PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+        set_source_files_properties(${exact} PROPERTIES COMPILE_OPTIONS "-mavx2")
+    endif()
+endfunction()
+sqt_configure_isa_sources()
 
 # ── C++ standard ──────────────────────────────────────────────────────────────
 
@@ -457,7 +469,7 @@ endif()
 # only when the path it is loaded by uses backslashes -- measured, the same
 # file loaded by a forward-slash path did not find its libomp.dll. Imports
 # through sys.path are unaffected.) The copy is a build output, ignored by
-# git like the extension; a build that does not link it removes it again. A
+# git like the extension. It is shared by all Python ABIs in the directory. A
 # missing copy makes the import fail, and the package's import check names
 # the DLL (native_build_status(), `unloadable`).
 #
@@ -475,6 +487,19 @@ if(SQT_CLANG_CL)
 endif()
 
 find_package(OpenMP)
+if(SQT_REQUIRE_OPENMP_51)
+    # A runtime switch alone leaves cl's directive support at 200203.
+    # Check the compiler macro as well in build_info.cpp, in case
+    # FindOpenMP returned cached information for a different toolchain.
+    if(NOT OpenMP_CXX_FOUND OR NOT OpenMP_CXX_SPEC_DATE MATCHES "^[0-9]+$"
+       OR OpenMP_CXX_SPEC_DATE LESS 202011)
+        message(FATAL_ERROR
+            "SQT_REQUIRE_OPENMP_51 requires OpenMP 5.1 or newer. "
+            "Detected ${CMAKE_CXX_COMPILER_ID}, _OPENMP='${OpenMP_CXX_SPEC_DATE}'. "
+            "On Windows use a fresh build tree with --preset windows-openmp.")
+    endif()
+    target_compile_definitions(_sqt_core PRIVATE SQT_REQUIRE_OPENMP_51=1)
+endif()
 if(OpenMP_CXX_FOUND)
     target_link_libraries(_sqt_core PRIVATE OpenMP::OpenMP_CXX)
     message(STATUS "OpenMP:   found (${OpenMP_CXX_FLAGS}) — simulate_forward_paths/batch_run_strategy will run in parallel")
@@ -500,6 +525,11 @@ if(SQT_CLANG_CL AND OpenMP_CXX_FOUND)
         install(FILES "${SQT_LIBOMP_DLL}" DESTINATION standard_quant_tools)
         message(STATUS "OpenMP:   clang-cl links LLVM's runtime (${OpenMP_libomp_LIBRARY}); libomp.dll is copied beside the extension")
     else()
+        if(SQT_REQUIRE_OPENMP_51)
+            message(FATAL_ERROR
+                "The strict clang-cl build needs LLVM's lib/libomp.lib and bin/libomp.dll. "
+                "Check OpenMP_libomp_LIBRARY or configure a fresh tree.")
+        endif()
         set(_sqt_clang_cl_runtime "libomp140")
         message(WARNING
             "clang-cl: OpenMP links ${OpenMP_libomp_LIBRARY}, which is not LLVM's "
@@ -511,10 +541,12 @@ if(SQT_CLANG_CL AND OpenMP_CXX_FOUND)
     endif()
 endif()
 if(WIN32 AND NOT _sqt_clang_cl_runtime STREQUAL "libomp")
-    # A clang-cl build's runtime, left beside the extension by an earlier
-    # build in the same source tree, is nothing this extension loads.
+    # Multiple Python ABIs share the package directory. A cl build must
+    # leave the runtime in place if another extension still imports it.
     add_custom_command(TARGET _sqt_core POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E rm -f "$<TARGET_FILE_DIR:_sqt_core>/libomp.dll"
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prune_libomp.py"
+                "$<TARGET_FILE:_sqt_core>"
         VERBATIM)
 endif()
 
@@ -656,10 +688,8 @@ sqt_native_codegen(_sqt_core)
 #     Linux   : _sqt_core.cpython-3XX-x86_64-linux-gnu.so
 #     macOS   : _sqt_core.cpython-3XX-darwin.so
 
-# The output (_pkg_dir, set at the top) lands in the SOURCE tree, which is
-# what the in-place developer workflow (`cmake --build build`, then run
-# pytest against src/) depends on. A wheel is built in an isolated staging
-# directory and copies only what CMake INSTALLS, so without this rule
+# Only direct developer builds publish into the checkout. The wheel
+# backend takes native artifacts from CMake's install stage. Without this rule
 # scikit-build-core produced a wheel with no extension in it -- a silent
 # pure-Python package that looked like a successful native build.
 install(TARGETS _sqt_core

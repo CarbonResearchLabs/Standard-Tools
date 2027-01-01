@@ -37,7 +37,7 @@ was not, at any universe size.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -99,6 +99,15 @@ _NATIVE_INDICATORS = frozenset(
 #: These read Volume, so a panel built from High/Low/Close alone cannot
 #: answer them and says so by name.
 _VOLUME_INDICATORS = frozenset({"obv", "vwap", "mfi"})
+
+
+def _uses_native_panel(indicators: Iterable[str]) -> bool:
+    """Whether a valid request uses the matrix kernel for any indicator."""
+    return (
+        HAS_CPP
+        and callable(getattr(_cpp_core, "technical_indicators_panel", None))
+        and not _NATIVE_INDICATORS.isdisjoint(indicators)
+    )
 
 
 def _stack_panel(
@@ -288,7 +297,7 @@ def technical_indicators_panel(
     # On invalid inputs the kernel can return blank or infinite columns
     # where the wrappers raise. Let the wrappers issue their own errors in
     # ticker and indicator order, considering only the requested inputs.
-    use_native = bool(native_wanted and HAS_CPP and _cpp_core is not None)
+    use_native = _uses_native_panel(native_wanted)
     if use_native:
         use_native = not (
             ("rsi" in wanted and rsi_period <= 0)

@@ -137,20 +137,31 @@ static void test_result_independent_of_thread_count() {
         values[i] = 0.0007 * static_cast<double>((i * 53) % 31) - 0.008;
     }
 
-    omp_set_num_threads(1);
-    auto r_serial = sqt::simulate_forward_paths(
-        values.data(), values.size(), 50, 2000, 20, 10000.0, 55, true);
+    const int previous_threads = omp_get_max_threads();
+    for (int block : {1, 2, 20}) {
+        // The final group has one active path. At 625 days the first
+        // two block sizes also cross one or two full 312-word refills.
+        constexpr int horizon = 625, n_sim = 2001;
+        omp_set_num_threads(1);
+        const auto serial = sqt::simulate_forward_paths(
+            values.data(), values.size(), horizon, n_sim, block, 10000.0, 55, true);
+        omp_set_num_threads(4);
+        const auto parallel = sqt::simulate_forward_paths(
+            values.data(), values.size(), horizon, n_sim, block, 10000.0, 55, true);
+        const auto terminal = sqt::simulate_forward_paths_terminal(
+            values.data(), values.size(), horizon, n_sim, block, 10000.0, 55, true);
 
-    omp_set_num_threads(4);
-    auto r_parallel = sqt::simulate_forward_paths(
-        values.data(), values.size(), 50, 2000, 20, 10000.0, 55, true);
-
-    CHECK(r_serial.size() == r_parallel.size());
-    bool identical = true;
-    for (std::size_t i = 0; i < r_serial.size(); ++i) {
-        if (r_serial[i] != r_parallel[i]) { identical = false; break; }
+        CHECK(serial.size() == static_cast<std::size_t>(n_sim) * horizon &&
+              parallel.size() == serial.size() &&
+              std::memcmp(serial.data(), parallel.data(), serial.size() * sizeof(double)) == 0);
+        bool same = terminal.size() == n_sim &&
+                    serial.size() == static_cast<std::size_t>(n_sim) * horizon;
+        for (std::size_t i = 0; same && i < terminal.size(); ++i) {
+            same = std::memcmp(&terminal[i], &serial[(i + 1) * horizon - 1], sizeof(double)) == 0;
+        }
+        CHECK(same);
     }
-    CHECK(identical);
+    omp_set_num_threads(previous_threads);
 #endif
 }
 
@@ -251,12 +262,10 @@ static void test_the_draws_are_the_standard_engines() {
     std::vector<double> values(400);
     for (std::size_t i = 0; i < values.size(); ++i)
         values[i] = 0.0004 * static_cast<double>((i * 61) % 29) - 0.005;
-    // Blocks of 1 at 312 days and more draw past the first 312 values, into
-    // the engine's second block; 156 draws is where the first block's
-    // twist starts reading words it has already twisted. Path counts
-    // either side of a multiple of the four paths seeded at once.
+    // Cross the 156-word twist split and both 312-word refill boundaries.
+    // Include partial final blocks and groups of fewer than four paths.
     for (int block : {1, 2, 5, 20, 63, 400}) {
-        for (int horizon : {1, 21, 155, 156, 157, 252, 312, 313, 700}) {
+        for (int horizon : {1, 21, 155, 156, 157, 252, 311, 312, 313, 623, 624, 625, 700}) {
             for (int n_sim : {1, 3, 4, 5, 8, 31}) {
                 const auto want =
                     paths_with_std_engine(values, horizon, n_sim, block, 1e4, 977);

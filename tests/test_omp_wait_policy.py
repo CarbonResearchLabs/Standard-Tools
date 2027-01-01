@@ -57,7 +57,7 @@ _REPORT = """
 """
 
 windows_only = pytest.mark.skipif(
-    sys.platform != "win32", reason="vcomp140.dll is the MSVC OpenMP runtime"
+    sys.platform != "win32", reason="Windows OpenMP runtime loading"
 )
 
 
@@ -125,6 +125,28 @@ class TestARuntimeLoadedFirst:
         assert level == logging.DEBUG
         assert "already loaded" in message and "Results are unaffected" in message
         assert result["warnings"] == []
+
+    def test_preloaded_llvm_is_reported(self):
+        import standard_quant_tools
+
+        runtime = os.path.join(
+            os.path.dirname(standard_quant_tools.__file__), "libomp.dll"
+        )
+        if not os.path.isfile(runtime):
+            pytest.skip("no local LLVM runtime")
+        script = """
+            import ctypes, json, os
+            loaded = ctypes.WinDLL(os.environ["SQT_TEST_LIBOMP"])
+            import standard_quant_tools as sqt
+            print(json.dumps({
+                "outcome": sqt._OMP_WAIT_POLICY_DEFAULT,
+                "dll": sqt._loaded_openmp_runtime(),
+            }))
+        """
+        assert _run(script, SQT_TEST_LIBOMP=runtime) == {
+            "outcome": "too_late",
+            "dll": "libomp.dll",
+        }
 
     def test_a_fresh_import_says_nothing(self):
         script = """

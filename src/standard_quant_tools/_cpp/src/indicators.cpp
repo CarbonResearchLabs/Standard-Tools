@@ -23,6 +23,13 @@ namespace sqt {
 namespace {
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
+// Independent masks allow a single branch for all prices on a bar.
+// Keep the operands unsigned so the compiler sees the intended bitwise AND.
+template <class... Prices>
+inline bool present_bar(Prices... prices) noexcept {
+    return (static_cast<unsigned>(numerics::is_finite(prices)) & ...) != 0;
+}
+
 // `keep ? x : 0.0`, without a branch. The result is x's own bits or all-zero
 // bits, and all-zero bits are +0.0, the literal the ternary returns, so the
 // two agree bit for bit (x = -0.0 and +/-inf included). See the note on the
@@ -237,9 +244,7 @@ void adx_into(
     double prev_high = 0.0, prev_low = 0.0, prev_close = 0.0;
 
     for (std::size_t i = 0; i < n; ++i) {
-        // `&`, not `&&`: three independent tests and one branch.
-        if (!(numerics::is_finite(high[i]) & numerics::is_finite(low[i]) &
-              numerics::is_finite(close[i]))) {
+        if (!present_bar(high[i], low[i], close[i])) {
             continue;  // a missing bar: every Wilder state carried across
         }
         if (!have_prev) {
@@ -374,7 +379,7 @@ void parabolic_sar_into(
     // Missing bars before the first present one.
     std::size_t i = 0;
     for (; i < n; ++i) {
-        if (numerics::is_finite(high[i]) & numerics::is_finite(low[i])) break;
+        if (present_bar(high[i], low[i])) break;
         out[i * 2 + 0] = kNaN;
         out[i * 2 + 1] = kNaN;
     }
@@ -395,8 +400,7 @@ void parabolic_sar_into(
     double high1 = high[i], high2 = -kInf;
 
     for (++i; i < n; ++i) {
-        // `&`, not `&&`: two independent tests and one branch.
-        if (!(numerics::is_finite(high[i]) & numerics::is_finite(low[i]))) {
+        if (!present_bar(high[i], low[i])) {
             out[i * 2 + 0] = kNaN;  // a missing bar: the state is carried across
             out[i * 2 + 1] = kNaN;
             continue;
@@ -493,9 +497,7 @@ void wilder_atr_into(
     std::size_t n_tr = 0;  // true ranges folded in so far
 
     for (std::size_t i = 0; i < n; ++i) {
-        // `&`, not `&&`: three independent tests and one branch.
-        if (!(numerics::is_finite(high[i]) & numerics::is_finite(low[i]) &
-              numerics::is_finite(close[i]))) {
+        if (!present_bar(high[i], low[i], close[i])) {
             continue;  // a missing bar: the average is carried across
         }
         const double tr_i = have_prev

@@ -79,4 +79,15 @@ void vwap_reversion_state_machine_into(
     std::size_t   n,
     double* SQT_RESTRICT       out);
 
+// ISA-specific prefixes return the position after n bars (a multiple
+// of four). Call only behind the CPU and OS check in isa_dispatch.hpp.
+namespace detail {
+SQT_NOINLINE unsigned donchian_avx2(
+    const double* close, const double* entry_max, const double* exit_min,
+    std::size_t n, double* SQT_RESTRICT out);
+SQT_NOINLINE unsigned vwap_avx2(
+    const double* close, const double* vwap, double scale,
+    std::size_t n, double* SQT_RESTRICT out);
+}  // namespace detail
+
 }  // namespace sqt

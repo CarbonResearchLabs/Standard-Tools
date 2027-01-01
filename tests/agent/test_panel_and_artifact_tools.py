@@ -74,6 +74,48 @@ def equity_curve_uri():
 
 
 class TestTechnicalPanel:
+    @pytest.mark.parametrize(
+        "indicators, available, expected_path",
+        [
+            (["sma", "ema"], True, "per-ticker"),
+            (["rsi", "ema"], True, "C++"),
+            (["rsi"], False, "per-ticker"),
+        ],
+    )
+    def test_execution_path_tracks_matrix_dispatch(
+        self, universe, monkeypatch, indicators, available, expected_path
+    ):
+        from types import SimpleNamespace
+
+        from standard_quant_tools.indicators import panel
+
+        calls = []
+
+        def kernel(high, low, close, **kwargs):
+            calls.append(kwargs)
+            return {"rsi": np.zeros_like(close)}
+
+        # A loaded extension may lack the matrix binding. The wrappers
+        # still work, but their output must not be credited to the matrix.
+        core = SimpleNamespace()
+        if available:
+            core.technical_indicators_panel = kernel
+        monkeypatch.setattr(panel, "HAS_CPP", True)
+        monkeypatch.setattr(panel, "_cpp_core", core)
+        result = dispatch(
+            "get_technical_panel",
+            {
+                "tickers": ["AAA", "BBB"],
+                "start_date": "2023-01-01",
+                "end_date": "2023-07-01",
+                "indicators": indicators,
+            },
+        )
+        assert result["execution_path"] == expected_path
+        assert len(calls) == int(expected_path == "C++")
+        if calls:
+            assert calls[0]["compute_rsi"]
+
     def test_panel_matches_the_per_ticker_function(self, universe):
         """The whole justification for the panel path: identical
         arithmetic, fewer round trips. A tolerance here would be hiding a

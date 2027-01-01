@@ -41,12 +41,11 @@ function(sqt_test_target target)
 endfunction()
 
 # One kernel library: its sources compiled once, linked to its test (and
-# bench), with OpenMP when the kernel has a parallel path, so the suite
-# exercises the parallel code -- including the bit-identical-to-serial gates
-# -- rather than only the serial fallback. Without an OpenMP runtime the
-# compiler leaves _OPENMP undefined and the identical serial loop runs.
+# bench). Link OpenMP on the same terms as the extension. A per-library
+# switch left panels and indicators in serial mode after parallel paths
+# were added to those kernels. The standalone policy test is separate.
 find_package(OpenMP)
-function(sqt_kernel_library name openmp)
+function(sqt_kernel_library name)
     set(_sources "")
     foreach(_src IN LISTS ARGN)
         list(APPEND _sources ${CMAKE_SOURCE_DIR}/src/standard_quant_tools/_cpp/src/${_src})
@@ -56,7 +55,7 @@ function(sqt_kernel_library name openmp)
         ${CMAKE_SOURCE_DIR}/src/standard_quant_tools/_cpp/include
     )
     sqt_test_target(${name})
-    if(openmp AND OpenMP_CXX_FOUND)
+    if(OpenMP_CXX_FOUND)
         target_link_libraries(${name} PUBLIC OpenMP::OpenMP_CXX)
     endif()
 endfunction()
@@ -71,54 +70,34 @@ endfunction()
 # ── Kernel libraries ─────────────────────────────────────────────────────────
 
 # rolling_hurst_into runs each window in parallel.
-sqt_kernel_library(sqt_hurst_impl ON hurst.cpp)
-sqt_kernel_library(sqt_indicators_impl OFF indicators.cpp)
-sqt_kernel_library(sqt_panel_stats_impl OFF panel_stats.cpp)
+sqt_kernel_library(sqt_hurst_impl hurst.cpp)
+sqt_kernel_library(sqt_indicators_impl indicators.cpp)
+sqt_kernel_library(sqt_liquidity_impl equity_liquidity.cpp)
+sqt_kernel_library(sqt_panel_stats_impl panel_stats.cpp)
 # batch_engle_granger runs each pair in parallel, four pairs a lane group with AVX2.
-sqt_kernel_library(sqt_cointegration_impl ON cointegration.cpp isa_dispatch.cpp panel_avx2.cpp)
+sqt_kernel_library(sqt_cointegration_impl cointegration.cpp isa_dispatch.cpp panel_avx2.cpp)
 # batch_run_strategy runs each test index in parallel.
-sqt_kernel_library(sqt_backtest_impl ON backtest.cpp)
+sqt_kernel_library(sqt_backtest_impl backtest.cpp)
 # simulate_forward_paths runs each path in parallel.
-sqt_kernel_library(sqt_monte_carlo_impl ON monte_carlo.cpp)
-sqt_kernel_library(sqt_garch_impl OFF garch.cpp)
+sqt_kernel_library(sqt_monte_carlo_impl monte_carlo.cpp)
+sqt_kernel_library(sqt_garch_impl garch.cpp)
 # garch11_fit runs each start in parallel.
-sqt_kernel_library(sqt_garch_fit_impl ON garch_fit.cpp garch.cpp)
-sqt_kernel_library(sqt_signals_impl OFF signal_state_machines.cpp)
+sqt_kernel_library(sqt_garch_fit_impl garch_fit.cpp garch.cpp)
+sqt_kernel_library(sqt_signals_impl signal_state_machines.cpp signals_avx2.cpp isa_dispatch.cpp)
 # rolling_factor_loadings runs each window in parallel.
-sqt_kernel_library(sqt_rolling_regression_impl ON
+sqt_kernel_library(sqt_rolling_regression_impl
     rolling_regression.cpp isa_dispatch.cpp rolling_beta_avx2.cpp)
 # The batch-equals-one-contract test exercises the parallel chain path.
-sqt_kernel_library(sqt_options_impl ON options.cpp option_paths.cpp)
-sqt_kernel_library(sqt_cusum_impl OFF cusum.cpp)
+sqt_kernel_library(sqt_options_impl options.cpp option_paths.cpp option_paths_avx2.cpp isa_dispatch.cpp)
+sqt_kernel_library(sqt_cusum_impl cusum.cpp)
 # The pair loop runs in parallel; the test holds it to one thread's answer.
-sqt_kernel_library(sqt_correlation_impl ON correlation.cpp isa_dispatch.cpp panel_avx2.cpp)
-sqt_kernel_library(sqt_order_events_impl OFF order_events.cpp)
-sqt_kernel_library(sqt_regimes_impl OFF regimes.cpp)
-sqt_kernel_library(sqt_reality_check_impl ON reality_check.cpp)
-sqt_kernel_library(sqt_price_factors_impl ON price_factors.cpp isa_dispatch.cpp panel_avx2.cpp)
+sqt_kernel_library(sqt_correlation_impl correlation.cpp isa_dispatch.cpp panel_avx2.cpp)
+sqt_kernel_library(sqt_order_events_impl order_events.cpp)
+sqt_kernel_library(sqt_regimes_impl regimes.cpp)
+sqt_kernel_library(sqt_reality_check_impl reality_check.cpp)
+sqt_kernel_library(sqt_price_factors_impl price_factors.cpp isa_dispatch.cpp panel_avx2.cpp)
 
-# See src/standard_quant_tools/_cpp/CMakeLists.txt's matching block for why
-# these flags are x86/x64-gated: they're x86-only and a hard compile error
-# on other toolchains, while rolling_beta_avx2.cpp's own source-level #if
-# guard already compiles a portable stub everywhere else.
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i686|X86|i386)$")
-    if(MSVC)
-        set_source_files_properties(
-            ${CMAKE_SOURCE_DIR}/src/standard_quant_tools/_cpp/src/rolling_beta_avx2.cpp
-            ${CMAKE_SOURCE_DIR}/src/standard_quant_tools/_cpp/src/panel_avx2.cpp
-            PROPERTIES COMPILE_OPTIONS "/arch:AVX2"
-        )
-    else()
-        set_source_files_properties(
-            ${CMAKE_SOURCE_DIR}/src/standard_quant_tools/_cpp/src/rolling_beta_avx2.cpp
-            PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma"
-        )
-        set_source_files_properties(
-            ${CMAKE_SOURCE_DIR}/src/standard_quant_tools/_cpp/src/panel_avx2.cpp
-            PROPERTIES COMPILE_OPTIONS "-mavx2"
-        )
-    endif()
-endif()
+sqt_configure_isa_sources()
 
 
 # ── Unit tests ────────────────────────────────────────────────────────────────
@@ -128,7 +107,7 @@ add_test(NAME cpp_hurst COMMAND test_hurst)
 
 # The same tests against rolling_hurst's plain-double four-window lanes, the
 # path a target without SSE2 compiles, held here to the same bits on x86.
-sqt_kernel_library(sqt_hurst_portable_quad_impl ON hurst.cpp)
+sqt_kernel_library(sqt_hurst_portable_quad_impl hurst.cpp)
 target_compile_definitions(sqt_hurst_portable_quad_impl PRIVATE SQT_PORTABLE_QUAD)
 sqt_cpp_test(test_hurst_portable_quad sqt_hurst_portable_quad_impl)
 add_test(NAME cpp_hurst_portable_quad COMMAND test_hurst_portable_quad)
@@ -148,6 +127,16 @@ add_test(NAME cpp_omp_policy COMMAND test_omp_policy)
 
 sqt_cpp_test(test_indicators sqt_indicators_impl)
 add_test(NAME cpp_indicators COMMAND test_indicators)
+
+sqt_cpp_test(test_equity_liquidity sqt_liquidity_impl)
+add_test(NAME cpp_equity_liquidity COMMAND test_equity_liquidity)
+
+# These tests compare panel outputs with independently computed rows.
+# Exercise multiple workers even for deliberately small fixtures.
+if(OpenMP_CXX_FOUND)
+    set_tests_properties(cpp_panel_stats cpp_indicators cpp_equity_liquidity
+        PROPERTIES ENVIRONMENT "SQT_NUM_THREADS=3;SQT_OMP_MIN_WORK=0")
+endif()
 
 sqt_cpp_test(test_cointegration sqt_cointegration_impl)
 add_test(NAME cpp_cointegration COMMAND test_cointegration)

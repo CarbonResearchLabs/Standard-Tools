@@ -22,6 +22,12 @@ project(sqt_core VERSION 0.1.0 LANGUAGES NONE)
 # turns every graceful skip below into a hard error.
 option(SQT_REQUIRE_NATIVE
        "Fail the build if the native extension cannot be built" OFF)
+option(SQT_REQUIRE_OPENMP_51
+       "Require an OpenMP 5.1+ compiler and a usable parallel runtime" OFF)
+if(SQT_REQUIRE_OPENMP_51)
+    # Also reject a missing compiler or pybind11 before entering _cpp.
+    set(SQT_REQUIRE_NATIVE ON)
+endif()
 
 # enable_language(... OPTIONAL), NOT check_language(). check_language runs a
 # SEPARATE try-compile that does not inherit the Visual Studio generator's own
@@ -33,6 +39,21 @@ option(SQT_REQUIRE_NATIVE
 #
 # enable_language(OPTIONAL) uses the real generator, so it agrees with the
 # build that follows it.
+
+# Prefer the standalone LLVM toolchain on a fresh Windows developer
+# configure. Preserve explicit compilers, toolchain files and cl-only
+# options. Packaging and Visual Studio generators choose their own driver.
+if(CMAKE_HOST_WIN32 AND CMAKE_GENERATOR STREQUAL "Ninja" AND NOT SKBUILD
+   AND NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX}
+   AND NOT CMAKE_TOOLCHAIN_FILE AND NOT CMAKE_CROSSCOMPILING
+   AND NOT SQT_OPENMP_LLVM AND NOT SQT_PGO_GENERATE AND NOT SQT_PGO_USE)
+    set(_sqt_llvm "$ENV{ProgramFiles}/LLVM")
+    if(EXISTS "${_sqt_llvm}/bin/clang-cl.exe" AND EXISTS "${_sqt_llvm}/bin/lld-link.exe"
+       AND EXISTS "${_sqt_llvm}/bin/libomp.dll" AND EXISTS "${_sqt_llvm}/lib/libomp.lib")
+        file(TO_CMAKE_PATH "${_sqt_llvm}/bin/clang-cl.exe" _sqt_clang)
+        set(CMAKE_CXX_COMPILER "${_sqt_clang}" CACHE FILEPATH "Local Windows compiler")
+    endif()
+endif()
 enable_language(CXX OPTIONAL)
 
 # Guard on CMAKE_CXX_COMPILER_ID, not CMAKE_CXX_COMPILER_LOADED alone.

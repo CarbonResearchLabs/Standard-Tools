@@ -63,19 +63,6 @@ static std::vector<double> white_noise(int n, unsigned seed = 42) {
     return out;
 }
 
-// Cumulative sum of white noise → random walk returns (H ≈ 0.5 on returns)
-static std::vector<double> random_walk_returns(int n, unsigned seed = 42) {
-    return white_noise(n, seed);  // returns are already white noise
-}
-
-// Linearly increasing series (strong trend → H close to 1 on returns of a ramp)
-static std::vector<double> trending_series(int n) {
-    std::vector<double> out(n);
-    for (int i = 0; i < n; ++i) out[i] = static_cast<double>(i) / n;
-    return out;
-}
-
-
 // ── Tests: log_sizes ─────────────────────────────────────────────────────────
 
 static void test_log_sizes_basic() {
@@ -497,7 +484,7 @@ static std::vector<double> awkward_series(int n, unsigned seed) {
 
 static void test_rolling_hurst_four_window_lanes_match_single_windows() {
     for (const char* method : {"dfa", "rs"}) {
-        for (const int window : {64, 101, 200}) {
+        for (const int window : {64, 101, 200, 252, 504}) {
             // Window counts 1 to 9 cover every count%4, then a long series
             // reaching each awkward stretch.
             for (int count : {1, 2, 3, 4, 5, 6, 7, 8, 9, 600}) {

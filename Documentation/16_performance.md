@@ -14,6 +14,94 @@ The [benchmark guide](../tests/bench/README.md)
 lists the runnable harnesses and the [changelog](../CHANGELOG.md) records
 the implementation changes.
 
+## Instruction-level changes
+
+Both builds used the same Clang 23.1.2 compiler, LLVM OpenMP 5.1, AVX2,
+Release settings and Python 3.12 on a Core i7-13620H. The earlier build
+already included the compiler change in the next section. These numbers
+isolate the subsequent kernel changes. Each column gives median elapsed
+milliseconds per Python call, including output allocation.
+
+| Workload | Before, 1 thread | After, 1 thread | Speedup | Before, 4 threads | After, 4 threads | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| Barrier paths, 16,384 pairs × 90 steps | 2.642 | 1.199 | 2.20× | 0.668 | 0.305 | 2.19× |
+| VWAP reversion, 200,000 bars | 0.596 | 0.392 | 1.52× | 0.600 | 0.356 | 1.69× |
+| American put, 2,000 steps | 0.721 | 0.487 | 1.48× | 0.687 | 0.413 | 1.67× |
+| Donchian, 200,000 bars | 0.582 | 0.415 | 1.40× | 0.592 | 0.358 | 1.65× |
+| Rolling Hurst DFA, 5,000 bars, window 252 | 10.652 | 7.864 | 1.35× | 3.329 | 2.503 | 1.33× |
+| Moving-block bootstrap, 20,000 paths × 252 days, block 20 | 15.777 | 13.112 | 1.20× | 6.929 | 6.354 | 1.09× |
+
+For each of the 35 [build workloads](../tests/bench/bench_build.py),
+two worker processes used the same CPU affinity and alternated order
+over six rounds. Each round included a warm-up and four timed calls per
+build. The thread count is a limit. Signal transitions and the American
+lattice are serial even in the four-thread column. All 35 serialized
+outputs were byte-identical between builds at both thread counts.
+
+The six rows highlight the targeted changes. Across all 35 workloads,
+22 had lower medians at each thread limit and the median speedup was
+1.01× at both limits. Rolling factor loadings and order lifetimes showed
+the two largest slowdowns, 5.6% and 10.3% respectively. Neither repeated
+over a further 72 calls per build, where both were within 2% of the
+previous implementation. The combined indicators call took 1–2% longer
+on that repeat. Small differences vary with scheduling and system load.
+
+- **Signals.** Four ordered entry and exit masks encode transitions as
+  carry bits. The scalar loop handles tails and machines without usable
+  AVX2. At 2,500 bars, native Donchian and VWAP took 2.93 and 2.43 µs
+  against 4.39 and 4.22 µs for warm Numba. At 256 bars Numba won both.
+  The Python caller prefers warm Numba below 1,024 bars and on scalar
+  CPUs, and avoids compilation on cold calls when native code is available.
+- **Options.** Four independent barrier pairs advance through time in
+  lockstep for eight or more steps, with scalar tails. The lattice uses
+  a packed maximum only when both inputs are ordered. The general maximum
+  preserves NaNs and exercise ties for the other cases.
+- **Hurst.** A 256-bit register holds four windows on AVX builds. Baseline
+  x64 builds retain two SSE2 registers. A negative sum of squared errors
+  still invokes the scalar cancellation check.
+- **Bootstrap.** Four seed chains use scalar integer multiplies where
+  AVX2 would need multiple operations per product. Contiguous portions
+  of the generator state can then be updated in parallel. Full paths
+  and terminal equity share the same seeded implementation.
+
+Disassembly of the linked Windows extension showed 1,805 sites using
+256-bit packed double arithmetic, up from 1,680. This count covers add,
+subtract, multiply, divide, square root, minimum and maximum. It measures
+static code, so use the timings above to judge throughput.
+
+## Windows compiler and OpenMP comparison
+
+This first comparison predates the instruction changes described above.
+The [Windows development preset](30_build_guide.md#windows-development-with-openmp-51)
+selects clang-cl and LLVM's libomp. The previous checkout used MSVC
+19.44 and vcomp. With CPython 3.12, both Release builds used AVX2,
+precise floating-point settings and passive OpenMP waiting. Clang 23.1.2
+reported OpenMP 5.1. The import tables confirmed the runtime in each case.
+
+We used one process per build to keep the runtimes separate. For each
+of the 35 deterministic [benchmark workloads](../tests/bench/bench_build.py),
+the processes alternated in four rounds, reversing the order each round.
+Each turn used one warm-up and four measurements. The table shows median
+milliseconds over 16 calls per build. All 35 serialized outputs matched
+exactly at one and four threads.
+
+| Workload | MSVC, 1 thread | Clang, 1 thread | MSVC, 4 threads | Clang, 4 threads |
+|---|---:|---:|---:|---:|
+| Rolling beta, 200,000 observations and a 60-bar window | 2.227 | 1.336 | 2.267 | 1.377 |
+| Strategy grid, 2,000 bars and 2,000 signals | 68.420 | 60.768 | 17.941 | 15.384 |
+| Ordered ranks, 300,000 by 3 | 13.013 | 8.078 | 4.114 | 2.746 |
+| Portfolio simulation, 1,000 by 2,000 | 2.387 | 2.147 | 2.461 | 2.072 |
+| Equity liquidity, 1,000 by 500 | 15.361 | 16.186 | 4.433 | 4.497 |
+| Forward simulation, 20,000 paths of 252 steps | 11.830 | 13.723 | 6.447 | 8.173 |
+| American put, 2,000 steps | 0.573 | 0.694 | 0.593 | 0.732 |
+
+Clang had the lower median in 25 of 35 workloads at each thread count.
+The median of the 35 MSVC-to-Clang time ratios was 1.10 at one thread
+and 1.08 at four. Forward simulation and lattice pricing both slowed down.
+This comparison changes the compiler and runtime together. The ratios
+include code generation and scheduling effects. Several kernels remain
+serial even with a four-thread limit.
+
 ## Native kernels and Python callers
 
 These measurements compare the Release extension with `6fa43a1` on
@@ -623,21 +711,11 @@ Smaller wins, all bit-identical unless noted:
 - the block-bootstrap Sharpe draws, 3–11×;
 - the futures hedge backtest, about 3×.
 
-**A sixth honest finding: the branch-free state machines still trail warm
-numba at grid sizes.** The Donchian and VWAP-reversion loops were rewritten
-under the fourth finding's rules: masks instead of if/else, and the IEEE
-self-compare instead of `std::isnan`. At 200,000 bars they now tie numba
-(Donchian 635 against 609 µs), and the VWAP loop is faster (605 against
-1,097 µs). At 2,500 bars they are still about half numba's speed (6.9
-against 3.6 µs). About 1 µs of that is the binding's argument handling,
-which numba's in-process call does not pay. The position has since been
-kept as an unsigned stepped by `k ^ (in_pos & m)`, with `k` and `m` taken
-from the bar's own compares, so one AND and one XOR sit on the carried
-chain: the Python call went from 8.2–9.1 to 6.4–6.5 µs (Donchian) and
-7.2–8.4 to 5.1–5.3 µs (VWAP) at 2,500 bars, and 1.2–1.3× faster at
-200,000, against numba's 4.3–4.9 µs on the same core, with the same
-output bits. So the dispatch is unchanged: the native kernel serves a cold
-process, and numba serves a process that has already compiled it.
+**Signal dispatch before the AVX2 pass.** The earlier scalar Donchian
+loop took 6.9 µs on 2,500 bars against 3.6 µs for warm Numba. The
+dispatcher therefore preferred any compiled Numba signature. The
+[updated measurements](#instruction-level-changes) explain
+the new choice by input size and CPU.
 
 **The delta-hedge simulation's `exp`.** Each path compounds one
 `math.exp` factor per hedge, and that used to be a Python call per value.

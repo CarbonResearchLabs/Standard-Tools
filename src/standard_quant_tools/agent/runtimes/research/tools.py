@@ -135,6 +135,7 @@ from standard_quant_tools.data.quality import (
 from standard_quant_tools.data.ratios import implausible_value_warnings
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.indicators.momentum import rsi, stochastic_oscillator
+from standard_quant_tools.indicators.panel import _uses_native_panel
 from standard_quant_tools.indicators.panel import (
     technical_indicators_panel as _technical_indicators_panel,
 )
@@ -290,6 +291,16 @@ def analyze_stock_risk(input_data: AnalysisInput) -> AnalysisResult:
     return result
 
 
+def _latest_complete_row(values: np.ndarray) -> Optional[np.ndarray]:
+    """Equivalent to the last row after dropna, keeping all fields on one bar."""
+    if not len(values):
+        return None
+    if not np.isnan(values[-1]).any():
+        return values[-1]
+    complete = np.flatnonzero(~np.isnan(values).any(axis=1))
+    return values[complete[-1]] if complete.size else None
+
+
 def get_technical_analysis(input_data: TechnicalInput) -> TechnicalResult:
     """
     Run a configurable set of indicators and return the last bar's values
@@ -306,6 +317,11 @@ def get_technical_analysis(input_data: TechnicalInput) -> TechnicalResult:
     with collect_served_bars() as served:
         df = provider.get_ohlcv(
             input_data.symbol, input_data.start_date, input_data.end_date
+        )
+    if df.empty:
+        raise ValidationError(
+            f"get_technical_analysis: no OHLCV returned for {input_data.symbol} "
+            "in the requested range."
         )
     close = df["Close"]
     high = df["High"]
@@ -331,24 +347,36 @@ def get_technical_analysis(input_data: TechnicalInput) -> TechnicalResult:
         # bar into every later value. Only the columns the requested
         # indicators read are checked, so this refuses exactly what the
         # per-indicator path would. NaN is left to the kernel, as a gap.
-        fused_columns = {"Close": close}
+        close_arr = close.to_numpy(dtype=np.float64)
+        fused_columns = {"Close": close_arr}
         if fusable_requested & {"adx", "stochastic"}:
-            fused_columns.update(High=high, Low=low)
+            fused_columns.update(
+                High=high.to_numpy(dtype=np.float64),
+                Low=low.to_numpy(dtype=np.float64),
+            )
         for column, values in fused_columns.items():
-            n_inf = int(np.isinf(values.to_numpy(dtype=np.float64)).sum())
-            if n_inf:
+            infinite = np.isinf(values)
+            if infinite.any():
                 raise ValidationError(
-                    f"get_technical_analysis: {input_data.symbol} has {n_inf} "
+                    f"get_technical_analysis: {input_data.symbol} has {int(infinite.sum())} "
                     f"infinite {column} value(s) in the requested range. An "
                     "infinity is not a price, and RSI and ADX would carry it "
                     "into every later bar. Request a range that excludes the "
                     "bad bar, or inspect it with get_data_quality_report."
                 )
+            # A gap is valid, but @validate_series refuses a whole missing
+            # history. Avoid a second scan when the latest price is present.
+            if np.isnan(values[-1]) and np.isnan(values).all():
+                raise ValidationError(
+                    f"get_technical_analysis: {input_data.symbol} {column} "
+                    "contains no observations (every value is NaN)."
+                )
         try:
-            close_arr = close.to_numpy(dtype=np.float64)
+            # The binding requires three equally sized arrays. Neither RSI
+            # nor Bollinger reads high or low, so reuse close for unused slots.
             fused = _cpp_core.technical_indicators(
-                high.to_numpy(dtype=np.float64),
-                low.to_numpy(dtype=np.float64),
+                fused_columns.get("High", close_arr),
+                fused_columns.get("Low", close_arr),
                 close_arr,
                 compute_rsi="rsi" in fusable_requested,
                 compute_adx="adx" in fusable_requested,
@@ -359,9 +387,8 @@ def get_technical_analysis(input_data: TechnicalInput) -> TechnicalResult:
             if "bollinger_bands" in fused:
                 # Same flat-window answer as bollinger_bands(close), which
                 # the per-indicator path below calls with period 20.
-                fused["bollinger_bands"] = collapse_flat_windows(
-                    close_arr, np.array(fused["bollinger_bands"]), 20
-                )
+                # The binding returns a new writable array for each result.
+                collapse_flat_windows(close_arr, fused["bollinger_bands"], 20)
             logger.debug(
                 "[tech_analysis] fused technical_indicators path for %s",
                 sorted(fusable_requested),
@@ -400,41 +427,35 @@ def get_technical_analysis(input_data: TechnicalInput) -> TechnicalResult:
 
     if "rsi" in requested:
         if fused is not None and "rsi" in fused:
-            r = pd.Series(fused["rsi"], index=close.index).dropna()
+            r = fused["rsi"]
         else:
-            r = rsi(close, 14).dropna()
-        if not r.empty:
-            last_rsi = float(r.iloc[-1])
+            r = rsi(close, 14).to_numpy()
+        rsi_row = _latest_complete_row(r[:, None])
+        if rsi_row is not None:
+            last_rsi = float(rsi_row[0])
             last_vals["rsi_14"] = round(last_rsi, 2)
             signals["rsi_oversold"] = last_rsi < 30
             signals["rsi_overbought"] = last_rsi > 70
 
     if "stochastic" in requested:
         if fused is not None and "stochastic_oscillator" in fused:
-            arr = fused["stochastic_oscillator"]
-            stoch = pd.DataFrame(
-                {"Stoch_K": arr[:, 0], "Stoch_D": arr[:, 1]}, index=close.index
-            )
+            stoch = fused["stochastic_oscillator"]
         else:
-            stoch = stochastic_oscillator(high, low, close)
-        k = last_finite(stoch["Stoch_K"], "Stoch_K")
-        d = last_finite(stoch["Stoch_D"], "Stoch_D")
+            stoch = stochastic_oscillator(high, low, close).to_numpy()
+        k = last_finite(stoch[:, 0], "Stoch_K")
+        d = last_finite(stoch[:, 1], "Stoch_D")
         last_vals["stoch_k"] = round(k, 2)
         last_vals["stoch_d"] = round(d, 2)
         signals["stoch_oversold"] = k < 20 and d < 20
 
     if "bollinger" in requested:
         if fused is not None and "bollinger_bands" in fused:
-            arr = fused["bollinger_bands"]
-            bb = pd.DataFrame(
-                {"BB_Upper": arr[:, 0], "BB_Middle": arr[:, 1], "BB_Lower": arr[:, 2]},
-                index=close.index,
-            )
+            bb = fused["bollinger_bands"]
         else:
-            bb = bollinger_bands(close)
-        upper = last_finite(bb["BB_Upper"], "BB_Upper")
-        middle = last_finite(bb["BB_Middle"], "BB_Middle")
-        lower = last_finite(bb["BB_Lower"], "BB_Lower")
+            bb = bollinger_bands(close).to_numpy()
+        upper = last_finite(bb[:, 0], "BB_Upper")
+        middle = last_finite(bb[:, 1], "BB_Middle")
+        lower = last_finite(bb[:, 2], "BB_Lower")
         last_vals["bb_upper"] = round(upper, 4)
         last_vals["bb_middle"] = round(middle, 4)
         last_vals["bb_lower"] = round(lower, 4)
@@ -461,21 +482,17 @@ def get_technical_analysis(input_data: TechnicalInput) -> TechnicalResult:
 
     if "adx" in requested:
         if fused is not None and "adx" in fused:
-            arr = fused["adx"]
-            adx_df = pd.DataFrame(
-                {"DI_Plus": arr[:, 0], "DI_Minus": arr[:, 1], "ADX": arr[:, 2]},
-                index=close.index,
-            ).dropna()
+            directional = fused["adx"]
         else:
-            adx_df = adx(high, low, close).dropna()
-        if not adx_df.empty:
-            last_vals["adx"] = round(float(adx_df["ADX"].iloc[-1]), 2)
-            last_vals["di_plus"] = round(float(adx_df["DI_Plus"].iloc[-1]), 2)
-            last_vals["di_minus"] = round(float(adx_df["DI_Minus"].iloc[-1]), 2)
-            signals["strong_trend"] = float(adx_df["ADX"].iloc[-1]) > 25
-            signals["bullish_di"] = float(adx_df["DI_Plus"].iloc[-1]) > float(
-                adx_df["DI_Minus"].iloc[-1]
-            )
+            directional = adx(high, low, close).to_numpy()
+        adx_row = _latest_complete_row(directional)
+        if adx_row is not None:
+            plus, minus, strength = map(float, adx_row)
+            last_vals["adx"] = round(strength, 2)
+            last_vals["di_plus"] = round(plus, 2)
+            last_vals["di_minus"] = round(minus, 2)
+            signals["strong_trend"] = strength > 25
+            signals["bullish_di"] = plus > minus
 
     if "williams_r" in requested:
         wr = williams_r(high, low, close).dropna()
@@ -2188,13 +2205,7 @@ def get_technical_panel(input_data: TechnicalPanelInput) -> TechnicalPanelResult
                 to_save, input_data.persist_run_id, f"panel_{name}", overwrite=True
             )
 
-    from standard_quant_tools.indicators import panel as _panel_module
-
-    execution_path = (
-        "C++"
-        if (_panel_module.HAS_CPP and _panel_module._cpp_core is not None)
-        else "per-ticker"
-    )
+    execution_path = "C++" if _uses_native_panel(frames) else "per-ticker"
     longest_lookback = max(
         (
             input_data.rsi_period if "rsi" in input_data.indicators else 0,

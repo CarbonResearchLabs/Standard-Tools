@@ -4,6 +4,7 @@
 #include "sqt/numerics.hpp"
 #include "sqt/omp_policy.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -37,15 +38,11 @@ std::uint64_t path_seed(std::uint64_t base_seed, int i) {
     return splitmix64(mix_state);
 }
 
-// std::mt19937_64 -- the standard's constants, seeding, twist and
-// tempering, so one seed gives the same stream -- with the seeding and the
-// first twist done as the stream reaches them. The standard engine seeds
-// all 312 words and twists all 312 before its first value, a serial chain
-// of multiplies that cost about 770 ns a path, where compounding 252 days
-// costs about 250. But value i of the first block reads only seeded words
-// i, i + 1 and i + 156, so a path drawing k < 156 values needs 156 + k
-// words seeded and k twisted. From the second block on, the twist is the
-// standard's whole-block one.
+// A path needs ceil(horizon / block_size) draws, plus any draws repeated
+// by the distribution. Twist the expected prefix in bulk. For k < 156,
+// draw i only needs seed words i, i + 1 and i + 156, so we can seed
+// 156 + k words and twist k. If a rejection consumes that prefix early,
+// finish the block on demand. Later blocks always use the full state.
 //
 // The value stream is the standard engine's, and the distribution only
 // ever calls operator(), min() and max(), so every standard library's
@@ -70,12 +67,20 @@ public:
     static void seed_four(Mt19937_64OnDemand* engines, const std::uint64_t* seeds,
                           int words) {
         std::uint64_t p0 = seeds[0], p1 = seeds[1], p2 = seeds[2], p3 = seeds[3];
-        for (int j = 0; j < 4; ++j) engines[j].seed(seeds[j]);
+        for (int j = 0; j < 4; ++j) engines[j].words_[0] = seeds[j];
         std::uint64_t* w0 = engines[0].words_;
         std::uint64_t* w1 = engines[1].words_;
         std::uint64_t* w2 = engines[2].words_;
         std::uint64_t* w3 = engines[3].words_;
         for (int w = 1; w < words; ++w) {
+#if defined(__clang__) && defined(__x86_64__) && defined(__AVX2__) && !defined(__AVX512DQ__)
+            // AVX2 has no packed 64-bit multiply. Clang's SLP pass otherwise
+            // replaces four independent imul chains with three vpmuludq,
+            // shifts, adds and lane extracts per iteration. This empty
+            // constraint keeps the recurrence in general-purpose registers.
+            // A loop vectorization pragma alone does not control SLP.
+            __asm__("" : "+r"(p0), "+r"(p1), "+r"(p2), "+r"(p3));
+#endif
             p0 = seed_word(p0, w);
             p1 = seed_word(p1, w);
             p2 = seed_word(p2, w);
@@ -85,31 +90,15 @@ public:
             w2[w] = p2;
             w3[w] = p3;
         }
-        if (words > 1)
-            for (int j = 0; j < 4; ++j) engines[j].seeded_ = words;
-    }
-
-    // Starts the stream of `s`: word 0 only; the rest are seeded when read.
-    void seed(std::uint64_t s) {
-        words_[0] = s;
-        seeded_ = 1;
-        next_ = 0;
-        first_block_ = true;
+        for (int j = 0; j < 4; ++j) {
+            engines[j].ready_ = words == kWords ? kWords : words - kShift;
+            engines[j].twist_from(0);
+            engines[j].next_ = 0;
+        }
     }
 
     result_type operator()() {
-        if (first_block_) {
-            if (next_ < kWords) {
-                seed_to(next_ < kWords - kShift ? next_ + kShift + 1 : kWords);
-                twist(next_);
-                return temper(words_[next_++]);
-            }
-            first_block_ = false;
-        }
-        if (next_ >= kWords) {
-            for (int i = 0; i < kWords; ++i) twist(i);
-            next_ = 0;
-        }
+        if (next_ == ready_) refill();
         return temper(words_[next_++]);
     }
 
@@ -126,29 +115,43 @@ private:
         return y ^ (y >> 43);
     }
 
-    // Seeds the words below `k` that are not seeded yet.
-    void seed_to(int k) {
-        std::uint64_t prev = words_[seeded_ - 1];
-        for (int i = seeded_; i < k; ++i) {
-            prev = seed_word(prev, i);
-            words_[i] = prev;
-        }
-        if (k > seeded_) seeded_ = k;
+    static std::uint64_t join(std::uint64_t current, std::uint64_t next) {
+        const std::uint64_t y = (current & 0xFFFFFFFF80000000ULL) |
+                                (next & 0x7FFFFFFFULL);
+        return (y >> 1) ^ ((y & 1ULL) ? 0xB5026F5AA96619E9ULL : 0ULL);
     }
 
-    // The standard's twist of word i. Word i + 1 and word i + 156 wrap to
-    // the start of the block, already twisted, as they do in the standard.
-    void twist(int i) {
-        const std::uint64_t y = (words_[i] & 0xFFFFFFFF80000000ULL) |
-                                (words_[(i + 1) % kWords] & 0x7FFFFFFFULL);
-        const std::uint64_t ya = (y >> 1) ^ ((y & 1ULL) ? 0xB5026F5AA96619E9ULL : 0ULL);
-        words_[i] = words_[(i + kShift) % kWords] ^ ya;
+    // The second half reads the already twisted first half. Splitting
+    // at the wrap removes both per-word modulo operations and gives the
+    // compiler contiguous ranges to vectorize. The final word reads the
+    // already twisted word zero.
+    void twist_from(int start) {
+        const int stop = std::min(kShift, ready_);
+        for (int i = start; i < stop; ++i)
+            words_[i] = words_[i + kShift] ^ join(words_[i], words_[i + 1]);
+        if (ready_ == kWords) {
+            for (int i = kShift; i < kWords - 1; ++i)
+                words_[i] = words_[i - kShift] ^ join(words_[i], words_[i + 1]);
+            words_[kWords - 1] = words_[kShift - 1] ^ join(words_[kWords - 1], words_[0]);
+        }
+    }
+
+    void refill() {
+        if (ready_ < kWords) {
+            // Only [0, ready_) was twisted. The last seeded word is
+            // still intact at ready_ + kShift - 1. Resume at next_.
+            for (int i = ready_ + kShift; i < kWords; ++i)
+                words_[i] = seed_word(words_[i - 1], i);
+            ready_ = kWords;
+        } else {
+            next_ = 0;
+        }
+        twist_from(next_);
     }
 
     std::uint64_t words_[kWords];
-    int seeded_ = 0;
-    int next_ = 0;
-    bool first_block_ = true;
+    int next_;
+    int ready_;
 };
 
 // Paths are seeded this many at a time (Mt19937_64OnDemand::seed_four).
@@ -175,9 +178,8 @@ void seed_paths(Mt19937_64OnDemand* engines, std::uint64_t base_seed, int first,
     Mt19937_64OnDemand::seed_four(engines, seeds, words);
 }
 
-}  // namespace
-
-bool simulate_forward_paths_into(
+template <bool terminal>
+bool forward_paths_impl(
     const double* SQT_RESTRICT values,
     std::size_t   hist_n,
     int           horizon_days,
@@ -211,16 +213,17 @@ bool simulate_forward_paths_into(
     // the paths kSeedLanes at a time: their engines are seeded together
     // (seed_paths), then each path runs as it always has. A path's values
     // depend only on its own seed, so which paths share a group or a thread
-    // changes nothing. Each block's sampled values are consumed directly
-    // into `row[]` as they're drawn (bounded by `t < horizon`, the
-    // truncation the last, possibly-partial block needs) -- no
-    // intermediate buffer, no second pass reading it back.
+    // changes nothing. Both output modes compound in the original order;
+    // terminal mode compiles out the daily stores.
 #ifdef _OPENMP
     // Work-based, not count-based, and capped by SQT_NUM_THREADS. The
     // reasoning -- why `if(<count> > 1)` is both too eager and too greedy,
     // with the measurements -- lives once in omp_policy.hpp's header
     // comment rather than being restated at each call site.
-    const sqt::omp_policy::parallel_call omp_call(static_cast<std::size_t>(n_simulations), horizon, sqt::omp_policy::cost::bootstrap_paths);
+    const sqt::omp_policy::parallel_call omp_call(
+        static_cast<std::size_t>(n_simulations), horizon,
+        terminal ? sqt::omp_policy::cost::bootstrap_terminal
+                 : sqt::omp_policy::cost::bootstrap_paths);
     #pragma omp parallel if(omp_call.parallel()) num_threads(sqt::omp_policy::max_threads() > 0 ? sqt::omp_policy::max_threads() : omp_get_max_threads())
 #endif
     {
@@ -235,32 +238,53 @@ bool simulate_forward_paths_into(
             seed_paths(gens, base_seed, first, n_simulations, seed_words);
             for (int j = 0; j < kSeedLanes && j < n_simulations - first; ++j) {
                 const int i = first + j;
-                // dist is reused across paths (constructed once per thread),
-                // so reseeding the engine alone is not enough to guarantee
-                // the documented "same seed and inputs give bit-identical
-                // output". The standard permits uniform_int_distribution to
-                // carry state between calls; no major implementation does
-                // for this case, which is why the thread-count-independence
-                // test passes -- but that makes the guarantee an accident of
-                // the standard library rather than a property of this code.
-                // reset() costs nothing per path and makes it a property.
+                // A distribution may carry state. Reset it on each path
+                // so the path depends only on its own seed and inputs.
                 dist.reset();
 
                 double equity = initial_capital;
-                double* row = out + static_cast<std::size_t>(i) * horizon;
-                std::size_t t = 0;
-                while (t < horizon) {
-                    const std::size_t start = dist(gens[j]);
-                    for (std::size_t k = 0; k < block && t < horizon; ++k, ++t) {
-                        equity *= (1.0 + values[start + k]);
-                        row[t] = equity;
+                double* row = out + static_cast<std::size_t>(i) * (terminal ? 1 : horizon);
+                if (block == 1) {
+                    for (std::size_t t = 0; t < horizon; ++t) {
+                        equity *= (1.0 + values[dist(gens[j])]);
+                        if constexpr (!terminal) row[t] = equity;
+                    }
+                } else {
+                    // Clip the last block once, keeping the daily loop
+                    // free of a second bounds check.
+                    for (std::size_t t = 0; t < horizon;) {
+                        const double* sample = values + dist(gens[j]);
+                        const std::size_t count = std::min(block, horizon - t);
+                        for (std::size_t k = 0; k < count; ++k) {
+                            equity *= (1.0 + sample[k]);
+                            if constexpr (!terminal) row[t + k] = equity;
+                        }
+                        t += count;
                     }
                 }
+                if constexpr (terminal) *row = equity;
             }
         }
     }
 
     return true;
+}
+
+}  // namespace
+
+bool simulate_forward_paths_into(
+    const double* SQT_RESTRICT values,
+    std::size_t   hist_n,
+    int           horizon_days,
+    int           n_simulations,
+    int           block_size,
+    double        initial_capital,
+    unsigned long long seed,
+    bool          has_seed,
+    double* SQT_RESTRICT       out)
+{
+    return forward_paths_impl<false>(values, hist_n, horizon_days, n_simulations, block_size,
+                                     initial_capital, seed, has_seed, out);
 }
 
 std::vector<double> simulate_forward_paths(
@@ -291,20 +315,8 @@ std::vector<double> simulate_forward_paths(
 
 // ── Terminal-only variant ─────────────────────────────────────────────────
 //
-// Identical RNG/block-bootstrap core to simulate_forward_paths_into --
-// same per-path seed derivation, same block-draw/concatenate/cumprod
-// logic, in the same order -- except the per-bar equity value is never
-// written to an output buffer, only tracked in the `equity` scalar, which
-// is written once (out_terminal[i]) after the horizon loop completes. For
-// memory-constrained large-simulation use (e.g. n_simulations=1,000,000 x
-// horizon_days=252 would be a ~2GB full path matrix) where only the
-// terminal distribution is actually needed, not the full per-day paths.
-// Deliberately a near-duplicate of simulate_forward_paths_into rather than
-// refactored to share a common inner loop -- keeping each function's body
-// a flat, directly-readable single pass (this project's established
-// per-kernel style) outweighs the small duplication here, and it avoids
-// any risk of an abstraction subtly perturbing either function's already-
-// verified RNG/accumulation order.
+// Keep only each path's final equity. A full matrix of one million
+// 252-day paths would occupy about 2 GB.
 bool simulate_forward_paths_terminal_into(
     const double* SQT_RESTRICT values,
     std::size_t   hist_n,
@@ -316,60 +328,8 @@ bool simulate_forward_paths_terminal_into(
     bool          has_seed,
     double* SQT_RESTRICT       out_terminal)
 {
-    if (horizon_days <= 0 || n_simulations <= 0) return false;
-
-    if (hist_n == 0 || block_size <= 0 ||
-        static_cast<std::size_t>(block_size) > hist_n ||
-        !(initial_capital > 0.0) || !std::isfinite(initial_capital)) {
-        return false;  // caller must not trust `out_terminal`'s contents
-    }
-
-    const std::size_t block = static_cast<std::size_t>(block_size);
-    const std::size_t horizon = static_cast<std::size_t>(horizon_days);
-    const std::size_t max_start = hist_n - block;
-
-    std::uint64_t base_seed = has_seed
-        ? static_cast<std::uint64_t>(seed)
-        : static_cast<std::uint64_t>(
-              std::chrono::steady_clock::now().time_since_epoch().count());
-    const int n_groups = (n_simulations - 1) / kSeedLanes + 1;
-    const int seed_words = words_for_draws(horizon, block);
-
-#ifdef _OPENMP
-    // Work-based, not count-based, and capped by SQT_NUM_THREADS. The
-    // reasoning -- why `if(<count> > 1)` is both too eager and too greedy,
-    // with the measurements -- lives once in omp_policy.hpp's header
-    // comment rather than being restated at each call site.
-    const sqt::omp_policy::parallel_call omp_call(static_cast<std::size_t>(n_simulations), horizon, sqt::omp_policy::cost::bootstrap_terminal);
-    #pragma omp parallel if(omp_call.parallel()) num_threads(sqt::omp_policy::max_threads() > 0 ? sqt::omp_policy::max_threads() : omp_get_max_threads())
-#endif
-    {
-        Mt19937_64OnDemand gens[kSeedLanes];
-        std::uniform_int_distribution<std::size_t> dist(0, max_start);
-
-#ifdef _OPENMP
-        #pragma omp for schedule(guided)
-#endif
-        for (int group = 0; group < n_groups; ++group) {
-            const int first = group * kSeedLanes;
-            seed_paths(gens, base_seed, first, n_simulations, seed_words);
-            for (int j = 0; j < kSeedLanes && j < n_simulations - first; ++j) {
-                dist.reset();  // see simulate_forward_paths_into's matching note
-
-                double equity = initial_capital;
-                std::size_t t = 0;
-                while (t < horizon) {
-                    const std::size_t start = dist(gens[j]);
-                    for (std::size_t k = 0; k < block && t < horizon; ++k, ++t) {
-                        equity *= (1.0 + values[start + k]);
-                    }
-                }
-                out_terminal[static_cast<std::size_t>(first + j)] = equity;
-            }
-        }
-    }
-
-    return true;
+    return forward_paths_impl<true>(values, hist_n, horizon_days, n_simulations, block_size,
+                                    initial_capital, seed, has_seed, out_terminal);
 }
 
 std::vector<double> simulate_forward_paths_terminal(

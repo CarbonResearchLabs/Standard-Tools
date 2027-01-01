@@ -11,6 +11,7 @@
  */
 
 #include "sqt/signal_state_machines.hpp"
+#include "sqt/isa_dispatch.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -183,12 +184,44 @@ static void test_vwap_stays_flat_without_sufficient_drop() {
 
 // ── Both machines against the plain if/else reading of their rules ─────────
 //
-// The kernels step the position as k ^ (in_pos & m) from the bar's own
-// compares. This walks the rules the obvious way -- a NaN band or VWAP
-// carries the position, a flat book enters, a long one leaves -- over
-// random bars with NaN warm-ups, NaN holes in the bands and in the close,
-// and exact ties on both bands.
+// Exercise every sequence of four transitions and a trailing bar, with
+// either state coming from the previous group. Offsets deliberately avoid
+// any assumption of 32-byte alignment. A hold has a missing low band in
+// Donchian, which must suppress even an otherwise valid entry.
+static void test_every_transition_across_group_boundaries() {
+    for (int initial : {0, 1}) {
+        for (unsigned pattern = 0; pattern < 243; ++pattern) {  // 3^5
+            double price[10]{}, high[10]{}, low[10]{}, mean[10]{}, expected[10]{};
+            unsigned code = pattern;
+            bool held = false;
+            for (int i = 1; i <= 9; ++i) {
+                const unsigned action = i < 5 ? (initial ? 1u : 2u) : code % 3;
+                if (i >= 5) code /= 3;
+                // Entry, hold, and exit use the same close on both machines.
+                // The exit is a tie at a flat channel and at zero threshold.
+                price[i] = action == 2 ? 100.0 : 99.0;
+                high[i]  = price[i];
+                low[i]   = action == 0 ? kNaN : (action == 1 ? 98.0 : 100.0);
+                mean[i]  = action == 0 ? kNaN : 100.0;
+                if (action) held = action == 1;
+                expected[i] = held ? 1.0 : 0.0;
+            }
+            double donch[11]{}, vw[11]{};
+            donch[0] = vw[0] = donch[10] = vw[10] = -1.0;
+            sqt::donchian_state_machine_into(price + 1, high + 1, low + 1, 9, donch + 1);
+            sqt::vwap_reversion_state_machine_into(price + 1, mean + 1, 0.0, 9, vw + 1);
+            CHECK(donch[0] == -1.0 && donch[10] == -1.0);
+            CHECK(vw[0] == -1.0 && vw[10] == -1.0);
+            for (int i = 1; i <= 9; ++i) {
+                CHECK(donch[i] == expected[i] && !std::signbit(donch[i]));
+                CHECK(vw[i] == expected[i] && !std::signbit(vw[i]));
+            }
+        }
+    }
+}
 
+// Also compare the simple rules over random bars with NaN warm-ups,
+// missing bands and closes, and exact ties on both bands.
 static double lcg_uniform(unsigned long long& state) {
     state = state * 6364136223846793005ULL + 1442695040888963407ULL;
     return static_cast<double>(state >> 11) / 9007199254740992.0;  // [0, 1)
@@ -196,7 +229,7 @@ static double lcg_uniform(unsigned long long& state) {
 
 static void test_machines_match_the_if_else_rules() {
     unsigned long long state = 4321;
-    for (const std::size_t n : {1u, 2u, 3u, 17u, 1000u}) {
+    for (const std::size_t n : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 9u, 17u, 1000u}) {
         std::vector<double> close(n), hi(n), lo(n), vwap(n);
         for (std::size_t i = 0; i < n; ++i) {
             close[i] = 100.0 + std::floor(lcg_uniform(state) * 8.0);
@@ -242,7 +275,14 @@ int main() {
     test_vwap_nan_does_not_update_state();
     test_vwap_stays_flat_without_sufficient_drop();
 
+    test_every_transition_across_group_boundaries();
     test_machines_match_the_if_else_rules();
+    // Repeat the same transition and tail checks on the scalar path,
+    // including on a host where the portable build auto-selects AVX2.
+    sqt::force_isa_features_for_testing({false, false});
+    test_every_transition_across_group_boundaries();
+    test_machines_match_the_if_else_rules();
+    sqt::reset_isa_features_override_for_testing();
 
     std::printf("\n%d / %d tests passed.\n",
                 g_tests_run - g_tests_failed, g_tests_run);

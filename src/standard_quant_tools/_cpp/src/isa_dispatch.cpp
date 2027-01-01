@@ -38,101 +38,59 @@ unsigned long long xgetbv0() {
 #endif
 
 IsaFeatures detect_isa_features_real() {
-    IsaFeatures f{false, false};
-
 #if SQT_ARCH_X86
-    bool osxsave = false;
-    unsigned long long xcr0 = 0;
-
+    unsigned leaf1_ecx = 0, leaf7_ebx = 0;
 #if defined(_MSC_VER)
     int regs[4] = {0, 0, 0, 0};
     __cpuid(regs, 0);
     const int max_leaf = regs[0];
     if (max_leaf >= 1) {
         __cpuid(regs, 1);
-        // FMA: ECX bit 12. OSXSAVE: ECX bit 27.
-        f.fma = (regs[2] & (1 << 12)) != 0;
-        osxsave = (regs[2] & (1 << 27)) != 0;
+        leaf1_ecx = static_cast<unsigned>(regs[2]);
     }
     if (max_leaf >= 7) {
         __cpuidex(regs, 7, 0);
-        // AVX2: EBX bit 5.
-        f.avx2 = (regs[1] & (1 << 5)) != 0;
+        leaf7_ebx = static_cast<unsigned>(regs[1]);
     }
-    if (osxsave) xcr0 = _xgetbv(0);
-#elif defined(__GNUC__) || defined(__clang__)
+    return detail::decode_x86_isa(leaf1_ecx, leaf7_ebx, [] { return _xgetbv(0); });
+#else
     unsigned int eax, ebx, ecx, edx;
     unsigned int max_leaf = __get_cpuid_max(0, nullptr);
     if (max_leaf >= 1 && __get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
-        f.fma = (ecx & (1u << 12)) != 0;
-        osxsave = (ecx & (1u << 27)) != 0;
+        leaf1_ecx = ecx;
     }
     if (max_leaf >= 7 && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
-        f.avx2 = (ebx & (1u << 5)) != 0;
+        leaf7_ebx = ebx;
     }
-    if (osxsave) xcr0 = xgetbv0();
+    return detail::decode_x86_isa(leaf1_ecx, leaf7_ebx, xgetbv0);
 #endif
-
-    // CPUID can report AVX2/FMA hardware support even when the OS hasn't
-    // enabled AVX register-state saving (rare but real -- some hypervisors/
-    // sandboxes disable it). XCR0 bits 1 (SSE) and 2 (AVX) must both be set
-    // for the OS to actually preserve the wide YMM registers across context
-    // switches; using AVX2 instructions without that support is undefined
-    // behavior, not a graceful fallback.
-    const bool os_avx_state = osxsave && ((xcr0 & 0x6ULL) == 0x6ULL);
-    if (!os_avx_state) {
-        f.avx2 = false;
-        f.fma = false;
-    }
-#endif  // SQT_ARCH_X86
-
-    // AVX2 without FMA is possible on real hardware but not useful for the
-    // fused-multiply-add kernel this dispatch targets -- treat "avx2" here
-    // as "AVX2 and FMA both available," which is what rolling_beta_avx2.cpp
-    // actually requires.
-    f.avx2 = f.avx2 && f.fma;
-    return f;
+#else
+    return {false, false};
+#endif
 }
 
-// Override state for testing: independent atomics for the active flag and
-// each forced feature bit, so the {active, avx2, fma} triple can be read
-// without ever exposing a plain (non-atomic) struct to concurrent access --
-// unlike a single non-atomic IsaFeatures paired with only an atomic
-// "active" flag, which is a data race a thread-safety analysis (e.g.
-// ThreadSanitizer) would flag even though today's tests only call this
-// sequentially.
-std::atomic<bool> g_override_active{false};
-std::atomic<bool> g_override_avx2{false};
-std::atomic<bool> g_override_fma{false};
+// A single atomic mask avoids mixing bits from separate overrides.
+// Relaxed ordering suffices because the mask publishes no other data.
+constexpr unsigned kAvx2 = 1u;
+constexpr unsigned kFma = 2u;
+constexpr unsigned kAll = kAvx2 | kFma;
+std::atomic<unsigned> g_allowed{kAll};
 
 }  // namespace
 
 IsaFeatures detect_isa_features() {
     static const IsaFeatures real = detect_isa_features_real();
-    if (g_override_active.load(std::memory_order_acquire)) {
-        return IsaFeatures{g_override_avx2.load(std::memory_order_acquire),
-                            g_override_fma.load(std::memory_order_acquire)};
-    }
-    return real;
+    const unsigned mask = g_allowed.load(std::memory_order_relaxed);
+    return {real.avx2 && mask == kAll, real.fma && (mask & kFma) != 0};
 }
 
 void force_isa_features_for_testing(IsaFeatures f) {
-    // Apply the SAME conflation detect_isa_features_real() applies: "avx2"
-    // throughout this project means "AVX2 and FMA both usable", because
-    // rolling_beta_avx2.cpp's kernel issues _mm256_fmadd_pd. Without this,
-    // forcing {avx2=true, fma=false} would route rolling_beta_into into that
-    // kernel on a CPU the override just declared has no FMA -- an illegal
-    // instruction, from the very function whose job is to prevent one.
-    const bool avx2_usable = f.avx2 && f.fma;
-    g_override_avx2.store(avx2_usable, std::memory_order_relaxed);
-    g_override_fma.store(f.fma, std::memory_order_relaxed);
-    // Release-store the active flag last so it publishes the two stores
-    // above to any thread that acquire-loads it in detect_isa_features().
-    g_override_active.store(true, std::memory_order_release);
+    g_allowed.store((f.avx2 ? kAvx2 : 0u) | (f.fma ? kFma : 0u),
+                    std::memory_order_relaxed);
 }
 
 void reset_isa_features_override_for_testing() {
-    g_override_active.store(false, std::memory_order_release);
+    g_allowed.store(kAll, std::memory_order_relaxed);
 }
 
 }  // namespace sqt

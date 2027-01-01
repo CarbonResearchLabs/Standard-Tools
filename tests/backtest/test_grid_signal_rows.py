@@ -241,9 +241,7 @@ def test_macd_grid_preserves_input_and_inverted_pair_errors(bad_close):
 
 
 class TestStateMachineDispatch:
-    """The Donchian and VWAP loops run on the native kernel until numba has
-    compiled its own copy in this process, then on numba; both give the same
-    positions."""
+    """Native, Numba and scalar paths must produce the same positions."""
 
     def _arrays(self):
         rng = np.random.default_rng(11)
@@ -267,10 +265,12 @@ class TestStateMachineDispatch:
                 strategies_mod._vwap_reversion_state_machine(close, mean, 0.02),
             )
 
-    def test_compiled_numba_is_preferred(self, monkeypatch):
+    @pytest.mark.parametrize("packed, count", [(False, 3000), (True, 1023)])
+    def test_warm_numba_for_small_or_scalar_inputs(self, monkeypatch, packed, count):
+        monkeypatch.setattr(strategies_mod, "_PACKED_SIGNALS", packed)
         if not strategies_mod.HAS_NUMBA:
             pytest.skip("numba is not installed")
-        close, high, low, mean = self._arrays()
+        close, high, low, mean = (a[:count] for a in self._arrays())
         want_d = strategies_mod._donchian_state_machine(close, high, low)
         want_v = strategies_mod._vwap_reversion_state_machine(close, mean, 0.02)
 
@@ -287,11 +287,18 @@ class TestStateMachineDispatch:
             strategies_mod._vwap_reversion_positions(close, mean, 0.02), want_v
         )
 
-    def test_uncompiled_numba_defers_to_the_native_kernel(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "packed, count, warm",
+        [(False, 3000, False), (True, 64, False), (True, 1024, True)],
+    )
+    def test_calls_native_on_cold_or_large_packed_inputs(
+        self, monkeypatch, packed, count, warm
+    ):
         if not strategies_mod.HAS_CPP:
             pytest.skip("the native extension is not built")
-        close, high, low, mean = self._arrays()
-        monkeypatch.setattr(strategies_mod, "_jit_compiled", lambda fn: False)
+        close, high, low, mean = (a[:count] for a in self._arrays())
+        monkeypatch.setattr(strategies_mod, "_PACKED_SIGNALS", packed)
+        monkeypatch.setattr(strategies_mod, "_jit_compiled", lambda fn: warm)
         calls = []
         core = strategies_mod._cpp_core
 

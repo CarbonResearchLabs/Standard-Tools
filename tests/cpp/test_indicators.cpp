@@ -1544,6 +1544,40 @@ static void test_adx_period_one_reads_each_bars_directional_move() {
     }
 }
 
+// Compare every buffer including warm-up NaNs at row boundaries. CTest
+// forces the panel into its parallel branch on OpenMP builds.
+static void test_panel_matches_individual_tickers() {
+    constexpr std::size_t tickers = 11, bars = 131, n = tickers * bars;
+    std::vector<double> high(n), low(n), close(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        close[i] = 100.0 + static_cast<double>((i * 43) % 97);
+        high[i] = close[i] + 1.0;
+        low[i] = close[i] - 1.0;
+    }
+    close[3 * bars + 55] = std::numeric_limits<double>::quiet_NaN();
+    sqt::TechnicalIndicatorsConfig cfg{};
+    cfg.compute_rsi = cfg.compute_adx = cfg.compute_atr = true;
+    cfg.compute_bollinger = cfg.compute_stochastic = true;
+    std::vector<double> rsi(n), adx(3 * n), atr(n), bands(3 * n), stoch(2 * n);
+    sqt::technical_indicators_panel(high.data(), low.data(), close.data(), tickers, bars,
+        cfg, {rsi.data(), adx.data(), atr.data(), bands.data(), stoch.data()});
+    for (std::size_t i = 0; i < tickers; ++i) {
+        const auto off = i * bars;
+        const auto one = sqt::technical_indicators(
+            high.data() + off, low.data() + off, close.data() + off, bars, cfg);
+        const auto matches = [i](const auto& panel, const auto& row) {
+            return row.size() * tickers == panel.size() &&
+                std::memcmp(panel.data() + i * row.size(), row.data(),
+                            row.size() * sizeof(double)) == 0;
+        };
+        CHECK(matches(rsi, one.rsi));
+        CHECK(matches(atr, one.atr));
+        CHECK(matches(adx, one.adx));
+        CHECK(matches(bands, one.bollinger));
+        CHECK(matches(stoch, one.stochastic));
+    }
+}
+
 int main() {
     // Per-bar spellings
     test_is_finite_agrees_with_std_isfinite();
@@ -1622,6 +1656,8 @@ int main() {
     test_stochastic_missing_close_over_a_flat_window_is_nan();
     test_stochastic_block_extremes_match_the_deques_bit_for_bit();
     test_stochastic_zero_extreme_takes_the_newest_zeros_sign();
+
+    test_panel_matches_individual_tickers();
 
     // Fused technical_indicators()
     test_technical_indicators_matches_individual_functions();

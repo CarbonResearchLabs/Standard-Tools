@@ -37,6 +37,7 @@ import importlib.machinery
 import json
 import os
 import re
+import runpy
 import shutil
 import struct
 import subprocess
@@ -216,14 +217,39 @@ class TestTheStampNamesTheOpenMPRuntime:
     @pytest.mark.skipif(sys.platform != "win32", reason="Windows DLL placement")
     def test_llvms_runtime_sits_beside_the_extension_that_links_it(self):
         """Python does not search PATH for an extension's DLLs, so a clang-cl
-        build copies LLVM's libomp.dll beside the extension; a build that
-        does not link it removes the copy."""
+        build copies LLVM's libomp.dll beside all coexisting Python ABIs."""
         _sqt_core = pytest.importorskip("standard_quant_tools._sqt_core")
         info = _sqt_core.__build_info__
         beside = Path(_sqt_core.__file__).with_name("libomp.dll")
         links_llvm = _runtime_dlls(info).get(info["openmp_runtime"]) == "libomp.dll"
-        assert beside.is_file() is links_llvm, (info["compiler"], beside)
+        needs_runtime = links_llvm or any(
+            "libomp.dll" in _pe_imports(binary)
+            for binary in beside.parent.glob("_sqt_core*.pyd")
+        )
+        assert beside.is_file() is needs_runtime, (info["compiler"], beside)
         assert nb.missing_dlls(_sqt_core.__file__) == []
+
+    @pytest.mark.parametrize("sibling", ["llvm", "msvc", "unreadable"])
+    def test_shared_runtime_cleanup(self, tmp_path, monkeypatch, sibling):
+        runtime = tmp_path / "libomp.dll"
+        runtime.write_bytes(b"shared")
+        current = tmp_path / "_sqt_core.cp312-win_amd64.pyd"
+        other = tmp_path / "_sqt_core.cp311-win_amd64.pyd"
+        current.touch()
+        other.touch()
+        prune = runpy.run_path(str(NATIVE_DIR / "cmake" / "prune_libomp.py"))["prune"]
+
+        def imports(path):
+            if Path(path) == other:
+                if sibling == "unreadable":
+                    raise ValueError("incomplete build")
+                if sibling == "llvm":
+                    return ["libomp.dll"]
+            return ["vcomp140.dll"]
+
+        monkeypatch.setattr(runpy, "run_path", lambda path: {"pe_imports": imports})
+        prune(current)
+        assert runtime.exists() is (sibling != "msvc")
 
     @pytest.mark.skipif(shutil.which("cmake") is None, reason="needs cmake")
     def test_the_recipe_stamps_the_runtime_it_is_given(self, tmp_path):

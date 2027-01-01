@@ -7,6 +7,65 @@
 
 # <img src="assets/chip-30.svg" height="28" alt=""> C++ Extension Build Guide
 
+## Windows development with OpenMP 5.1
+
+For an x64 Windows checkout, use the `windows-openmp` preset in a Visual
+Studio developer PowerShell. Install standalone LLVM with clang-cl,
+lld-link, libomp.lib and libomp.dll, plus Ninja, pybind11 and CMake 3.24+
+for the commands below. The preset uses the LLVM directory under
+`Program Files`. For a different installation, pass the full path to
+`clang-cl.exe` with `-DCMAKE_CXX_COMPILER=...`.
+
+```powershell
+$python = (Get-Command python.exe).Source
+cmake --preset windows-openmp --fresh "-DPython3_EXECUTABLE=$python"
+cmake --build --preset windows-openmp --parallel
+ctest --preset windows-openmp
+$env:PYTHONPATH = (Resolve-Path src).Path
+& $python tests/check_native_artifact.py source Release
+```
+
+Use `--fresh` once when switching compilers. It resets the generated
+CMake cache in `build`. Subsequent builds can start at the build command.
+The preset enables AVX2 for a compatible local CPU. Add
+`-DSQT_NATIVE_ARCH=OFF` for portable code generation. This setting keeps
+AVX2 kernels in separate translation units for rolling beta, panel
+statistics, Donchian, VWAP and barrier options. The dispatcher checks
+CPUID and operating-system register support before calling them. The
+rest of the module stays at the baseline instruction set. A build with
+`SQT_NATIVE_ARCH=ON` requires a compatible processor throughout.
+
+To build a second
+Python ABI, supply its interpreter and a separate directory such as
+`-B build311`, then use `cmake --build build311` and
+`ctest --test-dir build311 --output-on-failure`.
+
+A fresh direct Ninja configure on Windows also prefers a complete
+standalone LLVM installation when no compiler, toolchain file or cl-only
+option was selected. Existing caches retain their compiler. The preset
+sets `SQT_REQUIRE_OPENMP_51=ON`, which fails configuration if OpenMP is
+missing, advertises a date earlier than 202011 or uses the Visual Studio
+copy of libomp with clang-cl. Compilation checks the macro again to detect
+stale configuration results. The preflight prints the imported file,
+compiler, OpenMP version, runtime and digest. For the preset, check for
+`Clang`, `5.1` or newer, and `libomp`. A matching source digest alone can
+describe several different compiler configurations.
+
+For a local install in the active Python environment, select the compiler
+and version requirement explicitly. The pip backend has its own build tree.
+
+```powershell
+$env:CMAKE_GENERATOR = "Ninja"
+$llvm = Join-Path $env:ProgramFiles "LLVM/bin/clang-cl.exe"
+python -m pip install . -C "cmake.define.CMAKE_CXX_COMPILER=$llvm" -C "cmake.define.SQT_REQUIRE_OPENMP_51=ON"
+python -I tests/check_native_artifact.py wheel Release
+```
+
+The [Microsoft compiler options](https://learn.microsoft.com/en-us/cpp/build/reference/openmp-enable-openmp-2-0-support)
+document the runtime switch available to cl. The [Clang feature table](https://clang.llvm.org/docs/OpenMPSupport.html)
+tracks individual directives. The version stamp describes the compiler's
+advertised mode. Each kernel still needs its own correctness and timing checks.
+
 ## `pip install .` builds the extension
 
 The build backend is **scikit-build-core**, which drives this project's CMake
@@ -32,7 +91,9 @@ Use `SQT_REQUIRE_NATIVE=ON` in CI — a silent skip there means a green build
 that quietly tested only the fallback path. Every workflow in
 `.github/workflows` that builds the extension passes it.
 
-> The in-place developer build below is unchanged: `cmake -B build` still
+> The pip backend writes binaries into its private build directory so that
+> installing a wheel cannot overwrite a checkout built with another compiler.
+> The direct developer build (`cmake -B build` followed by `cmake --build build`)
 > writes the compiled module directly into `src/standard_quant_tools/`.
 > Whether that is the copy you actually *import* depends on how the package
 > was installed into the interpreter you are running — see
@@ -731,7 +792,10 @@ Standard Tools/
 │           │   ├── monte_carlo.cpp          ← moving-block bootstrap, optional OpenMP parallel loop
 │           │   ├── garch.cpp                ← GARCH(1,1) variance recursion + fused NLL/analytic-gradient implementation
 │           │   ├── panel_stats.cpp          ← modeling-layer panel statistics: per-column preprocessing, per-date correlation/standardization, label-overlap weights
-│           │   ├── signal_state_machines.cpp ← Donchian / VWAP-reversion hysteresis implementation
+│           │   ├── signal_state_machines.cpp ← Signal dispatch and scalar transitions
+│           │   ├── signals_avx2.cpp         ← Four-bar Donchian and VWAP transitions
+│           │   ├── option_paths.cpp         ← Asian and barrier path reductions
+│           │   ├── option_paths_avx2.cpp    ← Four independent barrier paths per group
 │           │   ├── correlation.cpp          ← Pearson correlation matrix, pairs in blocks across threads
 │           │   ├── options.cpp              ← implied volatility / greeks batches, binomial lattice
 │           │   ├── cusum.cpp                ← CUSUM peaks over the liquidity-event detector's null paths
@@ -823,7 +887,7 @@ Standard Tools/
 | Monte Carlo forward simulation (moving-block bootstrap, optional OpenMP) | `monte_carlo.hpp` | `monte_carlo.cpp` | `backtest/monte_carlo.py` |
 | GARCH(1,1) conditional variance recursion + fused NLL/analytic gradient | `garch.hpp` | `garch.cpp` | `analysis/garch.py` |
 | Kalman filter, 1-state and 2-state (time-varying hedge ratio) | `cointegration.hpp` | `cointegration.cpp` | `analysis/cointegration.py` |
-| Donchian breakout / VWAP-reversion signal hysteresis | `signal_state_machines.hpp` | `signal_state_machines.cpp` | `backtest/strategies.py` |
+| Donchian breakout / VWAP-reversion signal hysteresis | `signal_state_machines.hpp` | `signal_state_machines.cpp`, `signals_avx2.cpp` | `backtest/strategies.py` |
 | Chain implied volatility and greeks (`implied_volatility_batch`, `black_scholes_greeks_batch` — the scalar Black-Scholes-Merton arithmetic over every contract at once) | `options.hpp` | `options.cpp` | `analysis/options_batch.py`, used by `analysis/derivatives.py` |
 | Binomial lattice (`binomial_lattice`) | `options.hpp` | `options.cpp` | `analysis/pricing.py` |
 | Two-sided CUSUM peaks (`cusum_peaks` — every row of a standardized panel, for the simulated null paths) | `cusum.hpp` | `cusum.cpp` | `analysis/liquidity_events.py` |
@@ -1117,7 +1181,7 @@ expression by default even under `/fp:precise`, and a clang-cl build carried
 406 FMA instructions, moved 27 of 44 sampled kernel outputs and failed 41
 tests.
 
-**clang-cl (opt-in, local builds only)**  
+**clang-cl for local Windows builds**
 LLVM's `clang-cl` builds the extension bit-identical to cl (44 of 44 sampled
 kernel outputs at every thread setting; the full suite passes) and is
 1.2–2.2× faster on many kernels (`rolling_beta` 2.0–2.2×, Bollinger 1.7–2.0×,
@@ -1137,16 +1201,18 @@ cmake --build build-clang
 The build links LLVM's own OpenMP runtime (`openmp_runtime` reads `libomp`,
 `compiler` reads `Clang <version>`) and copies `libomp.dll` beside the
 extension, because Python does not look for an extension's DLLs on `PATH`;
-the copy is git-ignored, installed with the extension, and removed by the
-next build that does not link it. Given the MSVC toolset's `libomp.lib`
+the copy is git-ignored and installed with the extension. An in-place
+build using another runtime keeps the copy until the last Python ABI
+that imports it has switched away. Given the MSVC toolset's `libomp.lib`
 instead, the build names the runtime `libomp140` and configure warns, since
 `libomp140.x86_64.dll` is not in the VC++ redistributable. If `libomp.dll`
 goes missing, `native_build_status()` reports the extension `unloadable` and
 names each DLL it imports that Windows cannot find, with what it is and
 where it has to be. Like every build tree, this one writes
 `src/standard_quant_tools/_sqt_core.*.pyd`, replacing the cl build: to go
-back, delete that file and rebuild the cl tree (Ninja otherwise sees a newer
-output and does not relink). It is not for wheels or for a binary that
+back, configure a fresh tree with `-DCMAKE_CXX_COMPILER=cl.exe` and build
+it. When returning to a previously used tree, a newer output from another
+compiler can cause Ninja to skip relinking. Use `--fresh` in that case. It is not for wheels or for a binary that
 leaves the machine — `libomp.dll` is not in any Microsoft redistributable,
 and vendoring it would carry LLVM's licence notice — and
 `SQT_PGO_GENERATE`/`SQT_PGO_USE` are refused under it (lld-link does not take

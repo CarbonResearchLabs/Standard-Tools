@@ -753,6 +753,7 @@ inline double np_maximum_tie_second(double a, double b) {
 // vectorizes: the in-place form read the up powers backward and was left
 // scalar, a third of the speed. Each node is the same expressions in the
 // same order either way.
+template <bool Ordered>
 void american_level(const double* SQT_RESTRICT below, double* SQT_RESTRICT level,
                     const double* SQT_RESTRICT spot_up_rev,
                     const double* SQT_RESTRICT down_powers, std::size_t count,
@@ -761,7 +762,14 @@ void american_level(const double* SQT_RESTRICT below, double* SQT_RESTRICT level
     for (std::size_t i = 0; i < count; ++i) {
         const double held = discount * (probability * below[i] + stay * below[i + 1]);
         const double price = spot_up_rev[i] * down_powers[i];
-        level[i] = np_maximum_tie_second(held, sign * (price - strike));
+        const double exercise = sign * (price - strike);
+        if constexpr (Ordered) {
+            // One packed maximum on x86. The second operand wins a tie,
+            // including a put's -0.0 exercise against +0.0 continuation.
+            level[i] = held > exercise ? held : exercise;
+        } else {
+            level[i] = np_maximum_tie_second(held, exercise);
+        }
     }
 }
 
@@ -797,6 +805,7 @@ bool binomial_lattice(const double* up_powers, const double* down_powers,
     // follow up moves for a call or down moves for a put. Check monotonicity
     // first because the native interface also accepts arbitrary powers.
     // Leave ties in the cone to preserve numpy's signed-zero choice.
+    bool ordered = false;
     std::size_t first = 0, end = steps + 1;
     if (steps >= 64 && probability >= 0.0 && probability <= 1.0 &&
         discount > 0.0 && finite_double(discount) && (sign == 1.0 || sign == -1.0)) {
@@ -807,6 +816,12 @@ bool binomial_lattice(const double* up_powers, const double* down_powers,
             while (k < steps && up[k] >= up[k + 1] && down_powers[k] >= down_powers[k + 1])
                 ++k;
             if (k == steps) {
+                // All factors are finite and nonnegative. With finite strike,
+                // exercise may overflow but cannot be NaN. Terminal values
+                // are nonnegative, and positive weights and discount preserve
+                // that at every level, even for +inf. A zero weight would
+                // allow 0 * inf to produce NaN, so keep the general maximum.
+                ordered = probability > 0.0 && probability < 1.0 && finite_double(strike);
                 if (sign > 0.0) {
                     while (end && up[end - 1] * down_powers[end - 1] < strike) --end;
                 } else {
@@ -818,15 +833,16 @@ bool binomial_lattice(const double* up_powers, const double* down_powers,
 
     // (1.0 - probability) is a Python float the expression forms once.
     const double stay = 1.0 - probability;
+    const auto price_level = ordered ? american_level<true> : american_level<false>;
     double* v = values.data();
     double* next = american ? spare.data() : v;
     for (std::size_t level = steps; level-- > 0;) {
         if (first) --first;
         end = std::min(end, level + 1);
         if (american) {
-            american_level(v + first, next + first,
-                           spot_up_rev.data() + (steps - level) + first, down_powers + first,
-                           end - first, probability, stay, discount, strike, sign);
+            price_level(v + first, next + first,
+                        spot_up_rev.data() + (steps - level) + first, down_powers + first,
+                        end - first, probability, stay, discount, strike, sign);
             std::swap(v, next);
         } else {
             // In place, front to back: value[i + 1] is read before it is

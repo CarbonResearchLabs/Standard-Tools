@@ -1,0 +1,48 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-openmp",
+      "displayName": "Windows Release with Clang and OpenMP 5.1+",
+      "description": "Run in an x64 Visual Studio developer shell with a standalone LLVM installation and Ninja.",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "$penv{ProgramFiles}/LLVM/bin/clang-cl.exe",
+        "SQT_BUILD_TESTS": "ON",
+        "SQT_NATIVE_ARCH": "ON",
+        "SQT_REQUIRE_NATIVE": "ON",
+        "SQT_REQUIRE_OPENMP_51": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-openmp",
+      "configurePreset": "windows-openmp"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-openmp",
+      "configurePreset": "windows-openmp",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    }
+  ]
+}

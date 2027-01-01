@@ -114,6 +114,21 @@ struct LstsqResult {
 // caller that can build its design column-major asks for ColMajor.
 enum class Layout { RowMajor, ColMajor };
 
+// The factorization and its read-only inverse-diagonal pass share the
+// layout. Capture only the stride used by this instantiation.
+template <Layout LAY, class Scalar>
+inline auto matrix_accessor(Scalar* data, int rows, int cols) {
+    const auto stride = static_cast<std::size_t>(LAY == Layout::ColMajor ? rows : cols);
+    return [data, stride](int i, int j) -> Scalar& {
+        const auto row = static_cast<std::size_t>(i);
+        const auto col = static_cast<std::size_t>(j);
+        if constexpr (LAY == Layout::ColMajor)
+            return data[col * stride + row];
+        else
+            return data[row * stride + col];
+    };
+}
+
 template <Layout LAY>
 inline LstsqResult lstsq_as(double* A, double* b, int T, int k, int* perm,
                             std::vector<double>& scratch, double rel_tol = 1e-12)
@@ -126,15 +141,7 @@ inline LstsqResult lstsq_as(double* A, double* b, int T, int k, int* perm,
     if (k < 1 || T < k) return res;
 
     const std::size_t k_sz = static_cast<std::size_t>(k);
-    const std::size_t T_sz = static_cast<std::size_t>(T);
-    auto at = [A, k_sz, T_sz](int i, int j) -> double& {
-        if constexpr (LAY == Layout::ColMajor) {
-            return A[static_cast<std::size_t>(j) * T_sz + static_cast<std::size_t>(i)];
-        } else {
-            return A[static_cast<std::size_t>(i) * k_sz + static_cast<std::size_t>(j)];
-        }
-    };
-    (void)k_sz; (void)T_sz;
+    auto at = matrix_accessor<LAY>(A, T, k);
 
     for (int j = 0; j < k; ++j) perm[j] = j;
     scratch.resize(static_cast<std::size_t>(T));
@@ -802,15 +809,7 @@ inline double xtx_inv_diag_as(const double* A, const LstsqResult& res,
     const int k = res.ncoef;
     if (k < 1 || res.rank != k || idx < 0 || idx >= k) return kNaN;
     const std::size_t k_sz = static_cast<std::size_t>(k);
-    const std::size_t T_sz = static_cast<std::size_t>(res.nobs);
-    auto at = [A, k_sz, T_sz](int i, int j) -> double {
-        if constexpr (LAY == Layout::ColMajor) {
-            return A[static_cast<std::size_t>(j) * T_sz + static_cast<std::size_t>(i)];
-        } else {
-            return A[static_cast<std::size_t>(i) * k_sz + static_cast<std::size_t>(j)];
-        }
-    };
-    (void)k_sz; (void)T_sz;
+    auto at = matrix_accessor<LAY>(A, res.nobs, k);
 
     // Where did original column `idx` end up after pivoting?
     int pos = -1;

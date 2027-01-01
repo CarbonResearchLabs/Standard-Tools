@@ -6,15 +6,25 @@ on:
     paths:
       - "src/standard_quant_tools/_cpp/**"
       - "tests/cpp/**"
+      - "tests/cpp_bindings/**"
+      - "tests/check_native_artifact.py"
+      - "tests/test_native_extension.py"
+      - "pyproject.toml"
+      - "CMakePresets.json"
       - "CMakeLists.txt"
       - ".github/workflows/build-cpp.yml"
   pull_request:
     paths:
       - "src/standard_quant_tools/_cpp/**"
       - "tests/cpp/**"
+      - "tests/cpp_bindings/**"
+      - "tests/check_native_artifact.py"
+      - "tests/test_native_extension.py"
+      - "pyproject.toml"
+      - "CMakePresets.json"
       - "CMakeLists.txt"
       - ".github/workflows/build-cpp.yml"
-  # Best-effort parity check: a Python-only change (backtest/**, indicators/**,
+  # Parity check: a Python-only change (backtest/**, indicators/**,
   # analysis/**, etc.) can silently break the C++/Python parity these two
   # implementations are supposed to maintain without ever touching _cpp/**
   # itself, so the path-scoped triggers above would never catch it. Widening
@@ -29,9 +39,20 @@ on:
     types: [completed]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+# The explicit CMake builds write into this checkout. Keep the dependency
+# install free of native binaries, including editable import redirects.
+env:
+  PYTHONPATH: ${{ github.workspace }}/src
+  SQT_EXPECT_NATIVE: "1"
+  SQT_CI_NATIVE_LOCATION: source
+  SQT_CI_BUILD_TYPE: Release
+
 jobs:
   build-and-test:
-    name: C++ extension (${{ matrix.os }})
+    name: C++ extension (${{ matrix.os }}, ${{ matrix.compiler || 'default' }})
     # Skip when triggered by workflow_run -- that path is handled by the
     # parity-check job below, which checks out the actual tested commit
     # (github.event.workflow_run.head_sha) rather than this job's default ref.
@@ -43,16 +64,13 @@ jobs:
       # hidden the moment the first one fails.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: windows-latest
+            compiler: clang-cl
+          - os: windows-latest
+            compiler: msvc
     runs-on: ${{ matrix.os }}
-    # windows-latest/macos-latest are new legs, unverified on a real CI run
-    # (this environment has no way to trigger and observe one) -- soft-gate
-    # them the same way build-and-test-sanitizers below already does for an
-    # unproven config, so a CI-environment quirk on either new platform
-    # doesn't block merges until confirmed green. ubuntu-latest is the
-    # existing, already-proven leg and stays a hard gate.
-    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
-
     steps:
       - uses: actions/checkout@v4
 
@@ -66,24 +84,32 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get install -y cmake build-essential
 
-      # windows-latest ships MSVC Build Tools + CMake preinstalled; cmake's
-      # default generator on that image already discovers the MSVC
-      # toolchain without any vcvarsall step (unlike this project's local
-      # Windows dev flow, which uses the Ninja generator and so needs
-      # vcvarsall run explicitly first -- the CI image's default Visual
-      # Studio generator handles that itself).
-      # macos-latest ships Apple Clang + CMake preinstalled. It ships no
-      # OpenMP runtime, so SQT_HAS_OPENMP stays undefined here -- this is
-      # the codebase's own already-documented serial fallback path, so this
-      # job is genuine additional coverage of that path, not just an
-      # architecture/compiler check.
-
       - name: Install Python dependencies
+        shell: bash
         run: |
-          pip install flit_core pybind11
-          pip install -e ".[test]"
+          python -m pip install pybind11
+          python -m pip install ".[test]" -C wheel.cmake=false
 
+      # Exercise the same preset as a Windows checkout. CI keeps the
+      # portable ISA baseline so the dispatch tests still cover it.
+      - name: Build with Clang and LLVM OpenMP 5.1 or newer
+        if: matrix.compiler == 'clang-cl'
+        shell: pwsh
+        run: |
+          $python = (Get-Command python.exe).Source
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ toolchain unavailable' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          cmake --preset windows-openmp "-DPython3_EXECUTABLE=$python" -DSQT_NATIVE_ARCH=OFF
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build --preset windows-openmp --parallel
+
+      # The second Windows leg covers the redistributable MSVC runtime.
+      # Apple Clang can exercise the serial fallback on macOS.
       - name: Build C++ extension
+        if: matrix.compiler != 'clang-cl'
+        shell: bash
         # --parallel with no explicit job count (not $(nproc), which is
         # Linux-only) -- CMake auto-detects available cores on every
         # platform this matrix runs on.
@@ -93,14 +119,15 @@ jobs:
         # pure-Python build, so this job -- whose whole purpose is the
         # extension -- could go green having built nothing.
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSQT_BUILD_TESTS=ON -DSQT_REQUIRE_NATIVE=ON
+          python_exe=$(python -c 'import sys; from pathlib import Path; sys.stdout.write(Path(sys.executable).as_posix())')
+          cmake -S . -B build -DPython3_EXECUTABLE="$python_exe" -DCMAKE_BUILD_TYPE=Release -DSQT_BUILD_TESTS=ON -DSQT_REQUIRE_NATIVE=ON
           cmake --build build --config Release --parallel
 
       - name: Run native C++ test suite
-        run: ctest --test-dir build --output-on-failure -C Release
+        run: ctest --test-dir build --no-tests=error --output-on-failure -C Release
 
       - name: Verify extension loaded
-        run: python -c "from standard_quant_tools import _sqt_core; print('_sqt_core loaded:', _sqt_core.__file__)"
+        run: python tests/check_native_artifact.py source Release
 
       - name: Run all tests with C++ path active
         # Includes benchmark tests now that the extension is built. bash on
@@ -108,7 +135,7 @@ jobs:
         # trailing backslash as text rather than a line continuation.
         shell: bash
         run: |
-          pytest -m "not integration and not slow" \
+          python -m pytest -m "not integration and not slow" \
             --tb=short -q -s
 
   build-and-test-sanitizers:
@@ -121,7 +148,8 @@ jobs:
     # with the runtime (see that step), and with benchmarks deselected the
     # whole job has run green, so an out-of-bounds write or undefined
     # behaviour in the extension now fails the build.
-    continue-on-error: false
+    env:
+      SQT_CI_BUILD_TYPE: Debug
 
     steps:
       - uses: actions/checkout@v4
@@ -137,15 +165,16 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          pip install flit_core pybind11
-          pip install -e ".[test]"
+          python -m pip install pybind11
+          python -m pip install ".[test]" -C wheel.cmake=false
 
       - name: Build C++ extension with ASan/UBSan
         env:
           CXXFLAGS: "-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -O1"
           LDFLAGS: "-fsanitize=address,undefined"
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Debug -DSQT_BUILD_TESTS=ON -DSQT_REQUIRE_NATIVE=ON
+          python_exe=$(python -c 'import sys; from pathlib import Path; sys.stdout.write(Path(sys.executable).as_posix())')
+          cmake -S . -B build -DPython3_EXECUTABLE="$python_exe" -DCMAKE_BUILD_TYPE=Debug -DSQT_BUILD_TESTS=ON -DSQT_REQUIRE_NATIVE=ON
           cmake --build build --config Debug --parallel $(nproc)
 
       - name: Run native C++ test suite under ASan/UBSan
@@ -156,9 +185,12 @@ jobs:
         env:
           ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1"
           UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
-        run: ctest --test-dir build --output-on-failure -C Debug
+        run: ctest --test-dir build --no-tests=error --output-on-failure -C Debug
 
       - name: Verify extension loaded
+        env:
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1"
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
         # Same LD_PRELOAD requirement as the pytest step below -- this step
         # imports the ASan-instrumented _sqt_core directly, and without
         # libasan preloaded into the (non-sanitized) Python interpreter
@@ -172,7 +204,7 @@ jobs:
         run: |
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so):$(gcc -print-file-name=libstdc++.so.6)"
           echo "LD_PRELOAD=$LD_PRELOAD"
-          python -c "from standard_quant_tools import _sqt_core; print('_sqt_core loaded:', _sqt_core.__file__)"
+          python tests/check_native_artifact.py source Debug --sanitizers asan ubsan
 
       - name: Run tests under ASan/UBSan
         # Python itself isn't built with ASan, so libasan must be preloaded
@@ -205,22 +237,17 @@ jobs:
           echo "LD_PRELOAD=$LD_PRELOAD"
           # Benchmarks assert speed ratios, which the instrumentation
           # changes: a kernel that is 2x its fallback measured 1.02x here.
-          pytest -m "not integration and not slow and not benchmark" --tb=short -q -s
+          python -m pytest -m "not integration and not slow and not benchmark" --tb=short -q -s
 
   parity-check-on-ci-completion:
-    name: C++ extension (best-effort parity check after CI)
+    name: C++ extension (parity check after CI)
     if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    # Best-effort: only meant to widen coverage to Python-only changes that
-    # the path-scoped build-and-test job above never sees; a failure here
-    # signals real C++/Python drift worth investigating, but shouldn't block
-    # merges on its own the way build-and-test does for direct _cpp/** changes.
-    continue-on-error: true
-
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -233,18 +260,19 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          pip install flit_core pybind11
-          pip install -e ".[test]"
+          python -m pip install pybind11
+          python -m pip install ".[test]" -C wheel.cmake=false
 
       - name: Build C++ extension
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSQT_REQUIRE_NATIVE=ON
+          python_exe=$(python -c 'import sys; from pathlib import Path; sys.stdout.write(Path(sys.executable).as_posix())')
+          cmake -S . -B build -DPython3_EXECUTABLE="$python_exe" -DCMAKE_BUILD_TYPE=Release -DSQT_REQUIRE_NATIVE=ON
           cmake --build build --config Release --parallel $(nproc)
 
       - name: Verify extension loaded
-        run: python -c "from standard_quant_tools import _sqt_core; print('_sqt_core loaded:', _sqt_core.__file__)"
+        run: python tests/check_native_artifact.py source Release
 
       - name: Run all tests with C++ path active
         run: |
-          pytest -m "not integration and not slow" \
+          python -m pytest -m "not integration and not slow" \
             --tb=short -q -s

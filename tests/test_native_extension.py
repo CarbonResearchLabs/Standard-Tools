@@ -1,32 +1,5 @@
-"""
-The native extension must be PRESENT where it is expected to be present.
-
-THE GAP THIS CLOSES. 266 tests are decorated `@requires_cpp`, which is
-`pytest.mark.skipif(not HAS_CPP)`. That is correct for a contributor with no
-C++ toolchain: the library works through its NumPy fallbacks and they should
-not be blocked. It is wrong for CI, where a failed or missing build turned
-266 tests into skips and the run still reported green.
-
-Three things had to line up for that to be invisible, and all three were:
-
-  - `CMakeLists.txt` downgrades a missing compiler to a WARNING and installs
-    the pure-Python package. Right by default, and `SQT_REQUIRE_NATIVE=ON`
-    exists to override it -- `pyproject.toml` has described that flag as
-    what CI uses since the native layer was added.
-  - `ci.yml` never passed it, and never checked the extension imported.
-    `build-cpp.yml` did check, but that workflow builds wheels; the one that
-    runs the test suite did not.
-  - Nothing in the suite itself objected to running without the extension.
-
-The workflow is fixed. This file is the part that survives someone editing
-the workflow: with `SQT_EXPECT_NATIVE` set, a missing extension is a
-FAILURE, not a skip.
-
-It is deliberately gated on an environment variable rather than always
-asserting. A hard requirement would break every contributor without a
-compiler, which is the situation the skip markers exist to support. The
-point is not that the extension must always be there -- it is that when
-something has declared it should be, silence is not an acceptable answer.
+"""A local build may fall back to Python. Native CI must load the intended
+extension during pytest, even when pytest and the CLI have different paths.
 """
 
 from __future__ import annotations
@@ -44,8 +17,7 @@ EXPECTED = os.environ.get("SQT_EXPECT_NATIVE", "").strip().lower() not in (
 
 
 def test_the_extension_imports_when_it_is_expected():
-    """The check `ci.yml` runs as its own step, repeated here so it also
-    holds for anyone who sets SQT_EXPECT_NATIVE locally."""
+    """Require import whenever SQT_EXPECT_NATIVE is set."""
     if not EXPECTED:
         pytest.skip("SQT_EXPECT_NATIVE is not set; the fallback path is fine")
 
@@ -55,7 +27,7 @@ def test_the_extension_imports_when_it_is_expected():
 
 
 def test_has_cpp_is_true_when_the_extension_is_expected():
-    """`HAS_CPP` is what the 266 skip markers read. The extension importing
+    """`HAS_CPP` is what the native skip markers read. The extension importing
     is not sufficient -- a probe that failed for any other reason leaves
     this False and every native test skips anyway."""
     if not EXPECTED:
@@ -72,23 +44,15 @@ def test_has_cpp_is_true_when_the_extension_is_expected():
 
 
 def test_every_module_that_probes_agrees_with_the_others():
-    """`HAS_CPP` is probed independently in ~20 modules. They must agree:
-    a module whose probe silently failed routes to its fallback while the
-    rest go native, and no test compares them."""
+    """A missing symbol can send one module down its fallback in isolation."""
     import importlib
 
-    modules = [
-        "standard_quant_tools.agent.runtimes._shared",
-        "standard_quant_tools.analysis.cointegration",
-        "standard_quant_tools.backtest.engine",
-        "standard_quant_tools.indicators.panel",
-    ]
-    flags = {}
-    for name in modules:
-        module = importlib.import_module(name)
-        if hasattr(module, "HAS_CPP"):
-            flags[name] = bool(module.HAS_CPP)
+    from tests.test_fallback_configuration import NATIVE_AWARE_MODULES
 
+    flags = {
+        name: bool(importlib.import_module(f"standard_quant_tools.{name}").HAS_CPP)
+        for name in NATIVE_AWARE_MODULES
+    }
     assert flags, "no module exposed HAS_CPP; the probe pattern moved"
     assert len(set(flags.values())) == 1, (
         f"modules disagree about whether the extension is available: {flags}. "
@@ -161,13 +125,83 @@ def test_every_probing_module_imports_without_the_extension():
 
 
 @pytest.mark.skipif(not EXPECTED, reason="only meaningful when native is required")
-def test_the_native_gated_tests_actually_ran(pytestconfig):
-    """The count itself, so a silent collapse is visible.
+def test_native_dispatch_uses_the_expected_build():
+    """Repeat the binary check inside pytest after its import path changes."""
+    from tests.check_native_artifact import verify
 
-    If the extension is expected and present, essentially none of the
-    `@requires_cpp` tests should be skipping. This does not enumerate them
-    -- it asserts the condition they all read.
-    """
-    from standard_quant_tools.agent.runtimes._shared import HAS_CPP
+    location = os.environ.get("SQT_CI_NATIVE_LOCATION")
+    if location:
+        verify(location, os.environ["SQT_CI_BUILD_TYPE"])
+    else:
+        from standard_quant_tools import native_build_status
 
-    assert HAS_CPP, "the 266 @requires_cpp tests are all skipping"
+        assert native_build_status().used
+
+
+def test_native_probe_rejects_shadowed_stale_and_wrong_configuration(
+    tmp_path, monkeypatch
+):
+    from tests import check_native_artifact as probe
+
+    source = tmp_path / "src"
+    wheel = tmp_path / "site-packages" / "standard_quant_tools"
+    monkeypatch.setattr(probe, "SOURCE", source)
+    monkeypatch.setattr(probe.sysconfig, "get_path", lambda _: str(wheel.parent))
+    stamp = dict(
+        build_type="Release",
+        source_digest="current",
+        openmp="2.0",
+        openmp_runtime="vcomp",
+    )
+    for location, intended, other in (
+        ("source", source, wheel),
+        ("wheel", wheel, source),
+    ):
+        package = intended / "__init__.py"
+        binary = intended / "_sqt_core.pyd"
+        probe.check_artifact(package, binary, location, stamp, "Release", "current")
+        with pytest.raises(RuntimeError, match="artifact"):
+            probe.check_artifact(
+                package, other / binary.name, location, stamp, "Release", "current"
+            )
+        with pytest.raises(RuntimeError, match="artifact"):
+            probe.check_artifact(
+                other / package.name, binary, location, stamp, "Release", "current"
+            )
+        with pytest.raises(RuntimeError, match="Debug"):
+            probe.check_artifact(package, binary, location, stamp, "Debug", "current")
+        with pytest.raises(RuntimeError, match="checkout"):
+            probe.check_artifact(package, binary, location, stamp, "Release", "changed")
+
+
+def test_native_probe_requires_parallel_builds_on_linux_and_windows(monkeypatch):
+    from tests import check_native_artifact as probe
+
+    package = probe.SOURCE / "__init__.py"
+    binary = probe.SOURCE / "_sqt_core.so"
+    serial = dict(
+        build_type="Release", source_digest="current", openmp=None, openmp_runtime=None
+    )
+    for platform in ("linux", "win32"):
+        monkeypatch.setattr(probe.sys, "platform", platform)
+        with pytest.raises(RuntimeError, match="OpenMP"):
+            probe.check_artifact(
+                package, binary, "source", serial, "Release", "current"
+            )
+    monkeypatch.setattr(probe.sys, "platform", "darwin")
+    probe.check_artifact(package, binary, "source", serial, "Release", "current")
+
+
+def test_native_probe_requires_sanitizer_linkage_even_with_preload(monkeypatch):
+    from tests import check_native_artifact as probe
+
+    def readelf(command, *, text, env):
+        assert command == ["readelf", "-d", "_sqt_core.so"]
+        assert "LD_PRELOAD" not in env and env["LC_ALL"] == "C"
+        return "(NEEDED) Shared library: [libasan.so.8]"
+
+    monkeypatch.setenv("LD_PRELOAD", "libubsan.so")
+    monkeypatch.setattr(probe.subprocess, "check_output", readelf)
+    probe.check_sanitizers("_sqt_core.so", ("asan",))
+    with pytest.raises(RuntimeError, match="libubsan"):
+        probe.check_sanitizers("_sqt_core.so", ("asan", "ubsan"))

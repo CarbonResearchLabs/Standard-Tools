@@ -13,26 +13,21 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+# The explicit CMake builds write into this checkout. Keep the dependency
+# install free of native binaries, including editable import redirects.
+env:
+  PYTHONPATH: ${{ github.workspace }}/src
+  SQT_EXPECT_NATIVE: "1"
+  SQT_CI_NATIVE_LOCATION: source
+  SQT_CI_BUILD_TYPE: Debug
+
 jobs:
   tsan:
     name: C++ extension (ThreadSanitizer, ubuntu)
     runs-on: ubuntu-latest
-    # This job's TSan build/run has not been verified on a real CI run
-    # (this environment has no way to trigger and observe one, and no local
-    # Linux/TSan toolchain) -- continue-on-error until confirmed working,
-    # mirroring build-cpp.yml's own established "unproven sanitizer config"
-    # precedent for build-and-test-sanitizers (ASan/UBSan). Flip to false
-    # once confirmed green.
-    #
-    # Prerequisite this job depends on: isa_dispatch.cpp's g_override_value
-    # used to be a single non-atomic struct guarded only by an atomic
-    # "active" flag -- a real data race TSan would have flagged
-    # immediately, with zero useful signal about anything else. That was
-    # fixed (independent atomics for the override's avx2/fma bits) before
-    # this job was added; do not add a nightly TSan job before a similar
-    # fix if this codebase ever reintroduces that pattern elsewhere.
-    continue-on-error: true
-
     steps:
       - uses: actions/checkout@v4
 
@@ -47,15 +42,16 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          pip install flit_core pybind11
-          pip install -e ".[test]"
+          python -m pip install pybind11
+          python -m pip install ".[test]" -C wheel.cmake=false
 
       - name: Build C++ extension with ThreadSanitizer
         env:
           CXXFLAGS: "-fsanitize=thread -fno-omit-frame-pointer -g -O1"
           LDFLAGS: "-fsanitize=thread"
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Debug -DSQT_BUILD_TESTS=ON -DSQT_REQUIRE_NATIVE=ON
+          python_exe=$(python -c 'import sys; from pathlib import Path; sys.stdout.write(Path(sys.executable).as_posix())')
+          cmake -S . -B build -DPython3_EXECUTABLE="$python_exe" -DCMAKE_BUILD_TYPE=Debug -DSQT_BUILD_TESTS=ON -DSQT_REQUIRE_NATIVE=ON
           cmake --build build --config Debug --parallel
 
       - name: Run native C++ test suite under ThreadSanitizer
@@ -64,7 +60,7 @@ jobs:
         # deadlock is ever found, at negligible extra cost.
         env:
           TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
-        run: ctest --test-dir build --output-on-failure -C Debug
+        run: ctest --test-dir build --no-tests=error --output-on-failure -C Debug
 
       - name: Verify extension loaded
         # libtsan MUST be preloaded, exactly as the ASan job preloads libasan.
@@ -85,18 +81,15 @@ jobs:
         # whole time it was missing the preload.
         run: |
           export LD_PRELOAD=$(gcc -print-file-name=libtsan.so)
-          python -c "from standard_quant_tools import _sqt_core; print('_sqt_core loaded:', _sqt_core.__file__)"
+          python tests/check_native_artifact.py source Debug --sanitizers tsan
 
       - name: Run tests under ThreadSanitizer
-        # Only the OpenMP-parallelized kernels (simulate_forward_paths,
-        # batch_run_strategy, rolling_hurst_into, and rolling_beta_into's
-        # AVX2/isa_dispatch override path) can meaningfully race -- this
-        # runs the same full suite build-cpp.yml's other jobs do rather
-        # than hand-picking a subset, since a race could in principle
-        # surface through any test path that happens to exercise one of
-        # those parallel loops or the shared isa_dispatch override state.
+        # Exercise the entire correctness suite. Parallel panel, signal,
+        # portfolio and simulation callers share the process-wide thread
+        # policy and CPU dispatch state.
         env:
           TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
         run: |
           export LD_PRELOAD=$(gcc -print-file-name=libtsan.so)
-          pytest -m "not integration and not slow" --tb=short -q -s
+          # Instrumentation changes timing ratios. Keep correctness tests.
+          python -m pytest -m "not integration and not slow and not benchmark" --tb=short -q -s

@@ -20,16 +20,16 @@
 
 // Portable "never inline this into a caller" qualifier.
 //
-// Used for exactly one thing here: a function whose body is compiled with
-// an ISA-specific flag (rolling_beta_avx2.cpp, /arch:AVX2) must not be
+// A runtime-dispatched function compiled with ISA-specific flags
+// (rolling beta, panel statistics or signal transitions) must not be
 // inlined into a caller compiled without it. Release builds enable link-time
 // optimization, and inlining across translation units is precisely what LTO
 // does, so a per-source compile flag confines CODEGEN to that file but says
 // nothing about INLINING.
 //
 // Measured, not assumed -- and the measurement says this is insurance, not a
-// live bug. Building with SQT_NATIVE_ARCH=OFF (so only that one file gets
-// /arch:AVX2) and disassembling the linked module gives exactly 2 vfmadd
+// live bug. In the original rolling beta measurement, building with
+// SQT_NATIVE_ARCH=OFF and disassembling the module gave exactly 2 vfmadd
 // instructions, the two the kernel itself issues, both with and without this
 // qualifier: MSVC 19.44 LTCG leaves the body where it was compiled. What it
 // does not do is PROMISE to, and nothing else in the build enforces the

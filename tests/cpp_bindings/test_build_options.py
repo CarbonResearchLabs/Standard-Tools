@@ -35,6 +35,7 @@ every compiler's arithmetic the same, each found by building with it:
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -257,9 +258,33 @@ class TestClangClIsACorrectBuild:
             'install(FILES "${SQT_LIBOMP_DLL}" DESTINATION standard_quant_tools)'
             in rules
         )
-        assert re.search(
-            r"-E\s+rm\s+-f\s+\"\$<TARGET_FILE_DIR:_sqt_core>/libomp\.dll\"", rules
+        assert "cmake/prune_libomp.py" in rules
+        assert "-E rm -f" not in rules[rules.index("cmake/prune_libomp.py") :]
+
+    def test_windows_preset_requires_a_modern_compiler_and_runtime(
+        self, rules, suite_rules
+    ):
+        presets = json.loads((REPO / "CMakePresets.json").read_text(encoding="utf8"))
+        preset = next(
+            p for p in presets["configurePresets"] if p["name"] == "windows-openmp"
         )
+        settings = preset["cacheVariables"]
+        assert settings["CMAKE_CXX_COMPILER"].endswith("clang-cl.exe")
+        assert settings["SQT_REQUIRE_OPENMP_51"] == "ON"
+        assert "OpenMP_CXX_SPEC_DATE LESS 202011" in rules
+        assert "SQT_REQUIRE_OPENMP_51=1" in rules
+        assert "_OPENMP < 202011" in (NATIVE / "src" / "build_info.cpp").read_text(
+            encoding="utf8"
+        )
+        assert "message(FATAL_ERROR" in _block(rules, "if(SQT_REQUIRE_OPENMP_51)")
+
+    def test_all_kernel_libraries_inherit_openmp(self, suite_rules):
+        body = _function(suite_rules, "sqt_kernel_library")
+        assert "function(sqt_kernel_library name)" in body
+        assert "OpenMP::OpenMP_CXX" in _block(body, "if(OpenMP_CXX_FOUND)")
+        for source in (NATIVE / "src").glob("*.cpp"):
+            if re.search(r"#\s*pragma\s+omp\b", source.read_text(encoding="utf8")):
+                assert source.name in suite_rules, source.name
 
     def test_the_stamp_asks_about_clang_cl_before_cl(self, rules):
         assert re.search(

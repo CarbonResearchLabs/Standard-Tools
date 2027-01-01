@@ -210,8 +210,7 @@ class TestStrategiesWrapperDispatch:
             return original(*args, **kwargs)
 
         monkeypatch.setattr(strategies_module._cpp_core, "donchian_state_machine", spy)
-        # The native kernel serves the call until numba has compiled its own
-        # copy in this process; another test may already have compiled it.
+        # Exercise cold dispatch regardless of CPU capabilities or test order.
         monkeypatch.setattr(strategies_module, "_jit_compiled", lambda fn: False)
 
         idx = pd.date_range("2020-01-01", periods=60)
@@ -246,8 +245,7 @@ class TestStrategiesWrapperDispatch:
         monkeypatch.setattr(
             strategies_module._cpp_core, "vwap_reversion_state_machine", spy
         )
-        # The native kernel serves the call until numba has compiled its own
-        # copy in this process; another test may already have compiled it.
+        # Exercise cold dispatch regardless of CPU capabilities or test order.
         monkeypatch.setattr(strategies_module, "_jit_compiled", lambda fn: False)
 
         idx = pd.date_range("2020-01-01", periods=60)

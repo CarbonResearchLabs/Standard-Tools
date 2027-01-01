@@ -6,7 +6,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from standard_quant_tools.agent import tools as tools_module
 from standard_quant_tools.agent.models import (
     AnalysisInput,
     BacktestInput,
@@ -508,6 +507,71 @@ class TestGetTechnicalAnalysis:
                 symbol="AAPL", start_date=START, end_date=END, indicators=indicators
             )
         )
+
+    @pytest.mark.parametrize("native", [True, False], ids=["fused", "per-indicator"])
+    @pytest.mark.parametrize("column", ["High", "Low", "Close"])
+    def test_a_missing_history_is_refused_before_dispatch(
+        self, patched_factory, sample_ohlcv, native, column, monkeypatch
+    ):
+        from standard_quant_tools.agent.runtimes.research import tools as research
+        from standard_quant_tools.error import ValidationError
+
+        # Exercise the dispatch guard even when the extension isn't built.
+        core = MagicMock()
+        monkeypatch.setattr(research, "_cpp_core", core)
+        monkeypatch.setattr(research, "HAS_CPP", native)
+        frame = sample_ohlcv.copy()
+        frame[column] = np.nan
+        with pytest.raises(ValidationError, match="no observations"):
+            self._run(patched_factory, frame, ["rsi", "adx"], native, monkeypatch)
+        core.technical_indicators.assert_not_called()
+
+    def test_empty_history_is_refused_before_reading_the_last_close(
+        self, patched_factory, sample_ohlcv, monkeypatch
+    ):
+        from standard_quant_tools.error import ValidationError
+
+        with pytest.raises(ValidationError, match="no OHLCV"):
+            self._run(
+                patched_factory,
+                sample_ohlcv.iloc[:0],
+                ["rsi", "adx"],
+                False,
+                monkeypatch,
+            )
+
+    def test_fused_optional_indicators_keep_the_latest_complete_bar(
+        self, patched_factory, sample_ohlcv, monkeypatch
+    ):
+        from standard_quant_tools.agent.runtimes.research import tools as research
+
+        # ADX has no complete reading at the last bar. Its two directional
+        # fields must still come from the same bar as the reported ADX.
+        n = len(sample_ohlcv)
+        values = {"rsi": np.full(n, np.nan), "adx": np.full((n, 3), np.nan)}
+        core = MagicMock()
+        core.technical_indicators.return_value = values
+        monkeypatch.setattr(research, "_cpp_core", core)
+        monkeypatch.setattr(research, "HAS_CPP", True)
+        warmup = self._run(
+            patched_factory, sample_ohlcv, ["rsi", "adx"], True, monkeypatch
+        )
+        assert set(warmup.last_values) == {"close"}
+
+        values["rsi"][-2] = 85.0
+        values["adx"][-2:] = [[10.0, 20.0, 30.0], [99.0, 1.0, np.nan]]
+        result = self._run(
+            patched_factory, sample_ohlcv, ["rsi", "adx"], True, monkeypatch
+        )
+        assert result.last_values == {
+            **warmup.last_values,
+            "rsi_14": 85.0,
+            "di_plus": 10.0,
+            "di_minus": 20.0,
+            "adx": 30.0,
+        }
+        assert result.signals["bullish_di"] is False
+        assert result.signals["strong_trend"] is True
 
     @pytest.mark.parametrize("native", [True, False], ids=["fused", "per-indicator"])
     def test_an_inf_close_is_refused_on_both_paths(

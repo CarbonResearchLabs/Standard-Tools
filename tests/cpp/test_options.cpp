@@ -15,6 +15,7 @@
 
 #include "sqt/options.hpp"
 #include "sqt/option_paths.hpp"
+#include "sqt/isa_dispatch.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -704,6 +705,34 @@ static void test_zero_wings_preserve_exercise_ties_and_nonmonotone_powers() {
     }
 }
 
+static void test_american_maximum_ties_overflow_and_zero_weights() {
+    constexpr std::size_t n = 129;
+    Crr c{std::vector<double>(n + 1, 1.), std::vector<double>(n + 1, 1.), .5, 1.};
+    // Every node is a tie. The terminal zero is positive, but exercise
+    // at the strike supplies the negative zero on every earlier put level.
+    for (double sign : {1., -1.}) {
+        for (double x : lattice(c, 1., 1., sign, true))
+            CHECK(same(x, sign * 0.));
+    }
+
+    // Monotone, finite powers can still multiply to infinity. A zero
+    // weight on either child can then create NaN in the continuation,
+    // which must survive even against finite exercise at an earlier level.
+    c.up[n] = c.up[n - 1] = std::numeric_limits<double>::max();
+    c.down[0] = c.down[1] = 2.;
+    for (double p : {0., 0.5, 1.}) {
+        c.p = p;
+        for (double strike : {1., std::numeric_limits<double>::infinity()}) {
+            for (double sign : {1., -1.}) {
+                const auto got = lattice(c, 1., strike, sign, true);
+                const auto ref = lattice_reference(c.up, c.down, 1., strike, sign,
+                                                   p, c.disc, true);
+                for (std::size_t i = 0; i < 6; ++i) CHECK(same(got[i], ref[i]));
+            }
+        }
+    }
+}
+
 static void test_antithetic_fixings() {
     // The paths in spot units are [2, 1/2] and [1/2, 2].
     const double z[] = {1., -2.}, drift[] = {0., 0.};
@@ -738,7 +767,56 @@ static void test_antithetic_fixings() {
     }
 }
 
+static void test_path_batches_match_individual_pairs() {
+    constexpr std::size_t steps = 9, rows = 11;
+    const double drift[steps] = {-0., 0., 0., -0., .01, -.02, .02};
+    const double scale[steps] = {1., 1., -0., 0., .4, .1, .001};
+    double z[rows * steps]{}, result[rows * 6]{};
+    for (std::size_t i = 0; i < rows; ++i) {
+        double* row = z + i * steps;
+        row[0] = i == 0 ? 600. : (i == 10 ? -600. : .01 * i);
+        row[1] = -row[0];
+        row[2] = -0.;
+        row[4] = -.5 * i;
+        row[5] = .3 * i;
+        row[6] = .8 * i;
+    }
+    for (bool average : {false, true}) {
+        for (std::size_t count = 8; count <= rows; ++count) {
+            sqt::option_path_pairs(z, drift, scale, count, steps, average, result);
+            for (std::size_t i = 0; i < count; ++i) {
+                double single[6];
+                sqt::option_path_pairs(z + i * steps, drift, scale, 1, steps,
+                                       average, single);
+                for (std::size_t j = 0; j < 6; ++j)
+                    CHECK(same(single[j], result[6 * i + j]));
+            }
+        }
+        for (std::size_t i = 0; i < rows; ++i) {
+            double* row = z + i * steps;
+            const double saved = row[0];
+            for (double bad : {kNaN, std::numeric_limits<double>::infinity(), 601.}) {
+                row[0] = bad;
+                row[1] = -bad;
+                bool rejected = false;
+                try {
+                    sqt::option_path_pairs(z, drift, scale, rows, steps, average, result);
+                } catch (const std::invalid_argument&) {
+                    rejected = true;
+                }
+                CHECK(rejected);
+            }
+            row[0] = saved;
+            row[1] = -saved;
+        }
+    }
+}
+
 int main() {
+    test_path_batches_match_individual_pairs();
+    sqt::force_isa_features_for_testing({false, false});
+    test_path_batches_match_individual_pairs();
+    sqt::reset_isa_features_override_for_testing();
     test_antithetic_fixings();
     test_hull_textbook_prices();
     test_greeks_match_the_library_units();
@@ -760,6 +838,7 @@ int main() {
     test_the_lattice_is_the_level_by_level_loop();
     test_the_lattice_carries_a_nan_as_the_loop_does();
     test_zero_wings_preserve_exercise_ties_and_nonmonotone_powers();
+    test_american_maximum_ties_overflow_and_zero_weights();
     test_the_lattice_converges_and_prices_early_exercise();
 
     std::printf("%d/%d checks passed\n", g_tests_run - g_tests_failed, g_tests_run);

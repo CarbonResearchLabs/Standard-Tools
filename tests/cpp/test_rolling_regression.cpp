@@ -309,6 +309,50 @@ static void test_rolling_beta_nan_prefix() {
 // hook -- the only practical way to exercise "runs correctly on a
 // non-AVX2 CPU" without physical access to one.
 
+static void test_isa_rejects_inconsistent_cpu_and_os_masks() {
+    // Probe synthetic CPUID and XCR0 values without issuing XGETBV or
+    // executing a kernel under fabricated hardware capabilities.
+    constexpr unsigned fma = 1u << 12;
+    constexpr unsigned xsave = 1u << 26;
+    constexpr unsigned osxsave = 1u << 27;
+    constexpr unsigned avx = 1u << 28;
+    constexpr unsigned avx2 = 1u << 5;
+    constexpr unsigned leaf1 = fma | xsave | osxsave | avx;
+    int reads = 0;
+    auto enabled = [&] { ++reads; return 0x7ULL; };
+    for (const unsigned absent : {xsave, osxsave, avx}) {
+        const auto f = sqt::detail::decode_x86_isa(leaf1 & ~absent, avx2, enabled);
+        CHECK(!f.avx2 && !f.fma);
+        CHECK(reads == 0);
+    }
+    for (const auto xcr0 : {0ULL, 1ULL, 3ULL, 5ULL}) {
+        const auto f = sqt::detail::decode_x86_isa(leaf1, avx2, [=] { return xcr0; });
+        CHECK(!f.avx2 && !f.fma);
+    }
+    const auto only_avx2 = sqt::detail::decode_x86_isa(leaf1 & ~fma, avx2, enabled);
+    CHECK(!only_avx2.avx2 && !only_avx2.fma);
+    const auto only_fma = sqt::detail::decode_x86_isa(leaf1, 0, enabled);
+    CHECK(!only_fma.avx2 && only_fma.fma);
+    const auto both = sqt::detail::decode_x86_isa(leaf1, avx2, enabled);
+    CHECK(both.avx2 && both.fma);
+}
+
+static void test_isa_overrides_only_remove_supported_features() {
+    sqt::reset_isa_features_override_for_testing();
+    const auto native = sqt::detect_isa_features();
+    for (const bool avx2 : {false, true}) {
+        for (const bool fma : {false, true}) {
+            sqt::force_isa_features_for_testing({avx2, fma});
+            const auto masked = sqt::detect_isa_features();
+            CHECK(masked.avx2 == (native.avx2 && avx2 && fma));
+            CHECK(masked.fma == (native.fma && fma));
+        }
+    }
+    sqt::reset_isa_features_override_for_testing();
+    const auto restored = sqt::detect_isa_features();
+    CHECK(restored.avx2 == native.avx2 && restored.fma == native.fma);
+}
+
 static void test_rolling_beta_avx2_matches_scalar_tolerance() {
     struct Case { int n, window; bool huge_baseline; };
     const Case cases[] = {
@@ -688,6 +732,8 @@ int main() {
     test_rolling_beta_recovers_known_slope();
     test_rolling_beta_restarts_at_each_clean_run();
     test_rolling_beta_nan_prefix();
+    test_isa_rejects_inconsistent_cpu_and_os_masks();
+    test_isa_overrides_only_remove_supported_features();
     test_rolling_beta_avx2_matches_scalar_tolerance();
     test_rolling_beta_forced_scalar_path_correct();
     test_rolling_beta_finite_outlier_leaving_the_window();

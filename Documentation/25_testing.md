@@ -150,19 +150,31 @@ compared with 6:54 for the compiled run. The suite has grown since then.
 ### December 2026 verification
 
 On Windows with Python 3.12 and the native extension, pytest collected
-**22,596 tests**. The standard selection includes 20,531 tests and excludes
+**22,619 tests**. The standard selection includes 20,554 tests and excludes
 2,065 cases marked integration, slow or benchmark.
 
-The standard selection ran in nine groups with 20,459 passes, 72 skips
-and no failures. A separate 715-test selection covered pricing, option
+The standard selection ran in groups with 20,485 passes, 69 skips and
+no failures. Native CI verifies the imported file, configuration and digest
+before the suite and again inside pytest. The sanitizer jobs also verify the
+extension's dynamic dependencies. The wheel job clears pytest's default
+source path, so the installed package has to pass independently.
+
+A separate earlier 715-test selection covered pricing, option
 paths, surfaces, chains, liquidity, pairs and portfolio backtests. All 715
 passed with the extension on Python 3.11 (pandas 3.0.5) and Python 3.12
 (pandas 3.1.2). With `SQT_DISABLE_NATIVE=1` on Python 3.12, 583 passed and
 132 skipped. These checks overlap the standard selection.
 
-Both native builds matched the source digest. All 20 CTest targets
-passed on each build, reporting 130,874 checks including 50,663 in the
-cointegration fuzz harness.
+Python 3.11 and 3.12 both loaded Clang 23.1.2 builds with OpenMP 5.1
+and LLVM's libomp. All 21 CTest targets passed on each build, reporting
+151,367 checks including 50,663 in the cointegration fuzz harness.
+The portable Clang build passed the same 21 targets and reported 154,440
+checks. Signal transitions and barrier paths also repeat their boundary
+cases with the runtime vector path disabled.
+The total depends on the compiler. The rolling-beta tests make an extra
+tolerance check whenever scalar and vector paths differ in their low bits.
+Panel, indicator and liquidity tests explicitly request three workers and
+remove the minimum work threshold for their small fixtures.
 
 ### Why this is a testing concern and not a packaging one
 

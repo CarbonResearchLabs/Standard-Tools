@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-12-31 — Signal, simulation and pricing kernels
+
+- Added runtime AVX2 dispatch for Donchian, VWAP and barrier paths.
+  Signal dispatch keeps warm Numba for small arrays and scalar CPUs.
+  Barrier pricing keeps the time order of each path and validates the
+  last one to three pairs with the scalar loop.
+- Widened the four-window Hurst calculations on AVX builds. Preserved
+  the SSE2 and portable implementations and the cancellation checks.
+- Shared the bootstrap engine between full paths and terminal values.
+  Bulk generation preserves each path's seeded stream, including redraws.
+- Accelerated the American lattice maximum where its inputs cannot be
+  NaN. The general loop still handles zero probabilities, nonmonotone
+  powers and nonfinite inputs.
+- Shared matrix indexing between QR factorization and inverse-diagonal
+  calculations, and finite-bar masks between the Wilder indicators.
+
+## 2026-12-31 — Windows native build and runtime checks
+
+- Added a strict Windows Clang preset for OpenMP 5.1 or newer. Fresh
+  Windows Ninja developer builds prefer a complete standalone LLVM setup.
+- Kept wheel builds separate from the checkout and preserved the shared
+  LLVM runtime across Python versions. CI verifies which binary pytest
+  loads and checks that sanitizer builds link the requested runtimes.
+- Enabled OpenMP in the C++ panel and indicator tests. Added independent
+  liquidity checks and coverage of missing CPU features, empty GARCH
+  starts and previously loaded LLVM runtimes.
+- Fixed missing-data handling in fused technical analysis and corrected
+  the panel backend label when a request uses only moving averages.
+
 ## 2026-12-31 — Native kernels and Python backtests
 
 - Reduced repeated calculations in strategy and portfolio simulation.

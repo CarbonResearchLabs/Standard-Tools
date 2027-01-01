@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from standard_quant_tools._native_build import native_isa
 from standard_quant_tools.backtest.strategy_params import resolve_strategy_params
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.indicators.momentum import rsi
@@ -142,19 +143,26 @@ def _jit_compiled(fn) -> bool:
     return bool(getattr(fn, "signatures", None))
 
 
-# The Donchian and VWAP-reversion hysteresis loops exist twice, as numba
-# functions above and as `_sqt_core` kernels, with identical output. Measured
-# warm, the numba loop is the faster of the two at grid sizes (2,500 bars:
-# 3.6 against 6.9 us for Donchian, 2.8 against 5.6 us for VWAP, about 1 us
-# of it the native call's argument handling; at 200,000 bars they tie, and
-# the native VWAP loop is the faster), but its
-# first call compiles for 100-500 ms. So the compiled numba function is used
-# once something in this process has compiled it, and the native kernel
-# otherwise: neither a cold first call nor a warm grid pays for the other.
+# The AVX2 loops overtake already compiled Numba on both strategies
+# by 1,024 bars on contiguous float64 inputs. Keep the warm JIT on
+# shorter arrays or scalar CPUs. Avoid paying a first-call JIT cost
+# whenever the extension can do the work.
+_PACKED_SIGNALS = HAS_CPP and native_isa() == "avx2+fma"
+_PACKED_MIN_BARS = 1024
+
+
+def _use_native_signals(fn, n: int) -> bool:
+    return (
+        HAS_CPP
+        and _cpp_core is not None
+        and ((_PACKED_SIGNALS and n >= _PACKED_MIN_BARS) or not _jit_compiled(fn))
+    )
+
+
 def _donchian_positions(
     close_arr: np.ndarray, entry_arr: np.ndarray, exit_arr: np.ndarray
 ) -> np.ndarray:
-    if HAS_CPP and _cpp_core is not None and not _jit_compiled(_donchian_state_machine):
+    if _use_native_signals(_donchian_state_machine, len(close_arr)):
         return _cpp_core.donchian_state_machine(close_arr, entry_arr, exit_arr)
     return _donchian_state_machine(close_arr, entry_arr, exit_arr)
 
@@ -162,11 +170,7 @@ def _donchian_positions(
 def _vwap_reversion_positions(
     close_arr: np.ndarray, vwap_arr: np.ndarray, entry_threshold: float
 ) -> np.ndarray:
-    if (
-        HAS_CPP
-        and _cpp_core is not None
-        and not _jit_compiled(_vwap_reversion_state_machine)
-    ):
+    if _use_native_signals(_vwap_reversion_state_machine, len(close_arr)):
         return _cpp_core.vwap_reversion_state_machine(
             close_arr, vwap_arr, entry_threshold
         )

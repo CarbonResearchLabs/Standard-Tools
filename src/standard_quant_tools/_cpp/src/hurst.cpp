@@ -10,11 +10,13 @@
 #include <stdexcept>
 #include <unordered_set>
 
-// SSE2 for the four-window lanes below wherever the target has it (every
-// x86-64 CPU). SQT_PORTABLE_QUAD selects the plain-double lanes instead, so
-// the C++ tests can hold that path to the same bits on an x86 machine.
-#if (defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64) || \
-     (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(SQT_PORTABLE_QUAD)
+// Four doubles fit a YMM register on AVX targets. Keep the SSE2 and
+// plain-double implementations for baseline builds and parity tests.
+#if defined(__AVX__) && !defined(SQT_PORTABLE_QUAD)
+#define SQT_HURST_AVX_QUAD 1
+#include <immintrin.h>
+#elif (defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64) || \
+       (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(SQT_PORTABLE_QUAD)
 #define SQT_HURST_SSE2_QUAD 1
 #include <emmintrin.h>
 #endif
@@ -576,11 +578,28 @@ double rs_window(const double* arr, std::size_t n, const RollingHurstPlan& plan,
 //
 // What four lanes buy is independence. A single window's Sy/Syy/S_jy (or
 // mean/cs/var) are serial add chains, bound by add latency; four windows
-// side by side are four times the chains in one instruction stream. On x86
-// a Quad is two SSE2 registers, which every x86-64 CPU has; elsewhere it is
-// four plain doubles -- still four independent chains -- computed in the
-// same per-lane order.
-#ifdef SQT_HURST_SSE2_QUAD
+// side by side carry four chains in a single YMM register, or two XMM
+// registers on a baseline x86-64 target. Both keep the same operand order
+// for min and max, including signed zero and unordered comparisons.
+#ifdef SQT_HURST_AVX_QUAD
+using Quad = __m256d;
+inline Quad q_set1(double x) { return _mm256_set1_pd(x); }
+inline Quad q_load(const double* p) { return _mm256_loadu_pd(p); }
+inline void q_store(double* p, Quad a) { _mm256_storeu_pd(p, a); }
+inline Quad q_add(Quad a, Quad b) { return _mm256_add_pd(a, b); }
+inline Quad q_sub(Quad a, Quad b) { return _mm256_sub_pd(a, b); }
+inline Quad q_mul(Quad a, Quad b) { return _mm256_mul_pd(a, b); }
+inline Quad q_div(Quad a, Quad b) { return _mm256_div_pd(a, b); }
+inline Quad q_sqrt(Quad a) { return _mm256_sqrt_pd(a); }
+inline Quad q_raise(Quad c, Quad r) { return _mm256_max_pd(c, r); }
+inline Quad q_lower(Quad c, Quad r) { return _mm256_min_pd(c, r); }
+inline int q_add_ratio_where_positive(Quad& acc, Quad R, Quad S) {
+    const Quad valid = _mm256_cmp_pd(S, _mm256_setzero_pd(), _CMP_GT_OQ);
+    const Quad next = q_add(acc, q_div(R, S));
+    acc = _mm256_blendv_pd(acc, next, valid);
+    return _mm256_movemask_pd(valid);
+}
+#elif defined(SQT_HURST_SSE2_QUAD)
 struct Quad { __m128d lo, hi; };
 inline Quad q_set1(double x) { const __m128d v = _mm_set1_pd(x); return {v, v}; }
 inline Quad q_load(const double* p) { return {_mm_loadu_pd(p), _mm_loadu_pd(p + 2)}; }
@@ -642,6 +661,26 @@ inline int q_add_ratio_where_positive(Quad& acc, Quad R, Quad S) {
 }
 #endif
 
+// Nonnegative lanes require no cancellation check. Handle an exceptional
+// chunk with the same error policy as the scalar window, then resume using
+// the packed accumulator. No approximation or reordering across chunks.
+inline Quad q_checked_sse(Quad raw, Quad syy, bool& error) {
+#ifdef SQT_HURST_AVX_QUAD
+    if (!_mm256_movemask_pd(_mm256_cmp_pd(raw, _mm256_setzero_pd(), _CMP_LT_OQ)))
+        return raw;
+#elif defined(SQT_HURST_SSE2_QUAD)
+    const __m128d zero = _mm_setzero_pd();
+    if (!_mm_movemask_pd(_mm_or_pd(_mm_cmplt_pd(raw.lo, zero), _mm_cmplt_pd(raw.hi, zero))))
+        return raw;
+#endif
+    double lane[4], total[4];
+    q_store(lane, raw);
+    q_store(total, syy);
+    for (int l = 0; l < 4; ++l)
+        lane[l] = checked_sse(lane[l], total[l], error);
+    return q_load(lane);
+}
+
 // dfa_window for the windows starting at arr, arr+1, arr+2 and arr+3, into
 // out[0..3].
 void dfa_quad(const double* arr, std::size_t n, const RollingHurstPlan& plan,
@@ -672,7 +711,7 @@ void dfa_quad(const double* arr, std::size_t n, const RollingHurstPlan& plan,
         const Quad sz_q   = q_set1(static_cast<double>(sz));
         const Quad den    = q_set1(sz * x_var);
 
-        double rms_acc[4] = {0.0, 0.0, 0.0, 0.0};
+        Quad rms_acc = q_set1(0.0);
         for (std::size_t chunk = 0; chunk < n_chunks; ++chunk) {
             const double* seg = y + 4 * chunk * sz_sz;
             Quad Sy = q_set1(0.0), Syy = Sy, S_jy = Sy;
@@ -687,15 +726,12 @@ void dfa_quad(const double* arr, std::size_t n, const RollingHurstPlan& plan,
             const Quad b = (x_var > 0.0) ? q_div(cross, den) : q_set1(0.0);
             const Quad a = q_sub(seg_mean, q_mul(b, x_mean));
             const Quad raw = q_sub(q_sub(Syy, q_mul(a, Sy)), q_mul(b, S_jy));
-            double raw_l[4], syy_l[4];
-            q_store(raw_l, raw);
-            q_store(syy_l, Syy);
-            for (int l = 0; l < 4; ++l)
-                rms_acc[l] += checked_sse(raw_l[l], syy_l[l], sse_error) / sz;
+            rms_acc = q_add(rms_acc, q_div(q_checked_sse(raw, Syy, sse_error), sz_q));
         }
+        double rms[4];
+        q_store(rms, q_sqrt(q_div(rms_acc, q_set1(static_cast<double>(n_chunks)))));
         for (int l = 0; l < 4; ++l)
-            s.values[static_cast<std::size_t>(l) * m + si] =
-                std::sqrt(rms_acc[l] / static_cast<double>(n_chunks));
+            s.values[static_cast<std::size_t>(l) * m + si] = rms[l];
     }
 
     for (int l = 0; l < 4; ++l) {
