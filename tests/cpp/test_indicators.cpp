@@ -848,6 +848,17 @@ static void check_matches_brute_force_bollinger(
     }
 }
 
+static void test_negative_variance_guard() {
+    CHECK_EQ(sqt::numerics::clamp_near_zero_sumsq(-1e-12, 1.0, "roundoff"), 0.0);
+    bool rejected = false;
+    try {
+        (void)sqt::numerics::clamp_near_zero_sumsq(-1e-6, 1.0, "variance");
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    CHECK(rejected);
+}
+
 static void test_bollinger_nan_prefix_and_shape() {
     const int period = 20;
     auto prices = pseudo_random(60);
@@ -1622,6 +1633,7 @@ int main() {
     test_wilder_atr_decays_toward_tr();
 
     // Bollinger Bands
+    test_negative_variance_guard();
     test_bollinger_nan_prefix_and_shape();
     test_bollinger_matches_brute_force_random();
     test_bollinger_matches_brute_force_across_refresh_boundary();

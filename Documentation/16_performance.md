@@ -14,6 +14,28 @@ The [benchmark guide](../tests/bench/README.md)
 lists the runnable harnesses and the [changelog](../CHANGELOG.md) records
 the implementation changes.
 
+## Individual tool, binding and function timings
+
+The [January 2027 results](benchmarks/README.md) include six CSV tables,
+the input sizes and the measurement boundaries. Start with
+[tool timings](benchmarks/tools.csv) to find slow requests. The
+[Python profile](benchmarks/python.csv) and [C++ profile](benchmarks/cpp.csv)
+show where the test workloads spent time.
+
+The 179 [native cases](benchmarks/native.csv) took a median **134.06 ms**
+per round with one thread and **89.72 ms** with four. Only 26 of the
+[56 bindings](benchmarks/bindings.csv) had a lower median with four
+threads. Thread counts should reflect the kernel and input size.
+All 18 [JIT kernels](benchmarks/jit.csv) matched their Python fallbacks.
+
+The portfolio evaluator now shares each instrument's volatility
+history across all score dates. Dates with equal numbers of available
+instruments share sizing work. Against revision `0cb5306`, the rank and
+z-score variants were 4.33× and 4.38× faster on 42,437 cached Databento
+daily bars. Both the weights and diagnostics agreed exactly. The
+[comparison table](benchmarks/README.md#prediction-sizing-before-and-after)
+also covers dense and sparse seeded panels.
+
 ## Thread budgets, output buffers and Python workloads
 
 This pass uses `da1c250` as its starting point. The measurements below

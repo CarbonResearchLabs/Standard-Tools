@@ -155,6 +155,24 @@ class TestAgainstScipy:
 
 
 class TestFitContract:
+    def test_sparse_shocks_converge_at_the_variance_floor(self):
+        """Two offsetting shocks followed by a long flat stretch pin omega
+        to its lower bound. The resulting ill-conditioned curvature can
+        force L-BFGS-B to discard its history and retry from the last point.
+        Check the constrained optimum without fixing the number of retries.
+        """
+        returns = np.zeros(64)
+        returns[2:4] = (1 / 64, -1 / 64)
+        z2 = _z2(returns)
+        fit = _native(z2)
+        assert fit["success"] and fit["status"] == 0
+        assert fit["x"][0] == garch_module._LOWER[0]
+        assert fit["jac"][0] > 0.0
+        projected = garch_module._projected_gradient_norm(fit["x"], fit["jac"])
+        assert projected / z2.size < garch_module._GRADIENT_TOL
+        assert fit["fun"] == _nll(fit["x"], z2)
+        assert fit["fun"] <= _nll([garch_module._LOWER[0], 0.03, 0.38], z2)
+
     def test_gradient_is_the_kernels_at_the_answer(self):
         z2 = _z2(_simulate(1000, 2e-6, 0.15, 0.80, 7))
         native = _native(z2)

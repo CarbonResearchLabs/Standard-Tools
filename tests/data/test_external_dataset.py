@@ -331,6 +331,21 @@ class TestValidationCatchesTheWrongNumbers:
         report = validate_external(self._register(same, tmp_path, "event_panel"))
         assert any("no publication lag" in w for w in report.warnings)
 
+    def test_crossed_quotes_block_across_scan_batches(self, tmp_path) -> None:
+        quotes = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2026-03-02", periods=100, freq="s"),
+                "bid_price": [101.0] * 100,
+                "ask_price": [100.0] * 100,
+            }
+        )
+        report = validate_external(
+            self._register(quotes, tmp_path, "quote_panel"), batch_rows=17
+        )
+        assert not report.usable
+        assert report.rows_scanned == 100
+        assert any("bid >= ask" in message for message in report.blocking)
+
     def test_non_positive_trade_prices_block(self, tmp_path) -> None:
         tape = pd.DataFrame(
             {

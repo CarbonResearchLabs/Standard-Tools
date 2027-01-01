@@ -604,7 +604,7 @@ def publish_fixtures(directory: str) -> Dict[str, Any]:
 
     Each step that fails is recorded under `errors` rather than raised: the
     baselines that needed it then refuse, and `EXPECTED_BASELINE_REFUSAL`
-    in the adversarial layer says which those are allowed to be.
+    lists which of those refusals are expected.
     """
     from standard_quant_tools.agent.runtimes import handoff
     from standard_quant_tools.audit.dispatch import last_request_id
@@ -2084,3 +2084,46 @@ def published_baseline(
 def _inner_model(annotation: Any) -> Optional[type]:
     ann = synth.unwrap_optional(annotation)
     return ann if isinstance(ann, type) else None
+
+
+#: Tools whose published baseline still refuses, and why. Every other tool
+#: must RETURN on its baseline, not merely fail cleanly: a baseline that
+#: refuses turns every probe of that tool into a test of the refusal. These
+#: need a feed, a key or a store this machine does not have, a model kind
+#: the fixtures do not train, or a precondition their own first call
+#: consumes. An entry that starts returning fails below, so the list cannot
+#: outlive its reasons.
+EXPECTED_BASELINE_REFUSAL: dict[str, str] = {
+    "fetch_tick_tape": "needs a tick feed; yfinance serves none",
+    "fetch_quote_panel": "needs a quote feed; yfinance serves none",
+    "fetch_order_book": "needs an L2 depth feed; yfinance serves none",
+    "fetch_order_events": "needs an order-by-order feed; yfinance serves none",
+    "preflight_vendor_request": "yfinance routes no named vendor datasets",
+    "get_microstructure_metrics": "reads from Polygon, which needs a key",
+    "get_trade_profile": "reads from Polygon, which needs a key",
+    "check_spread_proxy": "reads from Polygon, which needs a key",
+    "list_remote_models": "needs a remote model store",
+    "pull_model_package": "needs a remote model store",
+}
+
+
+def unique_outputs(model: type, arguments: Dict[str, Any], tag: str) -> Dict[str, Any]:
+    """A run_id and output file of its own for every publishing call, so
+    'already published' never answers in place of the path under test."""
+    out = dict(arguments)
+    stamp = f"{zlib.crc32(tag.encode()):08x}"
+    if "run_id" in model.model_fields and (
+        "run_id" in out or model.model_fields["run_id"].is_required()
+    ):
+        out["run_id"] = f"probe_{stamp}"
+    for name in model.model_fields:
+        value = out.get(name)
+        if (
+            name.startswith("out")
+            and synth.PATH_FIELD.search(name)
+            and isinstance(value, str)
+            and value
+        ):
+            head, _sep, tail = value.replace("\\", "/").rpartition("/")
+            out[name] = f"{head}/{stamp}_{tail}" if head else f"{stamp}_{tail}"
+    return out

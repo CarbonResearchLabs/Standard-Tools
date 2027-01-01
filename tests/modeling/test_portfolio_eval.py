@@ -14,17 +14,16 @@ import pandas as pd
 import pytest
 
 from standard_quant_tools.error import ValidationError
+from standard_quant_tools.modeling import agent as modeling_agent
 from standard_quant_tools.modeling import artifacts as _artifacts
 from standard_quant_tools.modeling.agent import (
     BuildModelDatasetInput,
     EvaluateModelPortfolioInput,
     RunModelExperimentInput,
     build_model_dataset,
+    modeling_dispatch,
+    run_model_experiment,
 )
-from standard_quant_tools.modeling.agent import (
-    evaluate_model_portfolio as evaluate_model_portfolio_tool,
-)
-from standard_quant_tools.modeling.agent import modeling_dispatch, run_model_experiment
 from standard_quant_tools.modeling.portfolio_eval import (
     apply_exposure_targets,
     evaluate_model_portfolio,
@@ -570,7 +569,7 @@ class TestEndToEnd:
 
 class TestAgentSurface:
     def test_tool_wrapper_returns_the_result_model(self, registered_model):
-        result = evaluate_model_portfolio_tool(
+        result = modeling_agent.evaluate_model_portfolio(
             EvaluateModelPortfolioInput(model_id=registered_model)
         )
         assert result.model_id == registered_model
@@ -639,7 +638,7 @@ class TestItIsNotATerminalNode:
     def test_the_tool_surface_carries_them(self, registered_model):
         """The library result and the agent-facing model are separate
         shapes, and only the second is what the service answers with."""
-        result = evaluate_model_portfolio_tool(
+        result = modeling_agent.evaluate_model_portfolio(
             EvaluateModelPortfolioInput(model_id=registered_model)
         )
         assert result.target_weights_ref.startswith("sqt://weight_panel/")
@@ -652,3 +651,81 @@ class TestItIsNotATerminalNode:
         second = evaluate_model_portfolio(registered_model)
         assert first["equity_curve_ref"] == second["equity_curve_ref"]
         assert first["target_weights_ref"] == second["target_weights_ref"]
+
+
+@pytest.mark.parametrize(
+    "method,scale",
+    [
+        ("cross_sectional_rank", True),
+        ("cross_sectional_zscore", False),
+        ("cross_sectional_zscore", True),
+        ("uncertainty_scaled", True),
+        ("top_bottom_quantile", True),
+        ("sign", False),
+    ],
+)
+def test_equal_width_batches_match_each_original_cross_section(method, scale):
+    """Different memberships of the same size must never exchange scores."""
+    scores = _score_panel(23, 32)
+    returns = _score_panel(140, 32, seed=2)
+    scores.index = returns.index[-115::5]
+    returns = returns.iloc[:, ::-1]
+    # Some repeated and some single-use patterns of the very same width.
+    for i in range(len(scores)):
+        scores.iloc[i, i % 4 if i < 12 else i] = np.nan
+    scores.iloc[1, 4:] = 1.0
+    scores.iloc[-2] = np.nan
+    scores.iloc[-1, 1:] = np.nan
+    spec = PredictionTransformSpec(
+        method=method, volatility_scale=scale, max_position_weight=0.043
+    )
+    actual, diag = transform_predictions_to_weights(scores, spec, returns)
+    expected = pd.DataFrame(0.0, index=scores.index, columns=scores.columns)
+    # Each distinct name set gets a separate call with no other names.
+    for missing in range(scores.shape[1]):
+        take = scores.iloc[:, missing].isna() & (scores.count(axis=1) == 31)
+        if not take.any():
+            continue
+        dense = scores.loc[take].dropna(axis=1)
+        weights, _ = transform_predictions_to_weights(dense, spec, returns)
+        expected.loc[take, dense.columns] = weights
+    pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+    assert diag["min_names_per_date"] == 0
+    assert diag["n_dates_with_no_position"] >= 2
+
+
+def test_rolling_volatility_is_fitted_once_on_the_return_calendar(monkeypatch):
+    from standard_quant_tools.modeling import portfolio_eval as portfolio
+
+    scores = _score_panel(15, 18)
+    returns = _score_panel(150, 18, seed=2)
+    scores.index = returns.index[::10]
+    for i in range(len(scores)):
+        scores.iloc[i, i] = np.nan
+    scores["ORPHAN"] = np.nan
+    scores.iloc[-1, :-1] = np.nan
+    scores.iloc[-1, -1] = 2.0
+    original = portfolio.vol_adjusted_scores
+    calls = []
+
+    def record(scores, returns_df, lookback):
+        calls.append((scores.shape, returns_df.shape))
+        return original(scores, returns_df, lookback)
+
+    monkeypatch.setattr(portfolio, "vol_adjusted_scores", record)
+    weights, _ = transform_predictions_to_weights(
+        scores, PredictionTransformSpec(volatility_scale=True), returns
+    )
+    assert calls == [((15, 18), (150, 18))]
+    assert (weights.iloc[-1] == 0).all()
+    assert (weights.iloc[0] == 0).all()
+
+
+def test_missing_returns_report_only_the_first_affected_book():
+    scores = _score_panel(5, 4)
+    scores.iloc[0, 1:] = np.nan
+    scores.iloc[1, 2] = np.nan
+    with pytest.raises(ValidationError, match=r"missing column.*\['S03'\]"):
+        transform_predictions_to_weights(
+            scores, PredictionTransformSpec(volatility_scale=True), scores.iloc[:, :2]
+        )

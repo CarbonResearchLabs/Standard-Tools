@@ -49,8 +49,6 @@ public:
         }
     }
 
-    std::size_t size() const { return size_; }
-
 private:
     static constexpr std::size_t kEmpty = std::numeric_limits<std::size_t>::max();
     struct Slot {

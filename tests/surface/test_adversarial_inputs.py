@@ -58,7 +58,6 @@ import math
 import re
 import typing
 import warnings
-import zlib
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pydantic
@@ -75,6 +74,7 @@ pytestmark = pytest.mark.slow
 from standard_quant_tools.error import QuantError
 
 from . import hermetic, synth
+from .hermetic import EXPECTED_BASELINE_REFUSAL, unique_outputs
 from .synth import is_finite_json, synthesize_surface, unwrap_optional
 
 #: A refusal. Anything outside this set is a defect -- a bare ValueError
@@ -122,26 +122,6 @@ TOOL_IDS = [f"{r}:{t}" for r, t, _ in TOOLS]
 #: as the `ModelSpec` the tool already constructs fixed both, and the
 #: stale-exemption guard below is what said so.
 EXPECTED_UNSYNTHESIZABLE: dict[str, str] = {}
-
-#: Tools whose published baseline still refuses, and why. Every other tool
-#: must RETURN on its baseline, not merely fail cleanly: a baseline that
-#: refuses turns every probe of that tool into a test of the refusal. These
-#: need a feed, a key or a store this machine does not have, a model kind
-#: the fixtures do not train, or a precondition their own first call
-#: consumes. An entry that starts returning fails below, so the list cannot
-#: outlive its reasons.
-EXPECTED_BASELINE_REFUSAL: dict[str, str] = {
-    "fetch_tick_tape": "needs a tick feed; yfinance serves none",
-    "fetch_quote_panel": "needs a quote feed; yfinance serves none",
-    "fetch_order_book": "needs an L2 depth feed; yfinance serves none",
-    "fetch_order_events": "needs an order-by-order feed; yfinance serves none",
-    "preflight_vendor_request": "yfinance routes no named vendor datasets",
-    "get_microstructure_metrics": "reads from Polygon, which needs a key",
-    "get_trade_profile": "reads from Polygon, which needs a key",
-    "check_spread_proxy": "reads from Polygon, which needs a key",
-    "list_remote_models": "needs a remote model store",
-    "pull_model_package": "needs a remote model store",
-}
 
 
 def _dispatch_tables() -> Dict[str, Tuple[Any, type]]:
@@ -329,28 +309,6 @@ def _assert_all_clean(
         )
 
 
-def _uniquely(model: type, arguments: Dict[str, Any], tag: str) -> Dict[str, Any]:
-    """A run_id and output file of its own for every publishing call, so
-    'already published' never answers in place of the path under test."""
-    out = dict(arguments)
-    stamp = f"{zlib.crc32(tag.encode()):08x}"
-    if "run_id" in model.model_fields and (
-        "run_id" in out or model.model_fields["run_id"].is_required()
-    ):
-        out["run_id"] = f"probe_{stamp}"
-    for name in model.model_fields:
-        value = out.get(name)
-        if (
-            name.startswith("out")
-            and synth.PATH_FIELD.search(name)
-            and isinstance(value, str)
-            and value
-        ):
-            head, _sep, tail = value.replace("\\", "/").rpartition("/")
-            out[name] = f"{head}/{stamp}_{tail}" if head else f"{stamp}_{tail}"
-    return out
-
-
 _MODELS = {tool: model for _runtime, tool, model in _every_tool()}
 
 
@@ -373,7 +331,7 @@ class TestTheBaselineHolds:
         tool that no longer needs it.
         """
         model = _MODELS[tool]
-        args = _uniquely(
+        args = unique_outputs(
             model,
             hermetic.published_baseline(tool, model, arguments, published),
             f"{tool}:base",
@@ -749,7 +707,7 @@ class TestHostileInputs:
             runtime,
             tool,
             [
-                (d, _uniquely(model, m, f"{tool}:m{i}"))
+                (d, unique_outputs(model, m, f"{tool}:m{i}"))
                 for i, (d, m) in enumerate(_mutations(base))
             ],
         )
@@ -770,7 +728,7 @@ class TestHostileInputs:
             runtime,
             tool,
             [
-                (d, _uniquely(model, p, f"{tool}:p{i}"))
+                (d, unique_outputs(model, p, f"{tool}:p{i}"))
                 for i, (d, p) in enumerate(_schema_probes(model, base))
             ],
         )

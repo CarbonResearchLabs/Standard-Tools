@@ -152,6 +152,8 @@ class TestTheBundle:
         bundle = DataBundle("b")
         bundle.add("bars", pd.DataFrame({"date": [1]}), price_contract("yf"))
         assert bundle.kinds == ["bars"]
+        assert "bars" in bundle
+        assert "fundamentals" not in bundle
         assert bundle.contract("bars").pit_safe
 
     def test_the_weakest_frame_decides(self):

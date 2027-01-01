@@ -160,6 +160,7 @@ class TestTheOvernightPlaceholderIsDropped:
         assert frame.attrs[PLACEHOLDER_KEY] == [NEXT]
         assert MISSING_KEY not in frame.attrs
         assert any("trailing bar(s) with no Close" in r.message for r in caplog.records)
+        assert len(served) == 1
         (warning,) = served.warnings()
         assert warning.startswith("AAPL: 1 bar(s) at the end of the window")
         assert NEXT in warning

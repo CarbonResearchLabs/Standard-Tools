@@ -125,7 +125,9 @@ class FinancialStatements:
 
     def latest(self, n: int = 1) -> List[StatementPeriod]:
         """The last `n` periods, newest last."""
-        return self.periods[-n:]
+        if n < 0:
+            raise ValueError("n must be non-negative")
+        return self.periods[-n:] if n else []
 
 
 __all__ = [

@@ -1,0 +1,180 @@
+entry,case,arrays,one_median_us,one_mad_us,four_median_us,four_mad_us,speedup
+adx,adx[0],<f8:500 | <f8:500 | <f8:500,8.5,0.4,8.7,0.8,0.977
+adx,adx[1],<f8:500 | <f8:500 | <f8:500,5.5,0.2,5.3,0.3,1.0377
+adx,adx[2],<f8:500 | <f8:500 | <f8:500,5.3,0.1,5.2,0.5,1.0192
+adx,adx[3],<f8:5000 | <f8:5000 | <f8:5000,42.0,0.9,41.9,3.7,1.0024
+adx,adx[4],<f8:5000 | <f8:5000 | <f8:5000,37.7,0.9,38.6,3.8,0.9767
+adx,adx[5],<f8:5000 | <f8:5000 | <f8:5000,38.5,1.1,37.5,3.1,1.0267
+adx,adx[6],<f8:50000 | <f8:50000 | <f8:50000,609.9,25.5,608.6,45.5,1.0021
+adx,adx[7],<f8:50000 | <f8:50000 | <f8:50000,593.3,22.7,637.6,78.8,0.9305
+adx,adx[8],<f8:50000 | <f8:50000 | <f8:50000,559.1,15.6,663.2,125.5,0.843
+apply_preprocess_stats,apply_preprocess_stats[0],<f8:50000x4 | <f8:4 | <f8:4 | <f8:4 | <f8:4,511.1,11.0,389.3,80.9,1.3129
+apply_preprocess_stats,apply_preprocess_stats[1],<f8:50000x4 | <f8:4 | <f8:4 | <f8:4 | <f8:4,371.6,12.1,319.9,55.0,1.1616
+batch_backtest_crossover,batch_backtest_crossover[0],<f8:1000 | <f8:20x1000 | <i4:380x2,1554.5,37.3,579.1,71.6,2.6843
+batch_engle_granger,batch_engle_granger[0],<f8:12x500 | <i4:66x2,2378.3,37.0,972.2,142.3,2.4463
+batch_run_strategy,batch_run_strategy[0],<f8:1000 | <f8:400x1000,5354.3,203.7,1735.4,168.9,3.0853
+binomial_lattice,binomial_lattice[0],<f8:11 | <f8:11,7.4,0.7,10.2,1.6,0.7255
+binomial_lattice,binomial_lattice[1],<f8:11 | <f8:11,2.9,0.1,2.9,0.4,1.0
+binomial_lattice,binomial_lattice[2],<f8:11 | <f8:11,2.0,0.1,2.2,0.4,0.9091
+binomial_lattice,binomial_lattice[3],<f8:11 | <f8:11,2.0,0.1,2.0,0.5,1.0
+binomial_lattice,binomial_lattice[4],<f8:201 | <f8:201,8.2,0.5,8.7,0.9,0.9425
+binomial_lattice,binomial_lattice[5],<f8:201 | <f8:201,10.3,0.3,9.3,1.1,1.1075
+binomial_lattice,binomial_lattice[6],<f8:201 | <f8:201,7.4,0.5,7.0,1.1,1.0571
+binomial_lattice,binomial_lattice[7],<f8:201 | <f8:201,9.4,0.4,8.0,1.0,1.175
+binomial_lattice,binomial_lattice[8],<f8:2001 | <f8:2001,253.6,5.7,271.6,39.3,0.9337
+binomial_lattice,binomial_lattice[9],<f8:2001 | <f8:2001,406.3,12.4,412.9,52.3,0.984
+binomial_lattice,binomial_lattice[10],<f8:2001 | <f8:2001,254.7,12.1,264.5,41.3,0.9629
+binomial_lattice,binomial_lattice[11],<f8:2001 | <f8:2001,398.8,10.1,417.6,54.3,0.955
+black_scholes_greeks_batch,black_scholes_greeks_batch[0],<f8:50 | <f8:50 | <f8:50 | <f8:50 | <f8:50 | <f8:50 | |u1:50,22.8,0.7,31.0,2.3,0.7355
+black_scholes_greeks_batch,black_scholes_greeks_batch[1],<f8:31 | <f8:50 | <f8:50 | <f8:50 | <f8:50 | <f8:50 | |u1:50,88.9,1.6,112.0,5.6,0.7937
+black_scholes_greeks_batch,black_scholes_greeks_batch[2],<f8:476 | <f8:476 | <f8:476 | <f8:476 | <f8:476 | <f8:476 | |u1:476,41.0,0.6,45.1,2.7,0.9091
+black_scholes_greeks_batch,black_scholes_greeks_batch[3],<f8:31 | <f8:476 | <f8:476 | <f8:476 | <f8:476 | <f8:476 | |u1:476,695.4,61.7,371.2,44.6,1.8734
+black_scholes_greeks_batch,black_scholes_greeks_batch[4],<f8:5000 | <f8:5000 | <f8:5000 | <f8:5000 | <f8:5000 | <f8:5000 | |u1:5000,331.2,6.6,222.2,29.2,1.4905
+black_scholes_greeks_batch,black_scholes_greeks_batch[5],<f8:31 | <f8:5000 | <f8:5000 | <f8:5000 | <f8:5000 | <f8:5000 | |u1:5000,8429.1,102.6,3479.1,459.9,2.4228
+bollinger_bands,bollinger_bands[0],<f8:500,5.3,0.3,5.2,0.4,1.0192
+bollinger_bands,bollinger_bands[1],<f8:5000,31.3,0.9,32.9,3.8,0.9514
+bollinger_bands,bollinger_bands[2],<f8:50000,502.6,11.2,609.7,72.9,0.8243
+cross_sectional_correlation,cross_sectional_correlation[0],<f8:50000 | <f8:50000 | <i8:50000,3971.6,85.1,1488.1,180.4,2.6689
+cross_sectional_correlation,cross_sectional_correlation[1],<f8:50000 | <f8:50000 | <i8:50000,134.4,5.0,152.3,9.2,0.8825
+cross_sectional_correlation,cross_sectional_correlation[2],<f8:50000 | <f8:50000 | <i8:50000,2841.5,90.7,2141.0,239.3,1.3272
+cusum_peaks,cusum_peaks[0],<f8:200x120,31.4,1.4,34.7,3.5,0.9049
+cusum_peaks,cusum_peaks[1],<f8:200x2105,406.1,7.4,441.8,48.6,0.9192
+cusum_peaks,cusum_peaks[2],<f8:37x500,23.5,0.6,25.9,2.5,0.9073
+donchian_state_machine,donchian_state_machine[0],<f8:1000 | <f8:1000 | <f8:1000,7.3,0.3,10.4,2.3,0.7019
+donchian_state_machine,donchian_state_machine[1],<f8:1000 | <f8:1000 | <f8:1000,3.5,0.4,3.8,0.4,0.9211
+donchian_state_machine,donchian_state_machine[2],<f8:20000 | <f8:20000 | <f8:20000,35.6,2.6,45.0,8.1,0.7911
+donchian_state_machine,donchian_state_machine[3],<f8:20000 | <f8:20000 | <f8:20000,25.5,2.1,25.4,3.9,1.0039
+donchian_state_machine,donchian_state_machine[4],<f8:100000 | <f8:100000 | <f8:100000,199.0,20.8,248.0,43.2,0.8024
+donchian_state_machine,donchian_state_machine[5],<f8:100000 | <f8:100000 | <f8:100000,165.5,25.5,196.6,34.1,0.8418
+engle_granger,engle_granger[0],<f8:250 | <f8:250,45.4,4.4,50.1,6.0,0.9062
+engle_granger,engle_granger[1],<f8:2000 | <f8:2000,1276.9,30.7,1326.6,84.9,0.9625
+fit_preprocess_stats,fit_preprocess_stats[0],<f8:50000x4,3392.4,42.4,1392.6,274.5,2.436
+fit_preprocess_stats,fit_preprocess_stats[1],<f8:50000x4,3433.0,32.3,1623.3,394.6,2.1148
+garch11_fit,garch11_fit[0],<f8:1000 | <f8:3x3 | <f8:3 | <f8:3,1093.9,28.9,612.1,28.5,1.7871
+garch11_neg_loglik,garch11_neg_loglik[0],<f8:1000,8.6,0.4,8.7,0.5,0.9885
+garch11_neg_loglik,garch11_neg_loglik[1],<f8:1000,7.5,0.1,7.8,0.3,0.9615
+garch11_neg_loglik_grad,garch11_neg_loglik_grad[0],<f8:1000,9.3,0.3,9.3,0.4,1.0
+garch11_neg_loglik_grad,garch11_neg_loglik_grad[1],<f8:1000,8.7,0.3,9.0,0.5,0.9667
+garch11_neg_loglik_grad_hess,garch11_neg_loglik_grad_hess[0],<f8:520,10.4,0.6,12.3,1.5,0.8455
+garch11_variance_recursion,garch11_variance_recursion[0],<f8:1000,6.2,0.4,8.5,1.4,0.7294
+garch11_variance_recursion,garch11_variance_recursion[1],<f8:1000,5.0,0.2,5.1,0.2,0.9804
+hurst_dfa,hurst_dfa[0],<f8:500,39.7,1.1,41.5,2.9,0.9566
+hurst_dfa,hurst_dfa[1],<f8:2000,90.4,1.2,92.4,5.0,0.9784
+hurst_rs,hurst_rs[0],<f8:500,22.2,0.6,23.0,1.4,0.9652
+hurst_rs,hurst_rs[1],<f8:2000,70.3,1.8,70.4,3.7,0.9986
+implied_volatility_batch,implied_volatility_batch[0],<f8:50 | <f8:50 | <f8:50 | <f8:50 | <f8:50 | <f8:50 | |u1:50,29.9,0.7,33.3,2.4,0.8979
+implied_volatility_batch,implied_volatility_batch[1],<f8:476 | <f8:476 | <f8:476 | <f8:476 | <f8:476 | <f8:476 | |u1:476,168.7,3.8,127.2,18.9,1.3263
+implied_volatility_batch,implied_volatility_batch[2],<f8:5000 | <f8:5000 | <f8:5000 | <f8:5000 | <f8:5000 | <f8:5000 | |u1:5000,1686.6,14.3,669.2,75.7,2.5203
+isa_path,isa_path[0],,2.4,0.4,3.5,0.6,0.6857
+kalman_filter_1state,kalman_filter_1state[0],<f8:1000 | <f8:1000,15.4,0.4,16.5,0.7,0.9333
+kalman_filter_1state,kalman_filter_1state[1],<f8:20000 | <f8:20000,237.3,8.1,248.4,9.6,0.9553
+kalman_filter_2state,kalman_filter_2state[0],<f8:1000 | <f8:1000,17.8,0.4,18.9,0.8,0.9418
+kalman_filter_2state,kalman_filter_2state[1],<f8:20000 | <f8:20000,297.7,7.8,316.2,9.4,0.9415
+label_uniqueness,label_uniqueness[0],<i8:50000 | <i8:50000 | <i8:50000,605.2,15.1,437.5,23.9,1.3833
+libm_exp,libm_exp[0],<f8:1000,6.3,0.4,7.2,0.8,0.875
+ols2,ols2[0],<f8:1000 | <f8:1000,6.6,0.6,12.7,3.1,0.5197
+ols2,ols2[1],<f8:20000 | <f8:20000,40.9,1.0,42.7,1.8,0.9578
+option_path_pairs,option_path_pairs[0],<f8:4099x90 | <f8:90 | <f8:90,3543.0,55.1,1752.4,264.9,2.0218
+option_path_pairs,option_path_pairs[1],<f8:4099x90 | <f8:90 | <f8:90,380.6,16.1,226.7,20.2,1.6789
+option_surface_grid,option_surface_grid[0],<f8:1224 | <f8:1224 | <i8:25 | <f8:24 | <f8:364 | <f8:101,29.4,1.2,35.2,3.7,0.8352
+order_lifetimes,order_lifetimes[0],<i8:200000 | <i8:200000 | |b1:200000 | <i8:200000,2639.0,62.1,2844.7,213.5,0.9277
+order_queue_ahead,order_queue_ahead[0],<i8:200000 | <i8:200000 | <i8:200000 | <f8:200000 | <f8:200000 | |b1:200000,5113.5,126.9,5669.9,431.1,0.9019
+parabolic_sar,parabolic_sar[0],<f8:500 | <f8:500,5.1,0.2,5.0,0.4,1.02
+parabolic_sar,parabolic_sar[1],<f8:5000 | <f8:5000,27.8,0.4,27.2,2.2,1.0221
+parabolic_sar,parabolic_sar[2],<f8:50000 | <f8:50000,230.3,6.2,266.6,31.6,0.8638
+pearson_correlation,pearson_correlation[0],<f8:60x8,27.3,3.4,37.6,4.1,0.7261
+pearson_correlation,pearson_correlation[1],<f8:60x8,6.4,0.4,8.0,0.9,0.8
+pearson_correlation,pearson_correlation[2],<f8:500x40,140.9,3.0,153.1,16.2,0.9203
+pearson_correlation,pearson_correlation[3],<f8:500x40,88.8,4.9,98.6,2.8,0.9006
+pearson_correlation,pearson_correlation[4],<f8:2106x235,8406.6,194.6,7648.6,1112.7,1.0991
+pearson_correlation,pearson_correlation[5],<f8:2106x235,6950.4,100.9,5601.3,521.7,1.2409
+pearson_correlation,pearson_correlation[6],<f8:500x40,600.7,33.7,284.1,46.1,2.1144
+permutation_null_ic,permutation_null_ic[0],<f8:50000 | <f8:50000 | <i8:50000,7325.4,202.6,5754.7,528.9,1.2729
+rank_by_date,rank_by_date[0],<f8:50000x4 | <i8:50000,8507.7,211.1,2734.5,328.3,3.1112
+rank_by_date,rank_by_date[1],<f8:50000x4 | <i8:50000,8255.0,247.8,2753.0,587.6,2.9985
+reality_check_draws,reality_check_draws[0],<f8:256x32 | <f8:256x32 | <i8:512x32,95.8,2.0,82.2,11.4,1.1655
+regime_em,regime_em[0],<f8:250 | <f8:2 | <f8:2 | <f8:2,116.3,4.1,120.4,9.7,0.9659
+regime_em,regime_em[1],<f8:2000 | <f8:3 | <f8:3 | <f8:3,971.0,35.9,1001.7,122.2,0.9694
+regime_em,regime_em[2],<f8:5000 | <f8:4 | <f8:4 | <f8:4,3252.1,139.5,3177.9,283.1,1.0233
+regime_em,regime_em[3],<f8:2000 | <f8:5 | <f8:5 | <f8:5,1635.6,53.8,1681.1,111.3,0.9729
+rolling_beta,rolling_beta[0],<f8:1000 | <f8:1000,11.4,0.4,12.5,0.7,0.912
+rolling_beta,rolling_beta[1],<f8:1000 | <f8:1000,7.5,0.3,8.1,0.6,0.9259
+rolling_beta,rolling_beta[2],<f8:1000 | <f8:1000,6.3,0.2,6.4,0.4,0.9844
+rolling_beta,rolling_beta[3],<f8:20000 | <f8:20000,129.1,3.5,142.5,7.2,0.906
+rolling_beta,rolling_beta[4],<f8:20000 | <f8:20000,117.9,4.5,124.0,10.6,0.9508
+rolling_beta,rolling_beta[5],<f8:20000 | <f8:20000,114.4,3.0,119.9,5.4,0.9541
+rolling_equity_liquidity,rolling_equity_liquidity[0],<f8:520x18 | <f8:520x18,143.7,1.5,166.4,9.4,0.8636
+rolling_factor_loadings,rolling_factor_loadings[0],<f8:2000 | <f8:2000x1,758.0,22.4,485.7,90.6,1.5606
+rolling_factor_loadings,rolling_factor_loadings[1],<f8:2000 | <f8:2000x3,1462.4,39.9,684.0,112.4,2.138
+rolling_factor_loadings,rolling_factor_loadings[2],<f8:2000 | <f8:2000x5,2561.9,23.3,952.0,135.5,2.6911
+rolling_high_52w_proximity,rolling_high_52w_proximity[0],<f8:520x18,238.5,8.9,172.7,19.4,1.381
+rolling_hurst,rolling_hurst[0],<f8:1500,1423.2,34.6,531.1,44.6,2.6797
+rolling_hurst,rolling_hurst[1],<f8:1500,1531.5,85.7,531.3,24.6,2.8826
+rolling_low_beta,rolling_low_beta[0],<f8:520x18 | <f8:520,560.9,11.7,251.3,26.5,2.232
+rolling_low_volatility,rolling_low_volatility[0],<f8:520x18,172.1,5.6,118.8,15.0,1.4487
+rolling_residual_momentum,rolling_residual_momentum[0],<f8:520x18 | <f8:520,837.6,14.8,349.7,23.7,2.3952
+rsi,rsi[0],<f8:500,7.7,0.7,8.1,0.8,0.9506
+rsi,rsi[1],<f8:500,4.4,0.2,4.4,0.3,1.0
+rsi,rsi[2],<f8:500,4.3,0.1,4.2,0.3,1.0238
+rsi,rsi[3],<f8:5000,35.9,1.2,36.4,2.5,0.9863
+rsi,rsi[4],<f8:5000,34.7,0.9,34.8,3.0,0.9971
+rsi,rsi[5],<f8:5000,34.8,1.1,33.6,2.1,1.0357
+rsi,rsi[6],<f8:50000,340.7,8.5,340.9,23.2,0.9994
+rsi,rsi[7],<f8:50000,324.8,6.2,354.1,39.9,0.9173
+rsi,rsi[8],<f8:50000,310.3,6.6,344.8,40.5,0.8999
+run_portfolio_simulation,run_portfolio_simulation[0],<f8:500x50 | <f8:500x50 | <f8:100x50 | <i8:100 | <f8:500,100.5,3.1,112.8,23.0,0.891
+run_portfolio_simulation,run_portfolio_simulation[1],<f8:500x50 | <f8:500x50 | <f8:100x50 | <i8:100 | <f8:500,92.8,2.5,90.1,13.6,1.03
+run_portfolio_simulation,run_portfolio_simulation[2],<f8:500x50 | <f8:500x50 | <f8:100x50 | <i8:100 | <f8:500 | <f8:500x50 | <f8:500x50,116.5,2.9,126.2,8.7,0.9231
+run_portfolio_simulation,run_portfolio_simulation[3],<f8:2000x300 | <f8:2000x300 | <f8:96x300 | <i8:96 | <f8:2000,1282.7,45.7,1294.9,76.4,0.9906
+run_portfolio_simulation,run_portfolio_simulation[4],<f8:2000x300 | <f8:2000x300 | <f8:96x300 | <i8:96 | <f8:2000,1277.3,44.3,1361.9,112.4,0.9379
+run_portfolio_simulation,run_portfolio_simulation[5],<f8:2000x300 | <f8:2000x300 | <f8:96x300 | <i8:96 | <f8:2000 | <f8:2000x300 | <f8:2000x300,1294.0,68.2,1357.0,109.7,0.9536
+run_strategy,run_strategy[0],<f8:250 | <f8:250,27.7,2.2,34.6,5.0,0.8006
+run_strategy,run_strategy[1],<f8:250 | <f8:250 | <f8:250,15.3,0.5,15.8,1.3,0.9684
+run_strategy,run_strategy[2],<f8:250 | <f8:250,7.5,0.4,7.6,1.2,0.9868
+run_strategy,run_strategy[3],<f8:250 | <f8:250 | <f8:250,5.7,0.2,7.6,0.9,0.75
+run_strategy,run_strategy[4],<f8:250 | <f8:250,6.2,0.2,7.1,0.6,0.8732
+run_strategy,run_strategy[5],<f8:250 | <f8:250 | <f8:250,7.1,0.2,7.4,0.5,0.9595
+run_strategy,run_strategy[6],<f8:2000 | <f8:2000,35.2,1.0,39.2,4.2,0.898
+run_strategy,run_strategy[7],<f8:2000 | <f8:2000 | <f8:2000,33.4,0.9,38.0,4.0,0.8789
+run_strategy,run_strategy[8],<f8:2000 | <f8:2000,13.3,0.3,14.2,1.2,0.9366
+run_strategy,run_strategy[9],<f8:2000 | <f8:2000 | <f8:2000,15.3,0.2,16.2,0.9,0.9444
+run_strategy,run_strategy[10],<f8:2000 | <f8:2000,23.9,0.5,25.4,2.0,0.9409
+run_strategy,run_strategy[11],<f8:2000 | <f8:2000 | <f8:2000,25.6,0.7,27.4,1.4,0.9343
+run_strategy,run_strategy[12],<f8:10000 | <f8:10000,144.4,3.8,164.0,10.6,0.8805
+run_strategy,run_strategy[13],<f8:10000 | <f8:10000 | <f8:10000,143.9,3.2,163.6,12.1,0.8796
+run_strategy,run_strategy[14],<f8:10000 | <f8:10000,38.4,0.7,41.4,4.6,0.9275
+run_strategy,run_strategy[15],<f8:10000 | <f8:10000 | <f8:10000,48.0,1.0,50.8,1.8,0.9449
+run_strategy,run_strategy[16],<f8:10000 | <f8:10000,100.4,1.6,105.9,6.2,0.9481
+run_strategy,run_strategy[17],<f8:10000 | <f8:10000 | <f8:10000,112.6,3.3,119.5,8.1,0.9423
+simulate_forward_paths,simulate_forward_paths[0],<f8:1000,307.0,8.7,197.5,32.6,1.5544
+simulate_forward_paths_terminal,simulate_forward_paths_terminal[0],<f8:1000,758.0,20.9,308.5,30.8,2.4571
+standardize_by_date,standardize_by_date[0],<f8:50000x4 | <i8:50000,902.9,33.3,577.9,55.1,1.5624
+standardize_by_date,standardize_by_date[1],<f8:50000x4 | <i8:50000,931.6,12.9,636.4,122.2,1.4639
+stochastic_oscillator,stochastic_oscillator[0],<f8:500 | <f8:500 | <f8:500,7.2,0.2,7.9,0.3,0.9114
+stochastic_oscillator,stochastic_oscillator[1],<f8:500 | <f8:500 | <f8:500,5.5,0.2,5.4,0.6,1.0185
+stochastic_oscillator,stochastic_oscillator[2],<f8:500 | <f8:500 | <f8:500,5.6,0.3,6.4,0.5,0.875
+stochastic_oscillator,stochastic_oscillator[3],<f8:5000 | <f8:5000 | <f8:5000,29.5,1.1,29.3,1.7,1.0068
+stochastic_oscillator,stochastic_oscillator[4],<f8:5000 | <f8:5000 | <f8:5000,28.4,0.8,29.7,3.2,0.9562
+stochastic_oscillator,stochastic_oscillator[5],<f8:5000 | <f8:5000 | <f8:5000,31.2,0.6,32.5,2.9,0.96
+stochastic_oscillator,stochastic_oscillator[6],<f8:50000 | <f8:50000 | <f8:50000,305.2,22.4,365.8,43.0,0.8343
+stochastic_oscillator,stochastic_oscillator[7],<f8:50000 | <f8:50000 | <f8:50000,260.8,9.1,314.8,50.2,0.8285
+stochastic_oscillator,stochastic_oscillator[8],<f8:50000 | <f8:50000 | <f8:50000,273.4,7.5,330.9,30.2,0.8262
+technical_indicators,technical_indicators[0],<f8:500 | <f8:500 | <f8:500,35.6,1.4,37.2,2.7,0.957
+technical_indicators,technical_indicators[1],<f8:5000 | <f8:5000 | <f8:5000,171.0,4.4,182.3,15.9,0.938
+technical_indicators,technical_indicators[2],<f8:50000 | <f8:50000 | <f8:50000,1991.3,89.7,2436.7,269.1,0.8172
+technical_indicators_panel,technical_indicators_panel[0],<f8:100x1000 | <f8:100x1000 | <f8:100x1000,3915.6,96.0,2231.5,388.5,1.7547
+vwap_reversion_state_machine,vwap_reversion_state_machine[0],<f8:1000 | <f8:1000,3.8,0.4,3.7,0.5,1.027
+vwap_reversion_state_machine,vwap_reversion_state_machine[1],<f8:1000 | <f8:1000,2.2,0.1,2.0,0.3,1.1
+vwap_reversion_state_machine,vwap_reversion_state_machine[2],<f8:20000 | <f8:20000,15.8,0.9,17.9,1.9,0.8827
+vwap_reversion_state_machine,vwap_reversion_state_machine[3],<f8:20000 | <f8:20000,10.2,0.4,9.4,0.8,1.0851
+vwap_reversion_state_machine,vwap_reversion_state_machine[4],<f8:100000 | <f8:100000,83.8,4.9,106.6,20.9,0.7861
+vwap_reversion_state_machine,vwap_reversion_state_machine[5],<f8:100000 | <f8:100000,77.3,3.1,97.2,13.0,0.7953
+wilder_atr,wilder_atr[0],<f8:500 | <f8:500 | <f8:500,6.0,0.3,6.1,0.5,0.9836
+wilder_atr,wilder_atr[1],<f8:500 | <f8:500 | <f8:500,4.9,0.1,4.8,0.3,1.0208
+wilder_atr,wilder_atr[2],<f8:500 | <f8:500 | <f8:500,4.8,0.1,4.8,0.5,1.0
+wilder_atr,wilder_atr[3],<f8:5000 | <f8:5000 | <f8:5000,33.8,0.9,32.9,1.8,1.0274
+wilder_atr,wilder_atr[4],<f8:5000 | <f8:5000 | <f8:5000,33.7,1.0,33.7,2.6,1.0
+wilder_atr,wilder_atr[5],<f8:5000 | <f8:5000 | <f8:5000,33.0,0.7,33.9,3.3,0.9735
+wilder_atr,wilder_atr[6],<f8:50000 | <f8:50000 | <f8:50000,323.6,7.2,348.9,33.2,0.9275
+wilder_atr,wilder_atr[7],<f8:50000 | <f8:50000 | <f8:50000,305.2,5.6,343.7,49.3,0.888
+wilder_atr,wilder_atr[8],<f8:50000 | <f8:50000 | <f8:50000,295.0,8.8,336.3,34.6,0.8772

@@ -334,6 +334,16 @@ class TestSignsAndDerivations:
 
 
 class TestPeriods:
+    def test_latest_bounds(self, serve):
+        serve(**full())
+        result = _statements()
+        assert result.latest() == [result.periods[-1]]
+        assert result.latest(2) == result.periods[-2:]
+        assert result.latest(0) == []
+        assert result.latest(100) == result.periods
+        with pytest.raises(ValueError, match="non-negative"):
+            result.latest(-1)
+
     def test_annual_periods_oldest_first(self, serve):
         serve(**full())
         result = _statements()

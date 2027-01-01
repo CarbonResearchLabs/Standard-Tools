@@ -1,5 +1,23 @@
 # Changelog
 
+## 2027-01-01 — Individual benchmarks and portfolio sizing
+
+- Published [per-tool, native, JIT and function measurements](Documentation/benchmarks/README.md).
+  All 304 dispatch entries ran, with 294 results and 10 documented
+  offline refusals. The one- and four-thread native runs agreed exactly
+  across 179 cases. All 18 JIT kernels matched their Python fallbacks.
+- Reused trailing volatility across score dates and batched sizing by
+  available instrument count. On 42,437 cached Databento bars the
+  volatility-scaled rank and z-score paths were 4.33× and 4.38× faster
+  with identical weights and diagnostics.
+- Reduced the common audit tail lookup to one block read while preserving
+  byte offsets, strict UTF-8 decoding and detection of torn records.
+  Financial statements now return no periods for a zero limit and reject
+  negative limits.
+- Removed two unused private C++ accessors. Added regressions for the
+  variance guard, GARCH variance floor, optimizer tie breaking, stacked
+  model alignment and scoped runtime entry points.
+
 ## 2027-01-01 — Native scheduling, model panels and tool startup
 
 - Preserved saved logistic model specifications across scikit-learn

@@ -230,8 +230,6 @@ namespace {
         BarTerms(const BarTerms&) = delete;
         BarTerms& operator=(const BarTerms&) = delete;
 
-        bool two_leg() const { return intraday != nullptr; }
-
         // The bar's return under a close fill, its overnight leg under a
         // two-leg fill. A full strategy can overwrite a consumed leg.
         double* first          = nullptr;

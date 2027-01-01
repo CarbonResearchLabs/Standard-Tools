@@ -141,38 +141,30 @@ class LocalFilesystemBackend:
             end = handle.tell()
             if end == 0:
                 return LastLine(None, True, 0)
-            handle.seek(end - 1)
-            terminated = handle.read(1) == b"\n"
-
-            # Where the last non-whitespace byte ends.
-            content_end = end
-            while content_end > 0:
-                step = min(_TAIL_BLOCK, content_end)
-                handle.seek(content_end - step)
-                kept = handle.read(step).rstrip()
-                if kept:
-                    content_end = content_end - step + len(kept)
-                    break
-                content_end -= step
-            if content_end == 0:
-                return LastLine(None, terminated, end)
-
-            # Where the line holding it starts: just after the newline
-            # before it, or the start of the file.
-            line_start = 0
-            position = content_end
-            while position > 0:
+            # One read for a short final record. Keep only blocks of
+            # that record, skipping arbitrarily long runs of blank lines.
+            position = end
+            parts = []
+            terminated = True
+            while position:
                 step = min(_TAIL_BLOCK, position)
-                handle.seek(position - step)
-                newline = handle.read(step).rfind(b"\n")
-                if newline != -1:
-                    line_start = position - step + newline + 1
-                    break
                 position -= step
-
-            handle.seek(line_start)
-            raw = handle.read(content_end - line_start)
-        return LastLine(raw.strip().decode("utf-8"), terminated, line_start)
+                handle.seek(position)
+                block = handle.read(step)
+                if position + step == end:
+                    terminated = block.endswith(b"\n")
+                if not parts:
+                    block = block.rstrip()
+                    if not block:
+                        continue
+                newline = block.rfind(b"\n")
+                parts.append(block[newline + 1 :])
+                if newline >= 0 or position == 0:
+                    raw = b"".join(reversed(parts))
+                    return LastLine(
+                        raw.strip().decode("utf-8"), terminated, position + newline + 1
+                    )
+            return LastLine(None, terminated, end)
 
     def append_line(self, path: Path, line: str) -> None:
         """

@@ -146,18 +146,22 @@ checkout — with the rebuild command in the failure. See
 The first fallback run passed 6,514 tests and skipped 519 in 11:22,
 compared with 6:54 for the compiled run. The suite has grown since then.
 
-### December 2026 verification
+### January 2027 verification
 
 On Windows with Python 3.12 and the native extension, pytest collected
-**22,673 tests**. The standard selection includes 20,607 tests and excludes
-2,066 cases marked integration, slow or benchmark.
+**22,729 tests**. The standard selection includes 20,662 tests and excludes
+2,067 cases marked integration, slow or benchmark.
 
-The standard selection ran in groups with 20,538 passes, 69 skips and
-no failures. The total includes six new compatibility tests run with
-the affected suites after the main pass. A separate Python 3.10 run
-with pandas 2.3 and native loading disabled passed 246 and skipped two.
-It exercised UTC and nanosecond Databento windows, portfolio column
-validation, logistic regression and the standalone audit verifier. Native CI verifies the imported file, configuration and digest
+The standard selection ran in four groups with **20,593 passes, 69 skips
+and no failures**. The new checks cover runtime entry points, validation,
+audit records split across read boundaries, sizing parity and benchmark
+reporting. A focused run including slow native replay passed all 414
+tests. With the extension disabled, the focused Python 3.12 selection
+passed 252 and skipped 120 native cases. Python 3.10 and pandas 2.3.3
+passed 251 and skipped the CPython 3.12 profiler test on the corresponding
+fallback selection without those native cases.
+
+Native CI verifies the imported file, configuration and digest
 before the suite and again inside pytest. The sanitizer jobs also verify the
 extension's dynamic dependencies. The wheel job clears pytest's default
 source path, so the installed package has to pass independently.
@@ -177,16 +181,14 @@ test checks the 56 exported native callables against the bindings that
 actually returned during one round. A Python-only selection passed 445
 and skipped 9 with `SQT_DISABLE_NATIVE=1`.
 
-For the performance audit, Python 3.12 function-entry events covered
-4,255 of the 4,341 named definitions in the starting revision
-(`da1c250`). These included methods and nested functions. The remaining
-86 included JIT bodies, provider methods, process entry points and
-optional fallbacks. Execution in a child process or compiled code can
-escape this count. The updated source inventory spans 4,347 Python
-definitions in 463 modules and 412 C++ definitions in 64 source and
-header files. The C++ count includes the module initializer and excludes
-lambdas. These counts measure inspection scope. They do not establish
-branch coverage or a benchmark for every function.
+The [individual performance report](benchmarks/README.md) includes
+4,303 Python definitions with measured segments and 14 more measured
+in the JIT harness. Of the 4,347 definitions, 23 are interface stubs and
+seven Bloomberg paths require the optional terminal SDK. The C++ profile
+measured 391 of 403 instrumented bodies across 21 test executables and
+additional replays. Its inventory also records seven deleted, defaulted
+or constexpr definitions. The two inventories describe function reach
+under these workloads. A hit does not imply every branch ran.
 
 A separate earlier 715-test selection covered pricing, option
 paths, surfaces, chains, liquidity, pairs and portfolio backtests. All 715
@@ -196,8 +198,8 @@ passed with the extension on Python 3.11 (pandas 3.0.5) and Python 3.12
 
 Python 3.11 and 3.12 both loaded Clang 23.1.2 builds with OpenMP 5.1
 and LLVM's libomp. All 21 CTest targets passed on each build, reporting
-151,403 checks including 50,663 in the cointegration fuzz harness.
-The portable MSVC 19.44 build passed the same 21 targets and reported
+151,405 checks including 50,663 in the cointegration fuzz harness.
+The earlier portable MSVC 19.44 build passed all 21 targets and reported
 155,063 checks. Signal transitions and barrier paths also repeat their boundary
 cases with the runtime vector path disabled.
 The total depends on the compiler. The rolling-beta tests make an extra

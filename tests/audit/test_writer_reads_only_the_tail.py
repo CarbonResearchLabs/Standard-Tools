@@ -141,7 +141,7 @@ class TestTheTailIsReadBackwards:
                 f.write(json.dumps({"i": i, "pad": "z" * 400}).encode() + b"\n")
         assert path.stat().st_size > 8 * 1024 * 1024
 
-        read = [0]
+        read = []
         real_open = open
 
         class _Counting:
@@ -150,7 +150,7 @@ class TestTheTailIsReadBackwards:
 
             def read(self, *args):
                 data = self._handle.read(*args)
-                read[0] += len(data)
+                read.append(len(data))
                 return data
 
             def __getattr__(self, name):
@@ -171,7 +171,20 @@ class TestTheTailIsReadBackwards:
         found = LocalFilesystemBackend().read_last_line(path)
 
         assert json.loads(found.text)["i"] == 19_999
-        assert read[0] < 256 * 1024, read[0]
+        assert read == [storage_module._TAIL_BLOCK]
+
+    @pytest.mark.parametrize("size", [1, 2, 3, 4, 7, 13, 64])
+    def test_record_and_blank_suffix_can_cross_block_boundaries(
+        self, tmp_path, monkeypatch, size
+    ):
+        monkeypatch.setattr(storage_module, "_TAIL_BLOCK", size)
+        path = tmp_path / "tail.jsonl"
+        prefix = b"previous\r\n"
+        text = '{"value": "\u20ac"}'
+        path.write_bytes(prefix + b"  " + text.encode() + b" \r\n" + b" \t\r\n" * 30)
+        assert LocalFilesystemBackend().read_last_line(path) == storage_module.LastLine(
+            text, True, len(prefix)
+        )
 
 
 class TestALostNewlineIsRepaired:

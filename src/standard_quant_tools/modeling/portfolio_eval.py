@@ -291,6 +291,11 @@ def _cap_book(
     if n == 0 or target_gross <= _EPS:
         return np.zeros(n, dtype=float), 0.0
 
+    feasible_max = n * cap
+    if feasible_max <= target_gross + _EPS:
+        # Even allocating the cap everywhere cannot exceed the target.
+        return np.full(n, cap, dtype=float), float(feasible_max)
+
     magnitude = np.abs(values)
     total = magnitude.sum()
     if total <= _EPS:
@@ -300,18 +305,17 @@ def _cap_book(
     else:
         weights = magnitude * (target_gross / total)
 
-    feasible_max = n * cap
-    if feasible_max <= target_gross + _EPS:
-        # Not enough names to reach target_gross under the cap. Everything
-        # goes to the cap; the shortfall is reported, never hidden.
-        return np.full(n, cap, dtype=float), float(feasible_max)
-
-    capped = np.zeros(n, dtype=bool)
+    # A capped weight is set to cap and never rescaled, so it cannot
+    # breach the limit again. Most books need no redistribution at all.
+    capped = None
     for _ in range(n + 1):
-        over = (weights > cap + _EPS) & ~capped
+        over = weights > cap + _EPS
         if not over.any():
             break
-        capped |= over
+        if capped is None:
+            capped = over
+        else:
+            capped |= over
         weights[capped] = cap
         remaining = target_gross - cap * capped.sum()
         free = ~capped
@@ -360,14 +364,14 @@ def apply_exposure_targets(
         scores_row[long_mask], target_long, max_position_weight
     )
     short_w, short_realized = _cap_book(
-        np.abs(scores_row[short_mask]), target_short, max_position_weight
+        scores_row[short_mask], target_short, max_position_weight
     )
     weights[long_mask] = long_w
     weights[short_mask] = -short_w
 
     diagnostics = {
-        "n_long": int(long_mask.sum()),
-        "n_short": int(short_mask.sum()),
+        "n_long": int(long_w.size),
+        "n_short": int(short_w.size),
         "target_long_gross": float(target_long),
         "target_short_gross": float(target_short),
         "realized_long_gross": long_realized,
@@ -418,12 +422,13 @@ def _quantile_counts(n_names: int, long_q: float, short_q: float) -> Tuple[int, 
 
 
 def _raw_weights_for_group(
-    scores: pd.DataFrame,
-    spec: PredictionTransformSpec,
-    returns_df: Optional[pd.DataFrame],
+    scores: pd.DataFrame, spec: PredictionTransformSpec
 ) -> pd.DataFrame:
-    """Run the chosen sizing function over a dense sub-panel (one group of
-    dates sharing the same set of available entities)."""
+    """Size dense rows with the same number of available names.
+
+    Prices and volatilities have already been aligned by instrument.
+    The remaining operations depend only on the row's ordered scores.
+    """
     if spec.method == "sign":
         return np.sign(scores)
 
@@ -437,27 +442,6 @@ def _raw_weights_for_group(
             scores, n_long=n_long, n_short=n_short, gross_leverage=1.0
         )
 
-    # BEFORE WEIGHTING, which is what the field says: the scores are
-    # adjusted and the chosen method then weights them. This returned
-    # `vol_scaled(...)` instead, which does its own gross-leverage
-    # normalization and so never ran the method at all -- a
-    # cross_sectional_zscore spec lost its z-scoring, a rank spec its
-    # ranking, and nothing reported the substitution.
-    #
-    # The two membership methods above return before this on purpose and
-    # the field documents it: scaling a score cannot change an equal
-    # weight. Adjusting earlier would reorder names and so change quantile
-    # MEMBERSHIP, which is not what the flag claims to do.
-    if spec.volatility_scale:
-        if returns_df is None:
-            raise ValidationError(
-                "volatility_scale=True requires returns; none were supplied."
-            )
-        scores = vol_adjusted_scores(
-            scores,
-            returns_df=returns_df,
-            lookback=spec.volatility_lookback,
-        )
     if spec.method == "uncertainty_scaled":
         # The scores reaching here are already prediction / interval width
         # (see `scale_by_uncertainty`); what remains is to size them like
@@ -517,11 +501,11 @@ def transform_predictions_to_weights(
     limit then blends each book with its preceding target after reserving
     turnover for mandatory exits from names with no current score.
 
-    Sparse cross-sections are handled by grouping dates that share the same
-    set of available entities and running the sizing function once per
-    group. Dropping every date with a missing entity would silently shorten
-    the evaluation window, and forward-filling a stale prediction would
-    make a model look like it had a view it did not have.
+    Volatility is estimated once on the daily return calendar. Dates with
+    the same number of observed scores share one sizing call. Each row
+    retains its own ticker order, even when it has different constituents.
+    Missing names remain ineligible, and a row with fewer than two scores
+    stays flat.
 
     Returns (weights, diagnostics).
     """
@@ -541,55 +525,93 @@ def transform_predictions_to_weights(
 
     availability = score_panel.notna()
     mask = availability.to_numpy()
+    counts = mask.sum(axis=1)
+    eligible = counts >= 2
     values = score_panel.to_numpy(dtype=float)
-    columns = score_panel.columns
-    # Filled positionally and returned as the matrix the exposure step
-    # already wanted -- the intermediate DataFrame existed only to be
-    # converted back, and its label-based `.loc` take and assign were two of
-    # the three costs here.
-    raw_matrix = np.zeros(mask.shape, dtype=float)
-
-    # Group dates by their availability PATTERN so each sizing call sees a
-    # dense sub-panel. In the common case every date has the same entities
-    # and this is a single group; the count approaches n_dates as soon as
-    # names enter and leave the universe, which is why this loop is worth
-    # keeping cheap.
-    #
-    # The key is the packed bit-pattern viewed as an opaque record, which
-    # `factorize` groups in one pass. It replaces a per-ROW Python string
-    # build (`availability.apply(..., axis=1)`); on a 500x1000 panel with
-    # staggered listing dates that build, the scalar `.loc[date, col]` per
-    # column per group below it, and the label-based takes were together
-    # most of a 57-second call.
-    packed = np.ascontiguousarray(np.packbits(mask, axis=1))
-    keys = packed.view([("", packed.dtype)] * packed.shape[1]).ravel()
-    codes = pd.factorize(keys)[0]
-
-    for rows in grouped_rows(codes):
-        present_positions = np.flatnonzero(mask[rows[0]])
-        if present_positions.size < 2:
-            # A one-name "cross-section" has no ordering to exploit; every
-            # cross-sectional method would either divide by a zero spread
-            # or hand 100% to that single name on the strength of no
-            # comparison at all. Left flat, and counted in diagnostics.
-            continue
-        present = columns[present_positions]
-        sub_scores = pd.DataFrame(
-            values[np.ix_(rows, present_positions)],
-            index=score_panel.index[rows],
-            columns=present,
-        )
-        sub_returns = None
-        if returns_df is not None:
-            missing = [c for c in present if c not in returns_df.columns]
-            if missing:
+    if returns_df is not None and eligible.any():
+        # Retain the original missing-instrument check, including its
+        # first offending date. A singleton date never enters a book.
+        absent = ~score_panel.columns.isin(returns_df.columns)
+        if absent.any():
+            invalid = eligible & mask[:, absent].any(axis=1)
+            if invalid.any():
+                missing = list(score_panel.columns[absent & mask[invalid.argmax()]])
                 raise ValidationError(
                     f"returns are missing column(s) {missing} needed for "
                     "volatility_scale."
                 )
-            sub_returns = returns_df[present]
-        raw = _raw_weights_for_group(sub_scores, spec, sub_returns)
-        raw_matrix[np.ix_(rows, present_positions)] = raw.to_numpy(dtype=float)
+
+    if (
+        spec.volatility_scale
+        and spec.method not in ("sign", "top_bottom_quantile")
+        and eligible.any()
+    ):
+        if returns_df is None:
+            raise ValidationError(
+                "volatility_scale=True requires returns; none were supplied."
+            )
+        # Rolling volatility depends on an instrument's return history,
+        # never on the peers it happens to have on any given score date.
+        # Apply it once per instrument before compressing each row. The
+        # original mask still distinguishes absent names from a zero score
+        # due to insufficient volatility history.
+        active = np.any(mask, axis=0, where=eligible[:, None])
+        adjusted = vol_adjusted_scores(
+            pd.DataFrame(
+                values[:, active],
+                index=score_panel.index,
+                columns=score_panel.columns[active],
+                copy=False,
+            ),
+            returns_df=returns_df,
+            lookback=spec.volatility_lookback,
+        ).to_numpy(dtype=float)
+        if active.all():
+            values = adjusted
+        else:
+            values = np.empty_like(values)
+            values[:, active] = adjusted
+        del adjusted
+
+    raw_matrix = np.zeros(mask.shape, dtype=float)
+    # NumPy reduces a contiguous row differently from one strided down
+    # column-major storage. Preserve the original z-score layout. A name
+    # pattern seen only once had a contiguous row. Repeated patterns had
+    # the DataFrame constructor's ordinary multi-row layout, which varies
+    # across pandas versions. Keep these two cases in separate batches.
+    keys = counts
+    repeated = None
+    if spec.method in ("cross_sectional_zscore", "uncertainty_scaled"):
+        packed = np.ascontiguousarray(np.packbits(mask, axis=1))
+        patterns = packed.view([("", packed.dtype)] * packed.shape[1]).ravel()
+        codes = pd.factorize(patterns, sort=False)[0]
+        repeated = np.bincount(codes)[codes] > 1
+        keys = counts * 2 + repeated
+
+    for rows in grouped_rows(keys):
+        width = int(counts[rows[0]])
+        if width < 2:
+            continue
+        # Keep each gather bounded. The column order breaks quantile
+        # ties, so use each date's own ascending positions throughout.
+        use_default = repeated is not None and repeated[rows[0]]
+        batch = max(2, 1_000_000 // mask.shape[1])
+        start = 0
+        while start < len(rows):
+            # Keep two rows together if one would be stranded at the end.
+            stop = start + batch
+            if len(rows) - stop == 1:
+                stop += 1
+            dates = rows[start:stop]
+            start = stop
+            if width == mask.shape[1]:
+                slots = (dates, slice(None))
+            else:
+                positions = np.nonzero(mask[dates])[1].reshape(len(dates), width)
+                slots = (dates[:, None], positions)
+            scores = pd.DataFrame(values[slots], copy=None if use_default else False)
+            raw = _raw_weights_for_group(scores, spec)
+            raw_matrix[slots] = raw.to_numpy(dtype=float)
 
     # Re-split every row into books to hit gross AND net exactly, and cap.
     # Done here rather than inside the group loop so the exposure contract
@@ -651,6 +673,7 @@ def transform_predictions_to_weights(
             previous = final[i]
         final = final[keep]
         availability = availability.iloc[keep]
+        counts = counts[keep]
         per_date = [
             {
                 "realized_gross": float(np.abs(row).sum()),
@@ -669,8 +692,8 @@ def transform_predictions_to_weights(
     diagnostics: Dict[str, Any] = {
         "n_dates": int(out.shape[0]),
         "n_entities": int(out.shape[1]),
-        "mean_names_per_date": float(availability.sum(axis=1).mean()),
-        "min_names_per_date": int(availability.sum(axis=1).min()),
+        "mean_names_per_date": float(counts.mean()),
+        "min_names_per_date": int(counts.min()),
         "mean_n_long": float(np.mean([d["n_long"] for d in per_date])),
         "mean_n_short": float(np.mean([d["n_short"] for d in per_date])),
         "mean_realized_gross": float(realized_gross.mean()),
