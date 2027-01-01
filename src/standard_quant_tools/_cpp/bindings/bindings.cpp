@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "sqt/hurst.hpp"
@@ -444,6 +445,70 @@ static py::array_t<double> panel_result(const PanelInPlace& panel, py::ssize_t n
     return py::array_t<double>({n_rows, n_cols});
 }
 
+// The local result dictionary owns each NumPy allocation for the
+// duration of the native call. Only raw pointers cross the GIL boundary.
+// Each returned array is independently writable and remains resizable.
+static double* result_buffer(py::dict& result, const char* key,
+                              std::initializer_list<py::ssize_t> shape) {
+    py::array_t<double> array(shape);
+    result[key] = array;
+    return array.mutable_data();
+}
+
+template <bool TwoState>
+static py::dict kalman_result(Array1D y, Array1D x, double delta, double noise) {
+    require_1d(y, "y");
+    require_1d(x, "x");
+    if (y.size() != x.size())
+        throw std::invalid_argument("y and x must have equal length");
+    const auto n = sqt::kalman_output_size(static_cast<std::size_t>(y.size()), delta, noise);
+    const auto count = static_cast<py::ssize_t>(n);
+    const double* y_ptr = y.data();
+    const double* x_ptr = x.data();
+    py::dict d;
+    double* alpha = TwoState ? result_buffer(d, "alpha", {count}) : nullptr;
+    double* beta = result_buffer(d, "beta", {count});
+    double* gain = result_buffer(d, "gain", {count});
+    double* innovation = result_buffer(d, "innovation", {count});
+    {
+        py::gil_scoped_release release;
+        if constexpr (TwoState)
+            sqt::kalman_filter_2state_into(
+                y_ptr, x_ptr, n, delta, noise, alpha, beta, gain, innovation);
+        else
+            sqt::kalman_filter_1state_into(
+                y_ptr, x_ptr, n, delta, noise, beta, gain, innovation);
+    }
+    return d;
+}
+
+static py::dict indicator_result(
+    const double* high, const double* low, const double* close,
+    py::ssize_t tickers, py::ssize_t bars, bool panel,
+    const sqt::TechnicalIndicatorsConfig& cfg) {
+    py::dict d;
+    const auto output = [&](const char* key, py::ssize_t width = 1) {
+        if (panel)
+            return width == 1 ? result_buffer(d, key, {tickers, bars})
+                              : result_buffer(d, key, {tickers, bars, width});
+        return width == 1 ? result_buffer(d, key, {bars})
+                          : result_buffer(d, key, {bars, width});
+    };
+    sqt::TechnicalIndicatorsPanelOut dest;
+    if (cfg.compute_rsi)        dest.rsi        = output("rsi");
+    if (cfg.compute_adx)        dest.adx        = output("adx", 3);
+    if (cfg.compute_atr)        dest.atr        = output("atr");
+    if (cfg.compute_bollinger)  dest.bollinger  = output("bollinger_bands", 3);
+    if (cfg.compute_stochastic) dest.stochastic = output("stochastic_oscillator", 2);
+    {
+        py::gil_scoped_release release;
+        sqt::technical_indicators_panel(
+            high, low, close, static_cast<std::size_t>(tickers),
+            static_cast<std::size_t>(bars), cfg, dest);
+    }
+    return d;
+}
+
 static py::dict hurst_result_to_dict(const sqt::HurstResult& r) {
     py::dict d;
     d["hurst"]          = r.hurst;
@@ -743,17 +808,16 @@ PYBIND11_MODULE(_sqt_core, m) {
                         "ref_prices must have the same length as prices");
                 ref_ptr = ref_prices->data();
             }
+            py::array_t<double> equity(prices.size());
+            double* const curve = equity.mutable_data();
             sqt::BacktestResult r;
             {
                 py::gil_scoped_release release;
-                r = sqt::run_strategy(
+                r = sqt::run_strategy_into(
                     prices_ptr, signals_ptr, n,
                     initial_capital, commission_pct, slippage_pct, periods_per_year,
-                    ref_ptr, risk_free_rate, fin);
+                    ref_ptr, risk_free_rate, fin, curve);
             }
-
-            py::array_t<double> eq(static_cast<py::ssize_t>(r.equity_curve.size()));
-            std::copy(r.equity_curve.begin(), r.equity_curve.end(), eq.mutable_data());
 
             py::dict d;
             d["final_equity"]          = r.final_equity;
@@ -767,7 +831,7 @@ PYBIND11_MODULE(_sqt_core, m) {
             d["win_rate"]              = r.win_rate;
             d["profit_factor"]         = r.profit_factor;
             d["avg_trade_return_pct"]  = r.avg_trade_return_pct;
-            d["equity_curve"]          = eq;
+            d["equity_curve"]          = equity;
             return d;
         },
         py::arg("prices"),
@@ -1550,11 +1614,6 @@ PYBIND11_MODULE(_sqt_core, m) {
             require_1d(close, "close");
             if (high.size() != low.size() || high.size() != close.size())
                 throw std::invalid_argument("high, low, close must have equal length");
-            const double* high_ptr  = high.data();
-            const double* low_ptr   = low.data();
-            const double* close_ptr = close.data();
-            const auto    n         = static_cast<std::size_t>(high.size());
-
             sqt::TechnicalIndicatorsConfig cfg;
             cfg.compute_rsi        = compute_rsi;
             cfg.rsi_period         = rsi_period;
@@ -1569,39 +1628,8 @@ PYBIND11_MODULE(_sqt_core, m) {
             cfg.stoch_k_period     = stoch_k_period;
             cfg.stoch_d_period     = stoch_d_period;
 
-            sqt::TechnicalIndicatorsResult r;
-            {
-                py::gil_scoped_release release;
-                r = sqt::technical_indicators(high_ptr, low_ptr, close_ptr, n, cfg);
-            }
-
-            py::dict d;
-            if (compute_rsi) {
-                py::array_t<double> arr(static_cast<py::ssize_t>(n));
-                std::copy(r.rsi.begin(), r.rsi.end(), arr.mutable_data());
-                d["rsi"] = arr;
-            }
-            if (compute_adx) {
-                py::array_t<double> arr({static_cast<py::ssize_t>(n), py::ssize_t(3)});
-                std::copy(r.adx.begin(), r.adx.end(), arr.mutable_data());
-                d["adx"] = arr;
-            }
-            if (compute_atr) {
-                py::array_t<double> arr(static_cast<py::ssize_t>(n));
-                std::copy(r.atr.begin(), r.atr.end(), arr.mutable_data());
-                d["atr"] = arr;
-            }
-            if (compute_bollinger) {
-                py::array_t<double> arr({static_cast<py::ssize_t>(n), py::ssize_t(3)});
-                std::copy(r.bollinger.begin(), r.bollinger.end(), arr.mutable_data());
-                d["bollinger_bands"] = arr;
-            }
-            if (compute_stochastic) {
-                py::array_t<double> arr({static_cast<py::ssize_t>(n), py::ssize_t(2)});
-                std::copy(r.stochastic.begin(), r.stochastic.end(), arr.mutable_data());
-                d["stochastic_oscillator"] = arr;
-            }
-            return d;
+            return indicator_result(
+                high.data(), low.data(), close.data(), 1, high.size(), false, cfg);
         },
         py::arg("high"),
         py::arg("low"),
@@ -1652,11 +1680,6 @@ PYBIND11_MODULE(_sqt_core, m) {
                 throw std::invalid_argument(
                     "high, low and close must have identical shapes");
 
-            const auto n_tickers = static_cast<std::size_t>(h_buf.shape[0]);
-            const auto n_bars    = static_cast<std::size_t>(h_buf.shape[1]);
-            const auto nt = static_cast<py::ssize_t>(n_tickers);
-            const auto nb = static_cast<py::ssize_t>(n_bars);
-
             sqt::TechnicalIndicatorsConfig cfg;
             cfg.compute_rsi        = compute_rsi;
             cfg.rsi_period         = rsi_period;
@@ -1671,47 +1694,9 @@ PYBIND11_MODULE(_sqt_core, m) {
             cfg.stoch_k_period     = stoch_k_period;
             cfg.stoch_d_period     = stoch_d_period;
 
-            // Allocated here, while the GIL is held; the kernel writes into
-            // them directly, so nothing is copied on the way back.
-            py::array_t<double> a_rsi, a_adx, a_atr, a_bb, a_stoch;
-            sqt::TechnicalIndicatorsPanelOut dest;
-            if (compute_rsi) {
-                a_rsi = py::array_t<double>({nt, nb});
-                dest.rsi = a_rsi.mutable_data();
-            }
-            if (compute_adx) {
-                a_adx = py::array_t<double>({nt, nb, py::ssize_t(3)});
-                dest.adx = a_adx.mutable_data();
-            }
-            if (compute_atr) {
-                a_atr = py::array_t<double>({nt, nb});
-                dest.atr = a_atr.mutable_data();
-            }
-            if (compute_bollinger) {
-                a_bb = py::array_t<double>({nt, nb, py::ssize_t(3)});
-                dest.bollinger = a_bb.mutable_data();
-            }
-            if (compute_stochastic) {
-                a_stoch = py::array_t<double>({nt, nb, py::ssize_t(2)});
-                dest.stochastic = a_stoch.mutable_data();
-            }
-
-            const double* h_ptr = static_cast<const double*>(h_buf.ptr);
-            const double* l_ptr = static_cast<const double*>(l_buf.ptr);
-            const double* c_ptr = static_cast<const double*>(c_buf.ptr);
-            {
-                py::gil_scoped_release release;
-                sqt::technical_indicators_panel(h_ptr, l_ptr, c_ptr,
-                                                 n_tickers, n_bars, cfg, dest);
-            }
-
-            py::dict d;
-            if (compute_rsi)        d["rsi"] = a_rsi;
-            if (compute_adx)        d["adx"] = a_adx;
-            if (compute_atr)        d["atr"] = a_atr;
-            if (compute_bollinger)  d["bollinger_bands"] = a_bb;
-            if (compute_stochastic) d["stochastic_oscillator"] = a_stoch;
-            return d;
+            return indicator_result(
+                static_cast<const double*>(h_buf.ptr), static_cast<const double*>(l_buf.ptr),
+                static_cast<const double*>(c_buf.ptr), h_buf.shape[0], h_buf.shape[1], true, cfg);
         },
         py::arg("high"),
         py::arg("low"),
@@ -2160,33 +2145,7 @@ PYBIND11_MODULE(_sqt_core, m) {
 
     m.def(
         "kalman_filter_1state",
-        [](Array1D y, Array1D x, double delta, double observation_noise) -> py::dict {
-            require_1d(y, "y");
-            require_1d(x, "x");
-            if (y.size() != x.size())
-                throw std::invalid_argument("y and x must have equal length");
-            const double* y_ptr = y.data();
-            const double* x_ptr = x.data();
-            const auto    n     = static_cast<std::size_t>(y.size());
-            sqt::Kalman1StateResult r;
-            {
-                py::gil_scoped_release release;
-                r = sqt::kalman_filter_1state(y_ptr, x_ptr, n, delta, observation_noise);
-            }
-
-            py::array_t<double> beta(static_cast<py::ssize_t>(r.beta.size()));
-            std::copy(r.beta.begin(), r.beta.end(), beta.mutable_data());
-            py::array_t<double> gain(static_cast<py::ssize_t>(r.gain.size()));
-            std::copy(r.gain.begin(), r.gain.end(), gain.mutable_data());
-            py::array_t<double> innovation(static_cast<py::ssize_t>(r.innovation.size()));
-            std::copy(r.innovation.begin(), r.innovation.end(), innovation.mutable_data());
-
-            py::dict d;
-            d["beta"] = beta;
-            d["gain"] = gain;
-            d["innovation"] = innovation;
-            return d;
-        },
+        &kalman_result<false>,
         py::arg("y"),
         py::arg("x"),
         py::arg("delta"),
@@ -2197,36 +2156,7 @@ PYBIND11_MODULE(_sqt_core, m) {
 
     m.def(
         "kalman_filter_2state",
-        [](Array1D y, Array1D x, double delta, double observation_noise) -> py::dict {
-            require_1d(y, "y");
-            require_1d(x, "x");
-            if (y.size() != x.size())
-                throw std::invalid_argument("y and x must have equal length");
-            const double* y_ptr = y.data();
-            const double* x_ptr = x.data();
-            const auto    n     = static_cast<std::size_t>(y.size());
-            sqt::Kalman2StateResult r;
-            {
-                py::gil_scoped_release release;
-                r = sqt::kalman_filter_2state(y_ptr, x_ptr, n, delta, observation_noise);
-            }
-
-            py::array_t<double> alpha(static_cast<py::ssize_t>(r.alpha.size()));
-            std::copy(r.alpha.begin(), r.alpha.end(), alpha.mutable_data());
-            py::array_t<double> beta(static_cast<py::ssize_t>(r.beta.size()));
-            std::copy(r.beta.begin(), r.beta.end(), beta.mutable_data());
-            py::array_t<double> gain(static_cast<py::ssize_t>(r.gain.size()));
-            std::copy(r.gain.begin(), r.gain.end(), gain.mutable_data());
-            py::array_t<double> innovation(static_cast<py::ssize_t>(r.innovation.size()));
-            std::copy(r.innovation.begin(), r.innovation.end(), innovation.mutable_data());
-
-            py::dict d;
-            d["alpha"] = alpha;
-            d["beta"] = beta;
-            d["gain"] = gain;
-            d["innovation"] = innovation;
-            return d;
-        },
+        &kalman_result<true>,
         py::arg("y"),
         py::arg("x"),
         py::arg("delta"),

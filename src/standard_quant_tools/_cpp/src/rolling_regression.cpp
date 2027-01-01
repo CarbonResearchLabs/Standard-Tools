@@ -154,8 +154,7 @@ void rolling_factor_loadings_into(
         static_cast<std::size_t>(n_ll - first), a_size,
         sqt::omp_policy::cost::rolling_factor_loadings);
     #pragma omp parallel reduction(||: alloc_error) if(omp_call.parallel()) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                    ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(omp_call.threads())
 #endif
     {
         std::vector<double> A, b, v, qr_scratch;

@@ -278,3 +278,65 @@ class TestTheTool:
                     "returns_ref": ref,
                 }
             )
+
+
+def test_capacity_participation_uses_the_largest_trade_per_instrument():
+    rng = np.random.default_rng(174)
+    gross = _gross(81, 0.001, 0.02, seed=23)
+    names = list("ABCD")
+    weights = pd.DataFrame(rng.normal(size=(81, 4)), index=gross.index, columns=names)
+    volume = np.array([3.1e6, 7.9e8, 1.4e8, 3.3e6])
+    out = capacity_curve(
+        gross,
+        weights,
+        adv=dict(zip(names, volume)),
+        daily_volatility=dict.fromkeys(names, 0.017),
+        spread_bps=dict.fromkeys(names, 2.3),
+        periods_per_year=P,
+        aum=[10001.0, 3e8, 159.0],
+    )
+    change = np.abs(np.diff(weights.to_numpy(), axis=0, prepend=np.zeros((1, 4))))
+    for row in out["curve"]:
+        assert row["max_participation"] == (change * row["aum"] / volume).max()
+    for row in out["binding"]:
+        j = names.index(row["instrument"])
+        assert (
+            row["max_participation"]
+            == (change[:, j] * out["reference_aum"] / volume[j]).max()
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"aum": []},
+        {"periods_per_year": 0},
+        {"impact_coefficient": -0.1},
+        {"spread_bps": {"X": float("inf")}},
+        {"daily_volatility": {"X": float("nan")}},
+        {"risk_free_rate": float("nan")},
+    ],
+)
+def test_capacity_curve_refuses_invalid_direct_inputs(invalid):
+    args = dict(
+        adv={"X": 1e8},
+        spread_bps={"X": 2.0},
+        daily_volatility={"X": 0.01},
+        periods_per_year=P,
+    )
+    with pytest.raises(ValidationError, match=next(iter(invalid))):
+        capacity_curve(
+            _gross(32, 0.01, 0.03, 37), _alternating(32, 0.1), **{**args, **invalid}
+        )
+
+
+def test_unsorted_return_dates_cannot_misplace_trade_costs():
+    with pytest.raises(ValidationError, match="increasing"):
+        capacity_curve(
+            _gross(32, 0.01, 0.03, 37).iloc[::-1],
+            _alternating(32, 0.1),
+            adv={"X": 1e8},
+            spread_bps={"X": 2.0},
+            daily_volatility={"X": 0.01},
+            periods_per_year=P,
+        )

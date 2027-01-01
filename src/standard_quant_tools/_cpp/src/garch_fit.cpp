@@ -1135,11 +1135,7 @@ Garch11FitResult garch11_fit(
     std::vector<StartFit> fits(n_starts);
 #ifdef _OPENMP
     const sqt::omp_policy::parallel_call omp_call(n_starts, n, sqt::omp_policy::cost::garch_fit);
-    const int team = static_cast<int>(std::min<std::size_t>(
-        n_starts, static_cast<std::size_t>(sqt::omp_policy::max_threads() > 0
-                                               ? sqt::omp_policy::max_threads()
-                                               : omp_get_max_threads())));
-    #pragma omp parallel for schedule(dynamic, 1) if(omp_call.parallel()) num_threads(team)
+    #pragma omp parallel for schedule(dynamic, 1) if(omp_call.parallel()) num_threads(omp_call.threads())
 #endif
     for (std::ptrdiff_t s = 0; s < static_cast<std::ptrdiff_t>(n_starts); ++s) {
         const auto k = static_cast<std::size_t>(s);

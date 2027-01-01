@@ -46,8 +46,8 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from numba import njit
 
+from standard_quant_tools._jit import njit
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.portfolio import construction
 

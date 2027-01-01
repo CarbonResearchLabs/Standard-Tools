@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <vector>
+#include <memory>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -36,13 +36,6 @@ constexpr omp_policy::serial_cost kBetaCost{0.8, 0.0};
 constexpr omp_policy::serial_cost kResidualCost{0.6, 0.0};
 constexpr omp_policy::serial_cost kHighCost{0.15, 0.0};
 
-#ifdef _OPENMP
-inline int thread_budget() {
-    return omp_policy::max_threads() > 0 ? omp_policy::max_threads()
-                                         : omp_get_max_threads();
-}
-#endif
-
 // numpy's where(mask, x, 0.0) without a branch: x's bits ANDed with all
 // ones (kept) or zero (+0.0, numpy's 0.0). MSVC compiles a ?: on doubles in
 // a loop like this one into a jump.
@@ -59,20 +52,16 @@ inline double masked(double x, std::uint64_t keep) noexcept {
     return out;
 }
 
-// Per-thread scratch: `doubles` and `words` values for each thread, laid out
-// before the region so nothing inside it allocates.
-struct Scratch {
-    std::vector<double> doubles;
-    std::vector<std::uint64_t> words;
-    std::size_t n_doubles;
-    std::size_t n_words;
-
-    Scratch(int threads, std::size_t per_doubles, std::size_t per_words)
-        : doubles(per_doubles * static_cast<std::size_t>(threads)),
-          words(per_words * static_cast<std::size_t>(threads)),
-          n_doubles(per_doubles),
-          n_words(per_words) {}
-};
+// All four factors have the same warm-up. Avoid allocating or filling
+// per-ticker buffers when not even one window fits.
+std::size_t window_count(std::size_t T, std::size_t N, std::size_t window, double* out) {
+    if (window == 0 || T == 0 || N == 0) return 0;
+    if (T < window) {
+        std::fill_n(out, numerics::checked_mul(T, N, "price factors"), kNaN);
+        return 0;
+    }
+    return T - window + 1;
+}
 
 // Runs body(column, doubles, words) for every ticker, in parallel when the
 // work is worth it, each call with its own thread's scratch.
@@ -81,13 +70,20 @@ void each_ticker(std::size_t N, std::size_t units_per_ticker, omp_policy::serial
                  std::size_t per_doubles, std::size_t per_words, const Body& body) {
     const omp_policy::parallel_call call(N, units_per_ticker, cost);
 #ifdef _OPENMP
-    const int threads = call.parallel() ? thread_budget() : 1;
+    const int threads = call.threads();
 #else
     const int threads = 1;
 #endif
-    Scratch scratch(threads, per_doubles, per_words);
-    double* const d_data = scratch.doubles.data();
-    std::uint64_t* const w_data = scratch.words.data();
+    // Each worker fills its column arrays and prefix counts before use.
+    // Allocate before the OpenMP region so allocation failures propagate,
+    // but leave first touch to the workers instead of zeroing serially.
+    const auto team = static_cast<std::size_t>(threads);
+    std::unique_ptr<double[]> doubles(
+        new double[numerics::checked_mul(per_doubles, team, "price factor values")]);
+    std::unique_ptr<std::uint64_t[]> words(
+        new std::uint64_t[numerics::checked_mul(per_words, team, "price factor counts")]);
+    double* const d_data = doubles.get();
+    std::uint64_t* const w_data = words.get();
     const long long n_ll = static_cast<long long>(N);
 #ifdef _OPENMP
     #pragma omp parallel for schedule(guided) if (call.parallel()) num_threads(threads)
@@ -201,8 +197,8 @@ double high_proximity(double price, double peak, std::uint64_t n, std::size_t ne
 void rolling_low_volatility(const double* returns, std::size_t T, std::size_t N,
                             std::size_t window, std::size_t need, double annualize,
                             double* out) {
-    if (window == 0 || N == 0) return;
-    const std::size_t windows = T >= window ? T - window + 1 : 0;
+    const std::size_t windows = window_count(T, N, window, out);
+    if (!windows) return;
     const bool lanes = detect_isa_features().avx2;
     // sd -> the factor, NaN under `need` returns.
     const auto value = [&](double ss, std::uint64_t n) {
@@ -254,8 +250,8 @@ void rolling_low_volatility(const double* returns, std::size_t T, std::size_t N,
 
 void rolling_low_beta(const double* returns, const double* market, std::size_t T,
                       std::size_t N, std::size_t window, std::size_t need, double* out) {
-    if (window == 0 || N == 0) return;
-    const std::size_t windows = T >= window ? T - window + 1 : 0;
+    const std::size_t windows = window_count(T, N, window, out);
+    if (!windows) return;
     const bool lanes = detect_isa_features().avx2;
     each_ticker(N, windows * window, kBetaCost, 2 * T, 2 * T + 1,
                 [&](std::size_t j, double* doubles, std::uint64_t* words) {
@@ -294,9 +290,9 @@ void rolling_residual_momentum(const double* returns, const double* market,
                                std::size_t formation, std::size_t need_fit,
                                std::size_t need_form, bool sequential_formation,
                                double* out) {
-    if (window == 0 || N == 0) return;
     if (formation > window) formation = window;
-    const std::size_t windows = T >= window ? T - window + 1 : 0;
+    const std::size_t windows = window_count(T, N, window, out);
+    if (!windows) return;
     const bool lanes = detect_isa_features().avx2;
     // The score from a window's beta and its formation sums.
     const auto value = [&](double beta, double total, double ss, std::uint64_t n,
@@ -307,8 +303,11 @@ void rolling_residual_momentum(const double* returns, const double* market,
             n >= need_fit && nf >= need_form && numerics::is_finite(beta) && sd > 0.0;
         return ok ? score : kNaN;
     };
-    // u holds kLanes residuals a row on the AVX2 path, one on the scalar.
-    each_ticker(N, windows * (window + formation), kResidualCost, (2 + kLanes) * T, 2 * T + 1,
+    // u holds just one formation period for each active lane. The two
+    // cleaned return columns are the only arrays that need a full history.
+    const std::size_t width = lanes && windows >= kLanes ? kLanes : 1;
+    each_ticker(N, windows * (window + formation), kResidualCost,
+                2 * T + width * formation, 2 * T + 1,
                 [&](std::size_t j, double* doubles, std::uint64_t* words) {
         const double* y = returns + j * T;
         double* xs = doubles;
@@ -365,8 +364,8 @@ void rolling_residual_momentum(const double* returns, const double* market,
 
 void rolling_high_52w_proximity(const double* returns, std::size_t T, std::size_t N,
                                 std::size_t window, std::size_t need, double* out) {
-    if (window == 0 || N == 0) return;
-    const std::size_t windows = T >= window ? T - window + 1 : 0;
+    const std::size_t windows = window_count(T, N, window, out);
+    if (!windows) return;
     const bool avx2 = detect_isa_features().avx2;
     each_ticker(N, windows * window, kHighCost, T, T + 1,
                 [&](std::size_t j, double* growth, std::uint64_t* count) {

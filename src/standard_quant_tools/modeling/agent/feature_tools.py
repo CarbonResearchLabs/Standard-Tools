@@ -1214,11 +1214,11 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
     from ..intervals import validate_interval_features
     from ..plan import plan_experiment
 
-    subsets = {
-        label: [f for f in features if f not in set(dropped)]
-        for label, dropped in groups.items()
-    }
-    for label, subset in subsets.items():
+    subsets = {}
+    for label, dropped in groups.items():
+        excluded = set(dropped)
+        subset = [f for f in features if f not in excluded]
+        subsets[label] = subset
         if not subset:
             raise ValidationError(f"Ablating {label!r} would remove every feature.")
         validate_interval_features(spec.intervals, subset, panel)

@@ -110,8 +110,7 @@ bool fit_preprocess_stats(const double* values,
                                                   sqt::omp_policy::cost::fit_preprocess);
     #pragma omp parallel for schedule(guided) reduction(|| : alloc_error) \
         if (omp_call.parallel()) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                        ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(omp_call.threads())
     for (std::ptrdiff_t col = 0; col < static_cast<std::ptrdiff_t>(n_cols); ++col) {
         const auto c = static_cast<std::size_t>(col);
 
@@ -208,8 +207,12 @@ void apply_preprocess_stats(const double* values,
                             PanelLayout out_layout) {
     if (values == nullptr || out == nullptr || n_cols == 0) return;
 
-    const sqt::omp_policy::parallel_call omp_call(n_rows, n_cols,
-                                                  sqt::omp_policy::cost::apply_preprocess);
+    constexpr std::size_t kBlock = 8192;
+    const std::size_t blocks = n_rows ? (n_rows - 1) / kBlock + 1 : 0;
+    const bool by_column = layout.row == 1 && out_layout.row == 1;
+    const std::size_t tasks = by_column ? blocks * n_cols : n_rows;
+    const sqt::omp_policy::parallel_call omp_call(
+        {n_rows, tasks}, n_cols, sqt::omp_policy::cost::apply_preprocess);
 
     // NaN passes through untouched: Series.clip leaves missing values
     // missing rather than pinning them to a bound.
@@ -218,7 +221,7 @@ void apply_preprocess_stats(const double* values,
     // the CRT DLL for every value, and that call -- not the static schedule,
     // nor memory -- was a quarter to a third of this loop's serial time
     // (1.3-1.5x faster without it, measured; numerics.hpp has why).
-    if (layout.row == 1 && out_layout.row == 1) {
+    if (by_column) {
         // Both column-major, a DataFrame's layout: each column is one
         // contiguous run with its four parameters in registers. Parallel
         // over (column, block of rows) so a panel of few columns still
@@ -227,14 +230,10 @@ void apply_preprocess_stats(const double* values,
         // stream and short enough that ten columns of 630,000 rows make
         // hundreds of tasks. schedule(static) for the reason given below:
         // every task is the same work, and the loop is bandwidth bound.
-        constexpr std::size_t kBlock = 8192;
-        const std::size_t blocks = (n_rows + kBlock - 1) / kBlock;
-        const auto tasks = static_cast<std::ptrdiff_t>(blocks * n_cols);
         #pragma omp parallel for schedule(static) \
             if (omp_call.parallel()) \
-            num_threads(sqt::omp_policy::max_threads() > 0 \
-                            ? sqt::omp_policy::max_threads() : omp_get_max_threads())
-        for (std::ptrdiff_t task = 0; task < tasks; ++task) {
+            num_threads(omp_call.threads())
+        for (std::ptrdiff_t task = 0; task < static_cast<std::ptrdiff_t>(tasks); ++task) {
             const std::size_t c = static_cast<std::size_t>(task) / blocks;
             const std::size_t begin = (static_cast<std::size_t>(task) % blocks) * kBlock;
             const std::size_t end = std::min(begin + kBlock, n_rows);
@@ -277,8 +276,7 @@ void apply_preprocess_stats(const double* values,
     // it, not a scheduling defect worth engineering against.
     #pragma omp parallel for schedule(static) \
         if (omp_call.parallel()) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                        ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(omp_call.threads())
     for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(n_rows); ++row) {
         const double* src = values + row * layout.row;
         double* dst = out + row * out_layout.row;
@@ -561,8 +559,11 @@ void average_ranks(const double* values,
     // the ranks do not depend on it.
     const sqt::omp_policy::parallel_call omp_call(allow_parallel_sort &&
                                                   n >= kParallelSortMin);
-    const int configured = sqt::omp_policy::shared_threads();
-    const int usable = configured > 0 ? configured : omp_get_max_threads();
+    // Most date segments are small. Do not touch the shared counter or
+    // query the runtime inside every serial sort.
+    const int configured = omp_call.parallel() ? sqt::omp_policy::shared_threads() : 1;
+    const int usable = sqt::omp_policy::detail::bounded_threads(
+        n, configured > 0 ? configured : omp_call.threads());
     if (omp_call.parallel() && usable > 1) {
         const auto chunks = static_cast<std::size_t>(usable);
         std::vector<std::size_t> bounds(chunks + 1);
@@ -701,23 +702,18 @@ bool cross_sectional_correlation(const double* y_true,
     // nested: OpenMP disables nested regions by default, so entering a
     // one-iteration parallel region here would silently serialize the sort
     // that was supposed to be parallel. Hence the explicit n_dates > 1.
-    const bool parallel_over_dates =
-        n_dates > 1 &&
-        sqt::omp_policy::worth_parallel(
-            n_dates, n_rows / n_dates,
-            spearman ? sqt::omp_policy::cost::cross_section_spearman
-                     : sqt::omp_policy::cost::cross_section_pearson);
     const bool parallel_within_segment = (n_dates == 1);
-
-    const sqt::omp_policy::parallel_call omp_call(parallel_over_dates);
+    const sqt::omp_policy::parallel_call omp_call(
+        n_dates, n_dates ? n_rows / n_dates : 0,
+        spearman ? sqt::omp_policy::cost::cross_section_spearman
+                 : sqt::omp_policy::cost::cross_section_pearson);
     // One scratch set per worker, reused across dates. The ordered
     // Pearson case reads directly from its inputs without a gather.
     std::vector<double> xs, ys, rx, ry;
     RankScratch rank_scratch;
     #pragma omp parallel for schedule(guided) private(xs, ys, rx, ry, rank_scratch) reduction(|| : alloc_error) \
-        if (parallel_over_dates) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                        ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        if (omp_call.parallel()) \
+        num_threads(omp_call.threads())
     for (std::ptrdiff_t date = 0; date < static_cast<std::ptrdiff_t>(n_dates); ++date) {
         const auto d = static_cast<std::size_t>(date);
         const std::size_t n = counts[d];
@@ -818,8 +814,7 @@ bool standardize_by_date(const double* values,
     std::vector<std::ptrdiff_t> targets;
     #pragma omp parallel for schedule(guided) private(column, targets) reduction(|| : alloc_error) \
         if (omp_call.parallel()) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                        ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(omp_call.threads())
     for (std::ptrdiff_t date = 0; date < static_cast<std::ptrdiff_t>(n_dates); ++date) {
         const auto d = static_cast<std::size_t>(date);
         const std::size_t n = counts[d];
@@ -899,9 +894,9 @@ bool standardize_by_date(const double* values,
     if (stream && !alloc_error) {
         constexpr std::size_t block = 4096;
         const auto blocks = static_cast<std::ptrdiff_t>((n_rows - 1) / block + 1);
-        #pragma omp parallel for schedule(static) if (omp_call.parallel()) \
-            num_threads(sqt::omp_policy::max_threads() > 0 \
-                            ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        const int workers = sqt::omp_policy::detail::bounded_threads(
+            static_cast<std::size_t>(blocks), omp_call.threads());
+        #pragma omp parallel for schedule(static) if (workers > 1) num_threads(workers)
         for (std::ptrdiff_t b = 0; b < blocks; ++b) {
             const std::size_t start = static_cast<std::size_t>(b) * block;
             const std::size_t stop = std::min(start + block, n_rows);
@@ -960,8 +955,7 @@ bool rank_by_date(const double* values,
     RankScratch scratch;
     #pragma omp parallel for schedule(guided) private(column, ranks, rows, scratch) reduction(|| : alloc_error) \
         if (omp_call.parallel()) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                        ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(omp_call.threads())
     for (std::ptrdiff_t date = 0; date < static_cast<std::ptrdiff_t>(n_dates); ++date) {
         const auto d = static_cast<std::size_t>(date);
         const std::size_t n = counts[d];
@@ -1167,8 +1161,7 @@ bool permutation_null_ic(const double* target,
     std::vector<double> shuffled;
     #pragma omp parallel for schedule(guided) private(shuffled) reduction(|| : alloc_error) \
         if (omp_call.parallel()) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                        ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(omp_call.threads())
     for (std::ptrdiff_t perm = 0; perm < static_cast<std::ptrdiff_t>(n_permutations);
          ++perm) {
         // Each draw seeds from the run seed and its own index, so the result
@@ -1239,8 +1232,7 @@ bool label_uniqueness(const long long* dates,
                                                   sqt::omp_policy::cost::label_uniqueness);
     #pragma omp parallel for schedule(guided) reduction(|| : alloc_error) \
         if (omp_call.parallel()) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                        ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(omp_call.threads())
     for (std::ptrdiff_t entity = 0;
          entity < static_cast<std::ptrdiff_t>(n_entities); ++entity) {
         const auto e = static_cast<std::size_t>(entity);

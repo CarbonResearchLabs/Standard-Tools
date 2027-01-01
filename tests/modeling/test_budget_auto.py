@@ -11,8 +11,6 @@ ran side by side and what limited it, and the cache block names projections
 only where a shared cache could have made one.
 """
 
-import os
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -104,13 +102,13 @@ class TestWhatAutoMeans:
         assert auto_parallelism() == 64
 
     def test_otherwise_the_cpus_the_process_may_use(self, monkeypatch):
-        for unset in ("", "0"):
+        from standard_quant_tools.modeling import specs
+
+        counts = iter([3, 90])
+        monkeypatch.setattr(specs, "available_cpus", lambda: next(counts))
+        for unset, expected in [("", 3), ("0", 64)]:
             monkeypatch.setenv("SQT_NUM_THREADS", unset)
-            try:
-                expected = len(os.sched_getaffinity(0))
-            except AttributeError:
-                expected = os.cpu_count() or 1
-            assert auto_parallelism() == min(expected, 64)
+            assert auto_parallelism() == expected
 
     def test_an_unusable_setting_is_refused_by_name(self, monkeypatch):
         monkeypatch.setenv("SQT_NUM_THREADS", "many")
@@ -241,3 +239,67 @@ class TestTheEnvironmentRecordsTheWaitPolicy:
     def test_an_unusable_setting_does_not_break_the_fingerprint(self, monkeypatch):
         monkeypatch.setenv("SQT_NUM_THREADS", "many")
         assert environment_fingerprint()["threads"]["auto_parallelism"] is None
+
+
+def test_available_cpus_reads_current_affinity_and_interpreter_limit(monkeypatch):
+    from types import SimpleNamespace
+
+    from standard_quant_tools import _cpu
+
+    system = SimpleNamespace(
+        cpu_count=lambda: 96, sched_getaffinity=lambda _: {2, 4, 8}
+    )
+    monkeypatch.setattr(_cpu, "os", system)
+    monkeypatch.setattr(_cpu, "sys", SimpleNamespace(platform="linux"))
+    assert _cpu.available_cpus() == 3
+    system.process_cpu_count = lambda: 2
+    assert _cpu.available_cpus() == 2
+    system.sched_getaffinity = lambda _: {8}
+    assert _cpu.available_cpus() == 1
+    del system.sched_getaffinity
+    assert _cpu.available_cpus() == 2
+
+
+def test_available_cpus_uses_system_fallback_or_serial(monkeypatch):
+    from types import SimpleNamespace
+
+    from standard_quant_tools import _cpu
+
+    def unavailable(*args):
+        raise OSError("unavailable")
+
+    system = SimpleNamespace(
+        cpu_count=lambda: 7,
+        process_cpu_count=unavailable,
+        sched_getaffinity=unavailable,
+    )
+    monkeypatch.setattr(_cpu, "os", system)
+    monkeypatch.setattr(_cpu, "sys", SimpleNamespace(platform="linux"))
+    assert _cpu.available_cpus() == 7
+    system.cpu_count = lambda: None
+    assert _cpu.available_cpus() == 1
+    system.cpu_count = unavailable
+    assert _cpu.available_cpus() == 1
+
+
+def test_windows_affinity_counts_all_pointer_bits(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+
+    from standard_quant_tools import _cpu
+
+    def set_masks(handle, process, system):
+        assert handle == 17
+        top = 1 << (ctypes.sizeof(ctypes.c_size_t) * 8 - 1)
+        ctypes.cast(process, ctypes.POINTER(ctypes.c_size_t))[0] = top | 0b101
+        return 1
+
+    dll = SimpleNamespace(
+        GetCurrentProcess=lambda: 17, GetProcessAffinityMask=set_masks
+    )
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: dll, raising=False)
+    monkeypatch.setattr(_cpu, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(_cpu, "os", SimpleNamespace(cpu_count=lambda: 32))
+    assert _cpu.available_cpus() == 3
+    dll.GetProcessAffinityMask = lambda *args: 0
+    assert _cpu.available_cpus() == 32

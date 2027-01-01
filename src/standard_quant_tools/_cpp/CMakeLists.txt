@@ -40,6 +40,12 @@ set(SQT_SOURCES
     bindings/bindings.cpp
 )
 
+# Prevent pybind11 from appending a second LTO flag (full -flto
+# otherwise overrides Clang ThinLTO on the extension alone). Keep
+# pybind11's other platform extras, including /bigobj and symbol stripping.
+if(NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
+endif()
 pybind11_add_module(_sqt_core MODULE ${SQT_SOURCES})
 
 # A pip build can use a different compiler or Python from the in-place
@@ -112,18 +118,31 @@ endif()
 # special flags -- and no source-file exclusion -- are needed here.
 #
 # NOTE: a per-source compile flag confines CODEGEN to this file, not
-# INLINING. LTO/IPO is enabled for Release below (and pybind11_add_module
-# turns on its own, so /GL appears twice), and inlining across translation
+# INLINING. LTO/IPO is enabled for Release below. Inlining across translation
 # units is what LTO is for -- so nothing here prevents an AVX2 body being
 # inlined into a caller compiled without /arch:AVX2 and reached with no
 # CPUID check in front of it. Measured on MSVC 19.44, that does not happen;
 # the guarantee is enforced in source rather than left to the optimizer, by
 # marking rolling_beta_reduce_avx2 SQT_NOINLINE. See that file's header.
 #
-# The C++ tests compile the same sources in a different directory.
-# CMake source properties are directory-scoped, so apply this list twice.
+# In a cross build CMAKE_SYSTEM_PROCESSOR can describe the build host.
+# Prefer the target architecture reported by the compiler and generator.
+set(_sqt_target_arch "${CMAKE_SYSTEM_PROCESSOR}")
+if(MSVC AND MSVC_CXX_ARCHITECTURE_ID)
+    set(_sqt_target_arch "${MSVC_CXX_ARCHITECTURE_ID}")
+elseif(MSVC AND CMAKE_GENERATOR_PLATFORM)
+    string(REGEX REPLACE ",.*" "" _sqt_target_arch "${CMAKE_GENERATOR_PLATFORM}")
+elseif(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    set(_sqt_target_arch "${CMAKE_OSX_ARCHITECTURES}")
+endif()
+string(TOLOWER "${_sqt_target_arch}" _sqt_target_arch)
+set(SQT_X86 OFF CACHE INTERNAL "The target supports x86-specific compiler flags")
+if(_sqt_target_arch MATCHES "^(x86_64|amd64|x86|i[3-6]86|win32|x64)$")
+    set(SQT_X86 ON CACHE INTERNAL "The target supports x86-specific compiler flags")
+endif()
+# Source properties are directory-scoped. Apply this same list in tests/cpp.
 function(sqt_configure_isa_sources)
-    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|x86|i686|X86|i386|x64)$")
+    if(NOT SQT_X86)
         return()
     endif()
     set(dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/src")
@@ -167,9 +186,10 @@ target_include_directories(_sqt_core PRIVATE include)
 option(SQT_NATIVE_ARCH
     "Compile for AVX2+FMA (x86-64-v3) rather than baseline x86-64 (not portable to older CPUs)"
     OFF)
-set(SQT_X86 OFF)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i686|X86|i386)$")
-    set(SQT_X86 ON)
+if(SQT_NATIVE_ARCH AND MSVC AND NOT SQT_X86)
+    message(STATUS "Native arch: the AVX2 option does not apply to this target, using baseline codegen")
+    set(SQT_NATIVE_ARCH OFF)
+    set(SQT_NATIVE_ARCH OFF PARENT_SCOPE)
 endif()
 set(SQT_GNU_ARCH_FLAG "-march=native")
 if(NOT MSVC AND SQT_X86)
@@ -242,12 +262,6 @@ option(SQT_PGO_USE       "Build using previously-collected PGO profile data (loc
 if(SQT_PGO_GENERATE AND SQT_PGO_USE)
     message(FATAL_ERROR "SQT_PGO_GENERATE and SQT_PGO_USE are mutually exclusive -- run the two-step workflow one flag at a time (see Documentation/30_build_guide.md).")
 endif()
-if(SQT_CLANG_CL AND (SQT_PGO_GENERATE OR SQT_PGO_USE))
-    message(FATAL_ERROR
-        "SQT_PGO_GENERATE and SQT_PGO_USE drive cl's profile-guided workflow "
-        "(/GENPROFILE, pgort140.dll, pgomgr), which clang-cl and lld-link do "
-        "not take. Build the profile-guided extension with cl.")
-endif()
 if(SQT_PGO_GENERATE)
     message(STATUS "PGO:      GENERATE — instrumented build for training, not for distribution")
 elseif(SQT_PGO_USE)
@@ -267,10 +281,6 @@ if(MSVC)
         $<$<CONFIG:Debug>:/Od /Zi>
         # Warnings
         /W3
-        # PGO: /GL (whole-program optimization) is required for either half
-        # of the instrument/use cycle.
-        $<$<BOOL:${SQT_PGO_GENERATE}>:/GL>
-        $<$<BOOL:${SQT_PGO_USE}>:/GL>
     )
     # size_t -> int narrowing warnings (C4244/C4267) are suppressed ONLY for
     # bindings.cpp, where pybind11's own API forces some narrowing (e.g.
@@ -281,6 +291,12 @@ if(MSVC)
     set_source_files_properties(bindings/bindings.cpp PROPERTIES
         COMPILE_OPTIONS "/wd4244;/wd4267")
 
+endif()
+
+if(MSVC AND NOT SQT_CLANG_CL)
+    if(SQT_PGO_GENERATE OR SQT_PGO_USE)
+        target_compile_options(_sqt_core PRIVATE /GL)
+    endif()
     # PGO on MSVC. What the two linker flags alone got wrong in practice:
     #
     # - THE INSTRUMENTED BINARY COULD NOT BE IMPORTED. It depends on the
@@ -361,21 +377,29 @@ if(MSVC)
                     "$<TARGET_FILE_DIR:_sqt_core>/pgort140.dll"
             VERBATIM)
     endif()
-else()
+endif()
+if(NOT MSVC)
     # Covers GCC on Linux, Apple Clang on macOS, and Clang everywhere
     target_compile_options(_sqt_core PRIVATE
         $<$<CONFIG:Release,RelWithDebInfo>:-O3>
         $<$<CONFIG:Debug>:-O0 -g>
         -Wall
         -Wextra
-        $<$<BOOL:${SQT_PGO_GENERATE}>:-fprofile-generate>
-        $<$<BOOL:${SQT_PGO_USE}>:-fprofile-use>
-        $<$<BOOL:${SQT_PGO_USE}>:-fprofile-correction>
     )
-    target_link_options(_sqt_core PRIVATE
-        $<$<BOOL:${SQT_PGO_GENERATE}>:-fprofile-generate>
-        $<$<BOOL:${SQT_PGO_USE}>:-fprofile-use>
-    )
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(_sqt_core PRIVATE
+            $<$<BOOL:${SQT_PGO_GENERATE}>:-fprofile-generate>
+            $<$<BOOL:${SQT_PGO_USE}>:-fprofile-use>
+            $<$<BOOL:${SQT_PGO_USE}>:-fprofile-correction>
+            $<$<BOOL:${SQT_PGO_USE}>:-Werror=missing-profile>
+        )
+        target_link_options(_sqt_core PRIVATE
+            $<$<BOOL:${SQT_PGO_GENERATE}>:-fprofile-generate>
+            $<$<BOOL:${SQT_PGO_USE}>:-fprofile-use>
+        )
+    elseif(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND (SQT_PGO_GENERATE OR SQT_PGO_USE))
+        message(FATAL_ERROR "Profile-guided optimization requires GCC, Clang or MSVC.")
+    endif()
 endif()
 
 # ── OpenMP (optional) ─────────────────────────────────────────────────────────
@@ -670,6 +694,10 @@ endif()
 
 # Contraction off, the instruction set, LTO: see sqt_native_codegen().
 sqt_native_codegen(_sqt_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND (SQT_PGO_GENERATE OR SQT_PGO_USE))
+    include(cmake/llvm_pgo.cmake)
+    sqt_llvm_profile(_sqt_core)
+endif()
 
 # ── Target properties ─────────────────────────────────────────────────────────
 # CXX_VISIBILITY_PRESET hidden + VISIBILITY_INLINES_HIDDEN:

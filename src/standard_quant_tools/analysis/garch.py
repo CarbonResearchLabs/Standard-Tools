@@ -32,20 +32,12 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from standard_quant_tools._jit import HAS_NUMBA as HAS_NUMBA
+from standard_quant_tools._jit import njit
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.validation import require_finite_array
 
 logger = logging.getLogger(__name__)
-
-try:
-    from numba import njit
-
-    HAS_NUMBA = True
-except ImportError:
-    HAS_NUMBA = False
-
-    def njit(func):  # type: ignore[misc]
-        return func
 
 
 try:

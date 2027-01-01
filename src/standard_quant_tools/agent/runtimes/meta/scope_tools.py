@@ -178,10 +178,10 @@ def estimate_tool_cost(input_data: ToolCostInput) -> ToolCostResult:
     from standard_quant_tools.mcp.catalog import (
         ALL_RUNTIMES,
         build_catalog,
-        select_runtimes,
+        categories_for_runtimes,
+        runtime_costs,
     )
 
-    catalog = build_catalog()
     wanted = list(input_data.runtimes) if input_data.runtimes else list(ALL_RUNTIMES)
     unknown = [r for r in wanted if r not in ALL_RUNTIMES]
     if unknown:
@@ -190,17 +190,17 @@ def estimate_tool_cost(input_data: ToolCostInput) -> ToolCostResult:
             f"Available: {list(ALL_RUNTIMES)}."
         )
 
+    costs = runtime_costs(
+        build_catalog(categories=categories_for_runtimes(wanted)),
+        include_output_schemas=input_data.include_output_schemas,
+    )
     rows: List[Dict[str, Any]] = []
     for runtime in wanted:
-        entries = select_runtimes(catalog, [runtime])
-        size = sum(
-            e.cost_bytes(include_output_schema=input_data.include_output_schemas)
-            for e in entries
-        )
+        count, size = costs.get(runtime, (0, 0))
         rows.append(
             {
                 "runtime": runtime,
-                "n_tools": len(entries),
+                "n_tools": count,
                 "bytes": int(size),
                 "approx_tokens": int(size // 4),
             }

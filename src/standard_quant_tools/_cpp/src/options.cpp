@@ -293,8 +293,7 @@ void implied_volatility_batch(const double* price, const double* spot,
     const sqt::omp_policy::parallel_call omp_call(n, kImpliedVolWork, sqt::omp_policy::cost::implied_volatility);
     #pragma omp parallel for schedule(guided) \
         if (omp_call.parallel()) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                        ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(omp_call.threads())
     for (std::ptrdiff_t k = 0; k < static_cast<std::ptrdiff_t>(n); ++k) {
         const auto i = static_cast<std::size_t>(k);
         const ImpliedVolResult r =
@@ -656,11 +655,10 @@ void greeks_batch(Wanted<kFixed> want, const double* spot, std::size_t n_spots,
     const std::size_t tasks = n_contracts * per_row;
     // Each task writes only its own cells, so the answer is independent of
     // the thread count and of how the tasks are split.
-    const sqt::omp_policy::parallel_call omp_call(total, kGreeksWork, sqt::omp_policy::cost::greeks);
+    const sqt::omp_policy::parallel_call omp_call({total, tasks}, kGreeksWork, sqt::omp_policy::cost::greeks);
     #pragma omp parallel for schedule(guided) \
         if (omp_call.parallel()) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                        ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(omp_call.threads())
     for (std::ptrdiff_t k = 0; k < static_cast<std::ptrdiff_t>(tasks); ++k) {
         const auto task = static_cast<std::size_t>(k);
         const std::size_t i = per_row == 1 ? task : task / per_row;  // contract

@@ -898,11 +898,12 @@ void batch_engle_granger(
     // demand, which also absorbs unequal threads (SMT siblings, hybrid
     // P/E cores, a cgroup CPU quota, another process on the box) without
     // assuming anything about the machine.
-    const sqt::omp_policy::parallel_call omp_call(n_pairs, n_bars, sqt::omp_policy::cost::engle_granger);
+    const sqt::omp_policy::parallel_call omp_call(
+        {n_pairs, static_cast<std::size_t>(n_items_ll)}, n_bars,
+        sqt::omp_policy::cost::engle_granger);
     #pragma omp parallel reduction(||: region_error) \
         if(omp_call.parallel()) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                    ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(omp_call.threads())
 #endif
     {
         // One set of buffers per thread, reused for every item it takes.
@@ -973,19 +974,12 @@ void batch_engle_granger(
 // already-ported RSI/PSAR indicators. Matches _kalman_filter_1state /
 // _kalman_filter_2state in analysis/cointegration.py exactly.
 
-Kalman1StateResult kalman_filter_1state(
+void kalman_filter_1state_into(
     const double* y, const double* x, std::size_t n,
-    double delta, double observation_noise)
+    double delta, double observation_noise,
+    double* beta, double* gain, double* innovation)
 {
-    Kalman1StateResult result;
-    if (n == 0 || !(delta > 0.0 && delta < 1.0) || !(observation_noise > 0.0)) {
-        return result;
-    }
-
-    result.beta.resize(n);
-    result.gain.resize(n);
-    result.innovation.resize(n);
-
+    if (!kalman_output_size(n, delta, observation_noise)) return;
     const double vw = delta / (1.0 - delta);
     double beta_prev = 0.0;
     double p_prev = kKalmanPriorVariance;
@@ -1000,31 +994,36 @@ Kalman1StateResult kalman_filter_1state(
         const double beta_t = beta_prev + k * e;
         const double p_t = r - k * x[t] * r;
 
-        result.beta[t] = beta_t;
-        result.gain[t] = k;
-        result.innovation[t] = e;
+        beta[t] = beta_t;
+        gain[t] = k;
+        innovation[t] = e;
 
         beta_prev = beta_t;
         p_prev = p_t;
     }
-
-    return result;
 }
 
-Kalman2StateResult kalman_filter_2state(
+Kalman1StateResult kalman_filter_1state(
     const double* y, const double* x, std::size_t n,
     double delta, double observation_noise)
 {
-    Kalman2StateResult result;
-    if (n == 0 || !(delta > 0.0 && delta < 1.0) || !(observation_noise > 0.0)) {
-        return result;
-    }
-
-    result.alpha.resize(n);
+    Kalman1StateResult result;
+    n = kalman_output_size(n, delta, observation_noise);
     result.beta.resize(n);
     result.gain.resize(n);
     result.innovation.resize(n);
+    kalman_filter_1state_into(
+        y, x, n, delta, observation_noise,
+        result.beta.data(), result.gain.data(), result.innovation.data());
+    return result;
+}
 
+void kalman_filter_2state_into(
+    const double* y, const double* x, std::size_t n,
+    double delta, double observation_noise,
+    double* alpha, double* beta, double* gain, double* innovation)
+{
+    if (!kalman_output_size(n, delta, observation_noise)) return;
     const double vw = delta / (1.0 - delta);
     double alpha_prev = 0.0;
     double beta_prev = 0.0;
@@ -1051,10 +1050,10 @@ Kalman2StateResult kalman_filter_2state(
         const double p01_t = r01 - k0 * rx1;
         const double p11_t = r11 - k1 * rx1;
 
-        result.alpha[t] = alpha_t;
-        result.beta[t] = beta_t;
-        result.gain[t] = k1;
-        result.innovation[t] = e;
+        alpha[t] = alpha_t;
+        beta[t] = beta_t;
+        gain[t] = k1;
+        innovation[t] = e;
 
         alpha_prev = alpha_t;
         beta_prev = beta_t;
@@ -1062,7 +1061,21 @@ Kalman2StateResult kalman_filter_2state(
         p01 = p01_t;
         p11 = p11_t;
     }
+}
 
+Kalman2StateResult kalman_filter_2state(
+    const double* y, const double* x, std::size_t n,
+    double delta, double observation_noise)
+{
+    Kalman2StateResult result;
+    n = kalman_output_size(n, delta, observation_noise);
+    result.alpha.resize(n);
+    result.beta.resize(n);
+    result.gain.resize(n);
+    result.innovation.resize(n);
+    kalman_filter_2state_into(
+        y, x, n, delta, observation_noise,
+        result.alpha.data(), result.beta.data(), result.gain.data(), result.innovation.data());
     return result;
 }
 

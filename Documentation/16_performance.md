@@ -14,6 +14,97 @@ The [benchmark guide](../tests/bench/README.md)
 lists the runnable harnesses and the [changelog](../CHANGELOG.md) records
 the implementation changes.
 
+## Thread budgets, output buffers and Python workloads
+
+This pass uses `da1c250` as its starting point. The measurements below
+are elapsed milliseconds per call on Windows, Python 3.12 and a Core
+i7-13620H. The native comparisons use Clang 23.1.2, OpenMP 5.1, Release
+and AVX2. All ratios divide the earlier median by the new median.
+
+### Native calls
+
+OpenMP now limits each team to the number of independent iterations.
+A four-lane kernel can have far fewer iterations than input rows.
+Small panels avoid idle workers and their scratch buffers. Backtests,
+Kalman filters and indicators write directly to 13 NumPy-owned buffers
+across the bindings. Earlier versions built temporary vectors and copied
+their contents into Python results.
+
+| Workload | Before | After | Speedup |
+|---|---:|---:|---:|
+| Low volatility, 4,096 rows × 2 columns, 63 bars | 0.878 | 0.396 | 2.22× |
+| Residual momentum, 4,096 × 2, 252 and 231 bars | 4.576 | 2.266 | 2.02× |
+| Rolling low-beta factor, 1,000 × 2, 252 bars | 0.442 | 0.357 | 1.24× |
+| Bootstrap simulation, 4 paths × 26,000 steps, block 20 | 0.390 | 0.222 | 1.76× |
+| Backtest with equity curve, 200,000 bars | 2.173 | 1.788 | 1.22× |
+| One-state Kalman, 200,000 bars | 4.706 | 3.000 | 1.57× |
+| Two-state Kalman, 200,000 bars | 5.704 | 3.811 | 1.50× |
+| Five indicators together, 200,000 bars | 14.212 | 9.733 | 1.46× |
+
+The first four rows used separate kernel builds with a 16-thread budget,
+passive waiting and nine alternating process pairs. The last four used
+17 alternating Python calls per build and include changes to the compiler
+flags as well as output handling.
+
+The broader comparison used the 35 workloads in
+[`bench_build.py`](../tests/bench/bench_build.py). Three processes
+ran the starting extension and the updated code compiled with ThinLTO
+and full LTO on identical CPU affinity masks. Each workload ran in all
+six process orders, with four timed calls after a warm-up in each order.
+All 35 outputs matched byte for byte at one and four threads.
+With ThinLTO, the geometric mean speedups across the 35 workloads were
+1.014× and 1.019× respectively. Full LTO gave 1.025× and 1.014×.
+The extension now uses the same Release LTO selection as the C++ tests.
+This selects ThinLTO for the tested Clang toolchain.
+
+A longer repeat of ten workloads used 108 samples per build and thread
+count. The five-indicator call fell from 13.74 to 9.31 ms at one thread
+and from 14.09 to 9.57 ms at four. Rolling Hurst improved 1.15× and
+1.18×. Other cases were mixed. At one thread Donchian went from 0.389
+to 0.412 ms, while at four it went from 0.411 to 0.385 ms. At four
+threads the bootstrap simulation took 6.04 ms against 5.89 ms earlier.
+Small differences varied across runs. An experimental AVX2 transpose
+for barrier shocks slowed short paths and was discarded.
+
+A replay of 323,838 cached Databento bars from 338 symbols matched the
+earlier build across 13 output groups on the normal and profile-guided
+Clang builds and portable MSVC. Signal and indicator checks ran
+on all symbols. Hurst, regression, simulations, lattice and path checks
+used the first 80 symbols, with option inputs derived from the observed
+returns. This checks reproducibility of derived prices and simulations.
+It does not validate option quotes against a live feed.
+
+### Python calls
+
+The first six rows use seven alternating timed pairs after a warm-up.
+Most panels have 1,250 dates and 240 names. PCA uses 21 names, a
+126-row window and a 21-row step. The comparison checked exact outputs
+on the measured inputs. Shared row grouping keeps tied observations
+in input order and eliminates repeated scans for each date.
+
+| Workload | Before | After | Speedup |
+|---|---:|---:|---:|
+| Strategy capacity curve | 106.185 | 17.031 | 6.23× |
+| Relevance grades | 107.791 | 23.866 | 4.52× |
+| NDCG at 5 and 10 | 84.117 | 33.425 | 2.52× |
+| Pooled residual autocorrelation | 87.832 | 35.348 | 2.48× |
+| PCA factor returns | 303.937 | 186.552 | 1.63× |
+| Label uniqueness, Python fallback | 139.881 | 77.600 | 1.80× |
+| Warm catalog, 304 tools | 338.813 | 45.237 | 7.49× |
+| Warm analysis registry | 250.976 | 7.308 | 34.34× |
+| Warm lookup of `build_model_dataset` | 62.063 | 0.710 | 87.41× |
+
+Catalog and registry times are medians of five warm calls, and the
+single-tool lookup uses seven. They measure schema construction with
+the native path inactive. A scoped meta server built its tool list in
+14.8 ms on first construction after imports, down from 520.7 ms.
+An independent repeat with native imports disabled measured 232.9 to
+29.4 ms for the warm catalog. First construction of the full catalog,
+which populates the cache, rose from 221.2 to 252.8 ms in that run.
+All 304 entries, including input and output schemas, and the tool
+lists for all 13 runtimes serialized identically. Schema snapshots
+are cached internally. Callers receive independent mutable trees.
+
 ## Instruction-level changes
 
 Both builds used the same Clang 23.1.2 compiler, LLVM OpenMP 5.1, AVX2,
@@ -1446,7 +1537,7 @@ Confirmed benchmarks on a 2 000-bar series (Python 3.12, NumPy 2.4):
 > default, and `simulate_forward_paths` has no parallelism budget for it to
 > respect, so it is not used.
 
-> **Numba note:** RSI, ADX, Parabolic SAR, GARCH's variance recursion, the Kalman filter, and every backtest-strategy state machine (RSI/Bollinger/Donchian/VWAP-reversion) are decorated with `@njit`. This requires Numba with a compatible NumPy version (≤ 2.0, or wherever Numba's own ABI support currently ends). On an incompatible NumPy version, Numba decorators are a no-op and the code falls back to interpreted Python, where C++ genuinely wins big (the original ~10–30× estimates for RSI/ADX/PSAR describe this scenario). On a machine where Numba *is* working (like the one that produced the measured table below), it's already close to C speed once warm — real measurement shows C++ landing anywhere from a tie to a modest win against it, not a blowout. What C++ reliably wins either way: no per-process JIT compile tax (measured at ~200ms–1.1s on the first call in a fresh process, gone entirely with C++) and no numpy-ABI fragility risk (the exact failure mode that motivated porting RSI/ADX/PSAR to C++ in the first place). Every one of these falls back to pure Python automatically when neither C++ nor Numba is available.
+> **Numba fallback** — Indicators, GARCH, Kalman, HMM, network features and signal functions share a JIT decorator. If Numba is unavailable or JIT is disabled, the Python functions remain callable. When the source has no Numba cache locator, the decorator retries without disk caching. The tables distinguish warm JIT times from the one-time compilation cost.
 
 ---
 

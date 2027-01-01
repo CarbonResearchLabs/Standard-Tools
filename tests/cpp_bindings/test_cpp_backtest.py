@@ -673,3 +673,67 @@ class TestBatchSortinoUnderANegativeRate:
         assert batch[0, 4] == single["sortino_ratio"]
         assert fused[0, 4] == single["sortino_ratio"]
         assert batch[0, 3] == single["sharpe_ratio"]
+
+
+@requires_cpp
+def test_result_views_survive_the_native_owner_and_later_calls():
+    import gc
+
+    n = 2049
+    prices = 100.0 + np.sin(np.arange(n) * 0.125)
+    signals = (prices > 100.0).astype(float)
+
+    def outputs():
+        return [
+            _cpp.run_strategy(prices, signals)["equity_curve"],
+            *_cpp.kalman_filter_1state(prices, signals, 0.01, 0.1).values(),
+            *_cpp.kalman_filter_2state(prices, signals, 0.01, 0.1).values(),
+            *_cpp.technical_indicators(
+                prices + 1.0,
+                prices - 1.0,
+                prices,
+                compute_rsi=True,
+                compute_adx=True,
+                compute_atr=True,
+                compute_bollinger=True,
+                compute_stochastic=True,
+            ).values(),
+        ]
+
+    def views():
+        results = outputs()
+        assert len(results) == 13
+        for i, arr in enumerate(results):
+            assert arr.flags.writeable and arr.flags.c_contiguous
+            assert arr.dtype == np.float64
+            assert arr.flags.owndata and arr.base is None
+            assert not np.shares_memory(arr, prices)
+            assert not np.shares_memory(arr, signals)
+            assert all(not np.shares_memory(arr, prev) for prev in results[:i])
+        return [arr[5::3] for arr in results]
+
+    retained = views()
+    expected = [v.copy() for v in retained]
+    gc.collect()
+    later = outputs()
+    for view, want, fresh in zip(retained, expected, later):
+        np.testing.assert_array_equal(view, want)
+        assert not np.shares_memory(view, fresh)
+        view[...] = -199.0
+        np.testing.assert_array_equal(fresh[5::3], want)
+        size = fresh.size
+        fresh.resize(size + 1, refcheck=False)
+        assert fresh.shape == (size + 1,) and fresh[-1] == 0.0
+
+
+@requires_cpp
+def test_empty_native_outputs_preserve_the_declared_rank():
+    v = np.empty(0, dtype=np.float64)
+    for kernel in (_cpp.kalman_filter_1state, _cpp.kalman_filter_2state):
+        assert all(a.shape == (0,) for a in kernel(v, v, 0.01, 0.1).values())
+    result = _cpp.technical_indicators(
+        v, v, v, compute_rsi=True, compute_adx=True, compute_stochastic=True
+    )
+    assert result["rsi"].shape == (0,)
+    assert result["adx"].shape == (0, 3)
+    assert result["stochastic_oscillator"].shape == (0, 2)

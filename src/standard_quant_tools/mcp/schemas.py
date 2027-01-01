@@ -1,17 +1,9 @@
 """
 JSON Schema shaping for the MCP surface.
 
-WHY THIS EXISTS. Seven of the fifty-four tools carry `$ref`/`$defs` in their
-input schemas -- the ones whose inputs are nested spec models
-(`run_portfolio_optimization`, `run_portfolio_simulation`,
-`build_model_dataset`, `run_model_experiment`, and three more). Those are
-also the seven most complex tools in the library, so they are exactly the
-ones where a client that resolves `$ref` poorly costs the most.
-
-The references are resolvable in principle -- pydantic emits `$defs`
-alongside them. In practice "resolvable in principle" has to be the same
-thing as "resolved", so this module inlines them and `tests/mcp/` asserts
-that nothing reaching a client still contains a `$ref`.
+Nested Pydantic models emit local references and definitions. Inline
+them for clients that do not implement JSON Schema reference resolution.
+Report broken references even when there is no definitions block.
 
 Inlining duplicates any definition used more than once, so it is not free.
 `schema_bytes()` exists so the cost is measured rather than assumed, and the
@@ -20,7 +12,6 @@ budget test reports it.
 
 from __future__ import annotations
 
-import copy
 import json
 from typing import Any, Dict, List, Set
 
@@ -50,8 +41,6 @@ def dereference(schema: Dict[str, Any]) -> Dict[str, Any]:
     client to resolve references.
     """
     defs = schema.get(_DEFS_KEY) or {}
-    if not defs:
-        return copy.deepcopy(schema)
 
     def resolve(node: Any, stack: Set[str]) -> Any:
         if isinstance(node, list):

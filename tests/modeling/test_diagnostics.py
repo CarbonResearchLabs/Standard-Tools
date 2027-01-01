@@ -687,3 +687,28 @@ class TestADecileIsTenBucketsOrItIsNotReported:
             error_attribution(frame, feature="flag")
         # the prediction path notes it -- neither invents a decile
         assert error_attribution(frame)["by_prediction_decile"] == []
+
+
+def test_residual_groups_keep_gaps_dates_and_intra_date_order():
+    from standard_quant_tools.modeling.diagnostics import residual_autocorrelation
+
+    rng = np.random.default_rng(77)
+    frame = pd.DataFrame(
+        {
+            "_residual": rng.normal(size=120),
+            "entity": np.tile(list("ABC"), 40),
+            "date": rng.integers(0, 10, 120).astype(float),
+        }
+    )
+    frame.loc[4:6, "date"] = np.nan
+    frame.loc[31:42, "_residual"] = np.nan
+    frame.index = np.zeros(len(frame))
+    pairs = []
+    for _, group in frame.groupby("entity", sort=False):
+        y = group.sort_values("date")["_residual"].to_numpy()
+        y = y - y[np.isfinite(y)].mean()
+        pairs.append(np.column_stack([y[:-1], y[1:]]))
+    pooled = np.concatenate(pairs)
+    pooled = pooled[np.isfinite(pooled).all(axis=1)]
+    expected = np.corrcoef(pooled[:, 0], pooled[:, 1])[0, 1]
+    assert residual_autocorrelation(frame) == expected

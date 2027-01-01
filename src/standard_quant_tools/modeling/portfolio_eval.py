@@ -74,6 +74,7 @@ from standard_quant_tools.metrics.return_metrics import (
     cumulative_return,
 )
 from standard_quant_tools.metrics.risk_metrics import max_drawdown
+from standard_quant_tools.modeling._grouping import grouped_rows
 from standard_quant_tools.modeling.specs import TASKS
 
 from . import artifacts as _artifacts
@@ -564,8 +565,7 @@ def transform_predictions_to_weights(
     keys = packed.view([("", packed.dtype)] * packed.shape[1]).ravel()
     codes = pd.factorize(keys)[0]
 
-    for code in range(int(codes.max()) + 1 if codes.size else 0):
-        rows = np.flatnonzero(codes == code)
+    for rows in grouped_rows(codes):
         present_positions = np.flatnonzero(mask[rows[0]])
         if present_positions.size < 2:
             # A one-name "cross-section" has no ordering to exploit; every
@@ -598,7 +598,7 @@ def transform_predictions_to_weights(
     # value is 0.0 (never assigned), which is already excluded by the
     # strict > / < comparisons in apply_exposure_targets, but NaN makes
     # the intent explicit for rows skipped entirely above.
-    raw_matrix[~availability.to_numpy()] = np.nan
+    raw_matrix[~mask] = np.nan
 
     per_date: List[Dict[str, float]] = []
     final = np.zeros_like(raw_matrix)

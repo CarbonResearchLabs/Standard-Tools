@@ -150,14 +150,35 @@ compared with 6:54 for the compiled run. The suite has grown since then.
 ### December 2026 verification
 
 On Windows with Python 3.12 and the native extension, pytest collected
-**22,619 tests**. The standard selection includes 20,554 tests and excludes
-2,065 cases marked integration, slow or benchmark.
+**22,667 tests**. The standard selection includes 20,601 tests and excludes
+2,066 cases marked integration, slow or benchmark.
 
-The standard selection ran in groups with 20,485 passes, 69 skips and
+The standard selection ran in groups with 20,532 passes, 69 skips and
 no failures. Native CI verifies the imported file, configuration and digest
 before the suite and again inside pytest. The sanitizer jobs also verify the
 extension's dynamic dependencies. The wheel job clears pytest's default
 source path, so the installed package has to pass independently.
+
+A separate run of the whole-surface tests and native build-option tests,
+including slow cases, passed 2,294 and skipped 88. It overlaps the standard
+selection. All 304 tools went through baseline dispatch. Of these, 294
+returned results and 10 produced expected refusals for unavailable market
+feeds, vendor services or remote model storage. The pair backtest now
+receives distinct symbols in the synthesized fixtures. A separate training
+test checks the 56 exported native callables against the bindings that
+actually returned during one round. A Python-only selection passed 445
+and skipped 9 with `SQT_DISABLE_NATIVE=1`.
+
+For the performance audit, Python 3.12 function-entry events covered
+4,255 of the 4,341 named definitions in the starting revision
+(`da1c250`). These included methods and nested functions. The remaining
+86 included JIT bodies, provider methods, process entry points and
+optional fallbacks. Execution in a child process or compiled code can
+escape this count. The updated source inventory spans 4,345 Python
+definitions in 463 modules and 412 C++ definitions in 64 source and
+header files. The C++ count includes the module initializer and excludes
+lambdas. These counts measure inspection scope. They do not establish
+branch coverage or a benchmark for every function.
 
 A separate earlier 715-test selection covered pricing, option
 paths, surfaces, chains, liquidity, pairs and portfolio backtests. All 715
@@ -167,9 +188,9 @@ passed with the extension on Python 3.11 (pandas 3.0.5) and Python 3.12
 
 Python 3.11 and 3.12 both loaded Clang 23.1.2 builds with OpenMP 5.1
 and LLVM's libomp. All 21 CTest targets passed on each build, reporting
-151,367 checks including 50,663 in the cointegration fuzz harness.
-The portable Clang build passed the same 21 targets and reported 154,440
-checks. Signal transitions and barrier paths also repeat their boundary
+151,403 checks including 50,663 in the cointegration fuzz harness.
+The portable MSVC 19.44 build passed the same 21 targets and reported
+155,063 checks. Signal transitions and barrier paths also repeat their boundary
 cases with the runtime vector path disabled.
 The total depends on the compiler. The rolling-beta tests make an extra
 tolerance check whenever scalar and vector paths differ in their low bits.
@@ -182,9 +203,8 @@ It is also what stops the codebase being surveyed wrongly. Instrument which
 functions execute, on a machine where the extension is present, and every
 fallback reports as dead. A reachability analysis of this package did exactly
 that and recommended deleting two of them — `n_workers`'s `ProcessPoolExecutor`
-and eight of the ten `@njit` kernels. Neither is dead code. Both are the
-`else:` arm of `if HAS_CPP`, and deleting either would have removed the
-faster path from the one configuration that has no other.
+and the JIT implementations of several kernels. The process pool and
+JIT kernels still accelerate installations without the extension.
 
 **A measurement of what EXECUTES is not a measurement of what is REACHABLE**,
 and the gap between them is an entire install configuration. Anything that

@@ -76,11 +76,11 @@ void option_path_pairs(const double* shocks, const double* drift, const double* 
     const std::size_t packed = batch ? pairs / 4 : 0;
     const auto tasks = static_cast<std::ptrdiff_t>(pairs - 3 * packed);
     const omp_policy::serial_cost cost{averages ? 8.0 : (packed ? 0.6 : 1.5), 30.0};
-    const omp_policy::parallel_call call(pairs, steps, cost);
+    const omp_policy::parallel_call call({pairs, static_cast<std::size_t>(tasks)}, steps, cost);
     int invalid = 0;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) reduction(|:invalid) if(call.parallel()) \
-        num_threads(omp_policy::max_threads() > 0 ? omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(call.threads())
 #endif
     for (std::ptrdiff_t k = 0; k < tasks; ++k) {
         const auto task = static_cast<std::size_t>(k);

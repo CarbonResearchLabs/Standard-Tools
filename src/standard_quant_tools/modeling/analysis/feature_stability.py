@@ -32,6 +32,7 @@ import pandas as pd
 
 from standard_quant_tools._blas import single_threaded_blas
 from standard_quant_tools.error import ValidationError
+from standard_quant_tools.modeling._grouping import grouped_rows
 from standard_quant_tools.modeling.features.transforms import (
     HAS_CPP,
     _cpp_core,
@@ -472,7 +473,8 @@ def _null_distribution(
         )
 
     # Row positions per date, computed once: the shuffle is the inner loop.
-    groups = [np.flatnonzero(dates == d) for d in pd.unique(dates)]
+    codes = pd.factorize(dates, sort=False)[0]
+    groups = [rows for rows in grouped_rows(codes) if codes[rows[0]] >= 0]
     rng = np.random.default_rng(random_seed)
     null = np.empty(n_permutations, dtype=float)
     shuffled = values.copy()

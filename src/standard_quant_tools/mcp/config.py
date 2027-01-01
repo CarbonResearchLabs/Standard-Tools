@@ -47,6 +47,7 @@ from standard_quant_tools.mcp.catalog import (
     DEFAULT_DETAIL_BUDGET,
     DETAIL_MODES,
     RUNTIME_CATEGORY_MAP,
+    _split_runtimes,
     categories_for_runtimes,
 )
 
@@ -149,13 +150,6 @@ class ServerConfig:
     allowed_hosts: Tuple[str, ...] = field(default=())
     allowed_origins: Tuple[str, ...] = field(default=())
     warnings: Tuple[str, ...] = field(default=())
-
-
-def _split_runtimes(raw: str) -> List[str]:
-    """Parse --runtime. Accepts `research`, `research+meta`, `a,b`, `all`."""
-    if raw.strip().lower() == "all":
-        return list(ALL_RUNTIMES)
-    return [p.strip() for p in raw.replace("+", ",").split(",") if p.strip()]
 
 
 def _split_categories(raw: str) -> List[str]:

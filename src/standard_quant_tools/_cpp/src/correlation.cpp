@@ -90,13 +90,6 @@ inline void correlation_tile(const double* d, const double* e, std::size_t rows,
     }
 }
 
-#ifdef _OPENMP
-inline int thread_budget() {
-    return omp_policy::max_threads() > 0 ? omp_policy::max_threads()
-                                         : omp_get_max_threads();
-}
-#endif
-
 }  // namespace
 
 void pearson_correlation_into(const double* values,
@@ -189,41 +182,43 @@ void pearson_correlation_into(const double* values,
         // is complete, so nobs on row i is i + 1 in every column, and its
         // reciprocal is computed once per row -- the same division of the
         // same operands pandas performs per pair.
-        const omp_policy::parallel_call columns_call(
-            n_blocks, n_rows * kColumnBlock, omp_policy::cost::correlation_columns);
+        {  // Release the column team before counting the pair phase.
+            const omp_policy::parallel_call columns_call(
+                n_blocks, n_rows * kColumnBlock, omp_policy::cost::correlation_columns);
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(guided) \
-            if (columns_call.parallel()) \
-            num_threads(thread_budget())
+            #pragma omp parallel for schedule(guided) \
+                if (columns_call.parallel()) \
+                num_threads(columns_call.threads())
 #endif
-        for (long long blk = 0; blk < n_blocks_ll; ++blk) {
-            const std::size_t a0 = static_cast<std::size_t>(blk) * kColumnBlock;
-            const std::size_t width = std::min(kColumnBlock, kc - a0);
-            double mean[kColumnBlock];
-            double sum_sq[kColumnBlock];
-            std::ptrdiff_t offset[kColumnBlock];
-            for (std::size_t j = 0; j < width; ++j) {
-                mean[j] = 0.0;
-                sum_sq[j] = 0.0;
-                offset[j] = static_cast<std::ptrdiff_t>(complete_data[a0 + j]) * col_stride;
-            }
-            for (std::size_t i = 0; i < n_rows; ++i) {
-                const double inv = 1.0 / static_cast<double>(i + 1);
-                const std::size_t src = row_indices ? row_indices[i] : i;
-                const double* row = values + static_cast<std::ptrdiff_t>(src) * row_stride;
-                double* d_row = d_data + (a0 * n_rows + i * kColumnBlock);
-                double* e_row = e_data + (a0 * n_rows + i * kColumnBlock);
+            for (long long blk = 0; blk < n_blocks_ll; ++blk) {
+                const std::size_t a0 = static_cast<std::size_t>(blk) * kColumnBlock;
+                const std::size_t width = std::min(kColumnBlock, kc - a0);
+                double mean[kColumnBlock];
+                double sum_sq[kColumnBlock];
+                std::ptrdiff_t offset[kColumnBlock];
                 for (std::size_t j = 0; j < width; ++j) {
-                    const double v = row[offset[j]];
-                    const double before = v - mean[j];
-                    e_row[j] = before;
-                    mean[j] += inv * before;
-                    const double after = v - mean[j];
-                    d_row[j] = after;
-                    sum_sq[j] += after * before;
+                    mean[j] = 0.0;
+                    sum_sq[j] = 0.0;
+                    offset[j] = static_cast<std::ptrdiff_t>(complete_data[a0 + j]) * col_stride;
                 }
+                for (std::size_t i = 0; i < n_rows; ++i) {
+                    const double inv = 1.0 / static_cast<double>(i + 1);
+                    const std::size_t src = row_indices ? row_indices[i] : i;
+                    const double* row = values + static_cast<std::ptrdiff_t>(src) * row_stride;
+                    double* d_row = d_data + (a0 * n_rows + i * kColumnBlock);
+                    double* e_row = e_data + (a0 * n_rows + i * kColumnBlock);
+                    for (std::size_t j = 0; j < width; ++j) {
+                        const double v = row[offset[j]];
+                        const double before = v - mean[j];
+                        e_row[j] = before;
+                        mean[j] += inv * before;
+                        const double after = v - mean[j];
+                        d_row[j] = after;
+                        sum_sq[j] += after * before;
+                    }
+                }
+                for (std::size_t j = 0; j < width; ++j) ssq_data[a0 + j] = sum_sq[j];
             }
-            for (std::size_t j = 0; j < width; ++j) ssq_data[a0 + j] = sum_sq[j];
         }
 
         // Pass 2: covxy for every complete pair (a, b <= a), summed over the
@@ -239,7 +234,7 @@ void pearson_correlation_into(const double* values,
         const omp_policy::parallel_call pairs_call(
             n_blocks, n_rows * kc * kColumnBlock / 2, omp_policy::cost::correlation_pairs);
 #ifdef _OPENMP
-        #pragma omp parallel if (pairs_call.parallel()) num_threads(thread_budget())
+        #pragma omp parallel if (pairs_call.parallel()) num_threads(pairs_call.threads())
 #endif
         for (std::size_t i0 = 0; i0 < n_rows; i0 += kRowChunk) {
             const std::size_t rows = std::min(kRowChunk, n_rows - i0);
@@ -321,7 +316,7 @@ void pearson_correlation_into(const double* values,
 #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic, 1) \
             if (gapped_call.parallel()) \
-            num_threads(thread_budget())
+            num_threads(gapped_call.threads())
 #endif
         for (long long xl = 0; xl < n_cols_ll; ++xl) {
             const auto x = static_cast<std::size_t>(xl);

@@ -816,6 +816,26 @@ std::vector<double> stochastic_oscillator(
 
 // ── Fused technical indicators ─────────────────────────────────────────────
 
+// A single series and a panel row share the same indicator selection
+// and column offsets. A single series never needs an OpenMP region.
+static void write_indicator_row(const double* h, const double* l, const double* c,
+                                std::size_t n_bars, const TechnicalIndicatorsConfig& config,
+                                const TechnicalIndicatorsPanelOut& out, std::size_t off)
+{
+    if (config.compute_rsi)
+        rsi_into(c, n_bars, config.rsi_period, out.rsi + off);
+    if (config.compute_adx)
+        adx_into(h, l, c, n_bars, config.adx_period, out.adx + off * 3);
+    if (config.compute_atr)
+        wilder_atr_into(h, l, c, n_bars, config.atr_period, out.atr + off);
+    if (config.compute_bollinger)
+        bollinger_bands_into(c, n_bars, config.bollinger_period,
+                              config.bollinger_num_std, out.bollinger + off * 3);
+    if (config.compute_stochastic)
+        stochastic_oscillator_into(h, l, c, n_bars, config.stoch_k_period,
+                                    config.stoch_d_period, out.stochastic + off * 2);
+}
+
 void technical_indicators_panel(
     const double* high,
     const double* low,
@@ -852,6 +872,10 @@ void technical_indicators_panel(
         static_cast<std::size_t>(config.compute_bollinger) +
         static_cast<std::size_t>(config.compute_stochastic);
     if (n_indicators == 0) return;
+    if (n_tickers == 1) {
+        write_indicator_row(high, low, close, n_bars, config, out, 0);
+        return;
+    }
 
     const long long n_tickers_ll = static_cast<long long>(n_tickers);
     bool region_error = false;
@@ -877,31 +901,13 @@ void technical_indicators_panel(
         n_tickers, n_bars * n_indicators, sqt::omp_policy::serial_cost{unit_ns, 0.0});
     #pragma omp parallel for schedule(guided) reduction(||: region_error) \
         if(omp_call.parallel()) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                    ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(omp_call.threads())
 #endif
     for (long long t = 0; t < n_tickers_ll; ++t) {
         try {
             const std::size_t ti = static_cast<std::size_t>(t);
             const std::size_t off = ti * n_bars;
-            const double* h = high + off;
-            const double* l = low + off;
-            const double* c = close + off;
-
-            // Each row goes through the same *_into kernel the single-series
-            // path uses -- no second implementation of any indicator.
-            if (config.compute_rsi)
-                rsi_into(c, n_bars, config.rsi_period, out.rsi + off);
-            if (config.compute_adx)
-                adx_into(h, l, c, n_bars, config.adx_period, out.adx + off * 3);
-            if (config.compute_atr)
-                wilder_atr_into(h, l, c, n_bars, config.atr_period, out.atr + off);
-            if (config.compute_bollinger)
-                bollinger_bands_into(c, n_bars, config.bollinger_period,
-                                      config.bollinger_num_std, out.bollinger + off * 3);
-            if (config.compute_stochastic)
-                stochastic_oscillator_into(h, l, c, n_bars, config.stoch_k_period,
-                                            config.stoch_d_period, out.stochastic + off * 2);
+            write_indicator_row(high + off, low + off, close + off, n_bars, config, out, off);
         } catch (...) {
             region_error = true;
         }
@@ -925,30 +931,15 @@ TechnicalIndicatorsResult technical_indicators(
     const TechnicalIndicatorsConfig& config)
 {
     TechnicalIndicatorsResult r;
-
-    if (config.compute_rsi) {
-        r.rsi.resize(n);
-        rsi_into(close, n, config.rsi_period, r.rsi.data());
-    }
-    if (config.compute_adx) {
-        r.adx.resize(3 * n);
-        adx_into(high, low, close, n, config.adx_period, r.adx.data());
-    }
-    if (config.compute_atr) {
-        r.atr.resize(n);
-        wilder_atr_into(high, low, close, n, config.atr_period, r.atr.data());
-    }
-    if (config.compute_bollinger) {
-        r.bollinger.resize(3 * n);
-        bollinger_bands_into(close, n, config.bollinger_period,
-                              config.bollinger_num_std, r.bollinger.data());
-    }
-    if (config.compute_stochastic) {
-        r.stochastic.resize(2 * n);
-        stochastic_oscillator_into(high, low, close, n, config.stoch_k_period,
-                                    config.stoch_d_period, r.stochastic.data());
-    }
-
+    if (!n) return r;
+    if (config.compute_rsi)        r.rsi.resize(n);
+    if (config.compute_adx)        r.adx.resize(3 * n);
+    if (config.compute_atr)        r.atr.resize(n);
+    if (config.compute_bollinger)  r.bollinger.resize(3 * n);
+    if (config.compute_stochastic) r.stochastic.resize(2 * n);
+    const TechnicalIndicatorsPanelOut dest{
+        r.rsi.data(), r.adx.data(), r.atr.data(), r.bollinger.data(), r.stochastic.data()};
+    write_indicator_row(high, low, close, n, config, dest, 0);
     return r;
 }
 

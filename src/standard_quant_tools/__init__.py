@@ -80,8 +80,8 @@ _OMP_WAIT_POLICY_DEFAULT = _default_omp_wait_policy()
 #: functions execute, on a machine where the extension is present, reports
 #: every fallback as dead -- and a reachability analysis of this package did
 #: exactly that and recommended deleting two of them. `n_workers`'s process
-#: pool and eight of ten @njit kernels are not dead; they are the `else:` arm
-#: of `if HAS_CPP`. A measurement of what EXECUTES is not a measurement of
+#: pool and the JIT implementations still serve installs without the
+#: extension. A measurement of what EXECUTES is not a measurement of
 #: what is REACHABLE, and the gap between them is one install configuration.
 #:
 #: So: `SQT_DISABLE_NATIVE=1` makes `_sqt_core` unimportable, every module

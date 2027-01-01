@@ -320,7 +320,8 @@ def _scalar(annotation: Any, info: Any, name: str, salt: int = 0) -> Any:
                 return _DATES[(_WINDOW + salt) % len(_DATES)]
             return _DATES[salt % (len(_DATES) - _WINDOW)]
         if "symbol" in name or "ticker" in name:
-            return SYMBOLS[0]
+            # Pair tools need distinct assets to reach the calculation.
+            return SYMBOLS[1 if name in ("symbol_b", "ticker_b") else 0]
         if PAIR_FIELD.search(name):
             return CURRENCIES[1] + CURRENCIES[0]
         if name == "underlying":

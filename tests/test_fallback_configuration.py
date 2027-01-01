@@ -307,3 +307,56 @@ class TestTheSwitchIsReadableFromCode:
             )
             assert done.returncode == 0, done.stderr[-1500:]
             assert done.stdout.strip() == expected, f"{value!r} -> {done.stdout!r}"
+
+
+def test_modeling_and_signals_work_without_numba_or_native():
+    # Exercise both bare and configured decorators in a fresh interpreter.
+    assert (
+        _run(
+            """
+        import sys
+        sys.modules["numba"] = None
+        import numpy as np
+        from standard_quant_tools._jit import HAS_NUMBA
+        from standard_quant_tools.analysis.hmm import fit_gaussian_hmm
+        from standard_quant_tools.backtest.strategies import _donchian_positions
+        from standard_quant_tools.modeling.features.network import _prim_degrees
+        assert not HAS_NUMBA
+        x = np.random.default_rng(73).normal(size=200)
+        fit = fit_gaussian_hmm(x, max_iter=3)
+        np.testing.assert_allclose(fit["transition"].sum(axis=1), 1)
+        np.testing.assert_array_equal(
+            _prim_degrees(np.array([[0., 0.], [0., 0.]])), [1., 1.])
+        np.testing.assert_array_equal(
+            _donchian_positions(np.array([1., 2., 3.]), np.full(3, 2.), np.ones(3)),
+            [0., 1., 1.])
+        print('ok')
+        """,
+            disable=True,
+        )
+        == "ok"
+    )
+
+
+def test_only_missing_cache_locator_retries_without_disk_cache(monkeypatch):
+    from standard_quant_tools import _jit
+
+    calls = []
+
+    def compiler(*, cache):
+        calls.append(cache)
+        if cache:
+            raise RuntimeError("no locator available for file")
+        return lambda fn: fn
+
+    monkeypatch.setattr(_jit, "HAS_NUMBA", True)
+    monkeypatch.setattr(_jit, "_njit", compiler)
+    assert _jit.njit(lambda x: x + 1)(1) == 2
+    assert calls == [True, False]
+
+    def broken(*, cache):
+        raise RuntimeError("broken compiler")
+
+    monkeypatch.setattr(_jit, "_njit", broken)
+    with pytest.raises(RuntimeError, match="broken compiler"):
+        _jit.njit(lambda x: x)

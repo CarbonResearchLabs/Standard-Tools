@@ -44,6 +44,7 @@ import pandas as pd
 
 from standard_quant_tools._durations import duration_seconds
 from standard_quant_tools.error import ValidationError
+from standard_quant_tools.modeling._grouping import grouped_rows
 
 # Optional native fast path. This was the worst per-row cost in the module --
 # 5.7 microseconds per row at 2,000,000 rows, two orders of magnitude off
@@ -133,14 +134,14 @@ def label_uniqueness_weights(
                 "panel."
             )
     n = dates.size
-    if n == 0:
-        return np.empty(0, dtype=np.float64)
     if label_end_dates.size != n or entities.size != n:
         raise ValidationError(
             "label_uniqueness_weights: dates, label_end_dates and entities must "
             f"be the same length, got {n}, {label_end_dates.size}, {entities.size}"
         )
 
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
     entity_codes = pd.factorize(entities, sort=False)[0]
     # A missing entity is coded -1, which the loop below groups like any
     # other code and the kernel refuses as outside [0, n_entities). Giving
@@ -175,16 +176,13 @@ def label_uniqueness_weights(
         return np.asarray(native, dtype=np.float64)
 
     weights = np.ones(n, dtype=np.float64)
-    for code in np.unique(entity_codes):
-        rows = np.flatnonzero(entity_codes == code)
-        if rows.size == 0:
-            continue
+    for rows in grouped_rows(entity_codes):
         row_dates = date_ns[rows]
+        if np.any(row_dates[1:] < row_dates[:-1]):
+            order = np.argsort(row_dates, kind="stable")
+            rows = rows[order]
+            row_dates = row_dates[order]
         row_ends = end_ns[rows]
-        order = np.argsort(row_dates, kind="stable")
-        rows = rows[order]
-        row_dates = row_dates[order]
-        row_ends = row_ends[order]
 
         # Each label spans the entity's own bars [start, end]. Bars are
         # indexed by position in this entity's date axis, so an entity on a
@@ -201,10 +199,10 @@ def label_uniqueness_weights(
 
         # Concurrency by difference array: +1 where a label starts, -1 just
         # past where it ends, then a running sum.
-        delta = np.zeros(axis.size + 1, dtype=np.float64)
-        np.add.at(delta, start_pos, 1.0)
-        np.add.at(delta, end_pos + 1, -1.0)
-        concurrency = np.cumsum(delta)[: axis.size]
+        # Every bar opens exactly one label. Count simultaneous expiries
+        # together, including repeated ends on an irregular calendar.
+        delta = 1.0 - np.bincount(end_pos + 1, minlength=axis.size + 1)[:-1]
+        concurrency = np.cumsum(delta)
         # A bar covered by no label cannot be inside any label's span, so
         # the guard only protects the division, never a real value.
         inverse = 1.0 / np.maximum(concurrency, 1.0)

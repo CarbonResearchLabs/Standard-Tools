@@ -247,8 +247,49 @@ static void test_threads_running_at_once_each_see_their_share() {
     expect_eq(op::active_calls().load(), 0, "all four released");
 }
 
+static void test_batched_work_does_not_recruit_idle_workers() {
+    // The fixture sets a cap of 12. Groups retain all inputs in the time
+    // estimate but there can be fewer loop iterations than inputs.
+    const op::serial_cost each{1.0, 0.0};
+    const op::parallel_call one_group({4, 1}, 50000, each);
+    expect(!one_group.parallel(), "one group of four cannot be shared");
+    expect_eq(one_group.threads(), 1, "a serial region always has a positive team");
+    expect_eq(op::active_calls().load(), 0, "a single group does not count as parallel");
+    const op::parallel_call three_groups({12, 3}, 12500, each);
+    expect(three_groups.parallel(), "all twelve inputs count toward the 150us threshold");
+    expect_eq(three_groups.threads(), 3, "three workers for three SIMD groups");
+    const op::parallel_call two_items(2, 100000, each);
+    expect_eq(two_items.threads(), 2, "two workers for two ordinary tasks");
+    const op::parallel_call many_items(1000, 100000, each);
+    expect_eq(many_items.threads(), 12, "the maximum still applies");
+    const op::parallel_call tiny(1000, 1, each);
+    expect_eq(tiny.threads(), 1, "small work remains serial");
+    expect_eq(op::detail::bounded_threads(0, 12), 1, "an empty loop requests one worker");
+    expect_eq(op::detail::bounded_threads(30000, 1), 1, "a serial runtime remains serial");
+    expect_eq(op::detail::bounded_threads(SIZE_MAX, 8), 8, "no truncation before clamping");
+
+    // Exercise dimensions whose product is too large for a signed counter.
+    expect(op::detail::decide(SIZE_MAX, SIZE_MAX, each, 0, LLONG_MAX),
+           "override comparison handles very large dimensions");
+    expect(op::detail::decide(3, 4, each, 0, 11), "override rounds up");
+    expect(!op::detail::decide(3, 3, each, 0, 10), "override rounds up below threshold");
+}
+
+static void test_numeric_environment_requires_the_whole_value() {
+    constexpr const char* name = "SQT_TEST_POLICY_NUMBER";
+    for (const char* bad : {"4x", "0.25", "3 4", "4e10", "-4", "99999999999999999999999"}) {
+        set_env(name, bad);
+        expect_eq(op::env_ll(name, -1), -1, "invalid controls fall back");
+    }
+    set_env(name, "  4\t ");
+    expect_eq(op::env_ll(name, -1), 4, "surrounding whitespace is valid");
+    set_env(name, "0");
+    expect_eq(op::env_ll(name, -1), 0, "zero is an explicit setting");
+    set_env(name, "");
+}
+
 int main() {
-    // Before anything reads them: the readers cache on first use.
+    // Each constructor reads the cached policy, so set these first.
     set_env("SQT_NUM_THREADS", "12");
     set_env("SQT_OMP_MIN_WORK", "");
 
@@ -263,6 +304,8 @@ int main() {
     test_concurrent_calls_split_the_total();
     test_a_counted_call_is_released_on_every_exit();
     test_threads_running_at_once_each_see_their_share();
+    test_batched_work_does_not_recruit_idle_workers();
+    test_numeric_environment_requires_the_whole_value();
     test_the_environment_readers();
 
     std::printf("%d checks, %d failed\n", g_tests_run, g_tests_failed);

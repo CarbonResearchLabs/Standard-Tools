@@ -145,10 +145,23 @@ def residual_autocorrelation(joined: pd.DataFrame) -> Optional[float]:
     """
     lagged: List[np.ndarray] = []
     current: List[np.ndarray] = []
-    for _entity, group in joined.groupby("entity", sort=False):
-        residual = group.sort_values("date")["_residual"].to_numpy(dtype="float64")
-        if residual.size < 2:
+    # Extract only the two columns needed. In ordinary date-major or
+    # entity-major panels the rows of every entity already run forward.
+    # Keep pandas' sorting rules for missing dates, duplicate timestamps
+    # and unordered groups, including its tie behavior.
+    values = joined["_residual"].to_numpy(dtype="float64")
+    dates = joined["date"]
+    stamps = dates.to_numpy()
+    numeric = stamps.dtype.kind in "Mfiub"
+    for rows in joined.groupby("entity", sort=False).indices.values():
+        if rows.size < 2:
             continue
+        if numeric:
+            group_dates = stamps[rows]
+        if not numeric or not np.all(group_dates[1:] > group_dates[:-1]):
+            group = dates.iloc[rows].reset_index(drop=True)
+            rows = rows[group.sort_values().index.to_numpy()]
+        residual = values[rows]
         # Centred on this entity's OWN mean before the pairs are pooled.
         # Without it the pooled correlation measures the spread BETWEEN
         # entities rather than persistence within them: a panel of one name

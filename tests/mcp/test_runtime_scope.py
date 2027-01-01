@@ -328,3 +328,34 @@ class TestTheBudgetIsNowPerRuntime:
         for runtime, categories in RUNTIME_CATEGORY_MAP.items():
             summed = sum(by_category.get(c, (0, 0))[1] for c in categories)
             assert by_runtime[runtime][1] == summed, runtime
+
+
+def test_scoped_server_does_not_eagerly_build_unrelated_schemas(monkeypatch):
+    from standard_quant_tools.mcp import catalog as module
+
+    rendered = []
+    original = module._make_entry
+
+    def counting(definition, *args):
+        rendered.append(definition[0])
+        return original(definition, *args)
+
+    monkeypatch.setattr(module, "_make_entry", counting)
+    server = StandardToolsServer(resolve(["--runtime", "meta"]))
+    assert sorted(rendered) == sorted(server.entries)
+    assert len(server.catalog) > len(server.entries)
+    assert len(rendered) == len(server.catalog)
+    assert all(server.catalog[name] is entry for name, entry in server.entries.items())
+    assert list(server.catalog) == list(build_catalog())
+
+
+def test_category_refusal_does_not_recommend_an_enabled_flag():
+    config = ServerConfig(
+        categories=("backtest_execution",),
+        runtimes=("backtest",),
+        enable_long_running=True,
+    )
+    server = StandardToolsServer(config)
+    message = server._refusal("run_backtest_optimization")
+    assert "--enable-long-running" not in message
+    assert "backtest_validation" in message

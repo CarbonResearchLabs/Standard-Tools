@@ -489,3 +489,50 @@ class TestManifestSurvivesNaNRoundTrip:
         )
         result = run_experiment(_ranking_dataset(), spec, "ds")
         assert load_model(result["model_id"]) is not None
+
+
+@pytest.mark.parametrize("width", [257, 1009])
+def test_partial_ranking_preserves_cut_ties_and_query_order(width):
+    rng = np.random.default_rng(2019)
+    counts = [width, width + 1, width, 1, 3, width + 1, width]
+    labels = np.repeat(np.arange(len(counts)), counts)
+    grades = rng.integers(0, 8, len(labels))
+    scores = rng.normal(size=len(labels))
+    # Force the largest scores to straddle the cutoff on selected dates.
+    scores[labels == 2] = 1.0
+    scores[labels == 5] = np.arange(width + 1) % 12
+    order = rng.permutation(len(labels))
+    args = scores[order], grades[order], labels[order]
+    for k in (1, 7, 32, 1000000):
+        assert ndcg_at_k(*args, k) == _ndcg_by_stable_sort(*args, k)
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_grading_and_ic_do_not_invent_queries_for_missing_dates(monkeypatch, fallback):
+    from standard_quant_tools.modeling.features import transforms
+    from standard_quant_tools.modeling.validation import metrics
+
+    if fallback:
+        monkeypatch.setattr(transforms, "HAS_CPP", False)
+        monkeypatch.setattr(metrics, "HAS_CPP", False)
+    days = np.array([1, 2, 3, 1, 2, 1, 3, 2], dtype="datetime64[D]")
+    days[[2, 6]] = np.datetime64("NaT", "D")
+    y = np.array([3.0, -1.0, 50.0, 2.0, np.nan, 2.0, -8.0, 1.0])
+    np.testing.assert_array_equal(relevance_grades(y, days), [2, 0, 0, 0, 0, 0, 0, 1])
+    for method in ("spearman", "pearson"):
+        ic = metrics.cross_sectional_ic(y, -y, days, method)
+        assert len(ic) == 2
+        np.testing.assert_allclose(ic, [-1.0, -1.0])
+        assert metrics.cross_sectional_ic(y[:1], y[:1], days[2:3], method).empty
+
+
+def test_broadcasting_cannot_duplicate_a_score_across_a_date():
+    from standard_quant_tools.modeling.validation.metrics import cross_sectional_ic
+
+    x = np.arange(4.0)
+    with pytest.raises(ValidationError, match="same length"):
+        ndcg_at_k(x[:1], x, x, 3)
+    with pytest.raises(ValidationError, match="same length"):
+        cross_sectional_ic(x, x[:1], x)
+    with pytest.raises(ValidationError, match="1-D"):
+        relevance_grades(x[:, None], x)

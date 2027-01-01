@@ -240,7 +240,39 @@ static void test_windows_side_by_side_are_the_one_at_a_time_bits() {
                  "loop's bits");
 }
 
+static void test_short_histories_and_partial_simd_groups() {
+    constexpr std::size_t columns = 3, window = 12;
+    for (std::size_t t = window - 1; t <= window + 5; ++t) {
+        const auto market = market_series(t);
+        std::vector<double> values(t * columns), out(t * columns, 0.0);
+        for (std::size_t i = 0; i < values.size(); ++i)
+            values[i] = 0.6 * market[i % t] + 0.002 * std::sin(1.3 * i);
+        for (const std::size_t formation : {3u, 12u}) {
+            sqt::rolling_residual_momentum(values.data(), market.data(), t, columns,
+                                           window, formation, 3, 2, true, out.data());
+            bool same = true;
+            for (std::size_t j = 0; j < columns; ++j) {
+                for (std::size_t i = 0; i < t; ++i) {
+                    const double got = out[j * t + i];
+                    if (i + 1 < window) {
+                        same = same && std::isnan(got);
+                    } else {
+                        std::vector<double> reference(window);
+                        const auto start = i + 1 - window;
+                        sqt::rolling_residual_momentum(
+                            values.data() + j * t + start, market.data() + start, window,
+                            1, window, formation, 3, 2, true, reference.data());
+                        same = same && reference.back() == got;
+                    }
+                }
+            }
+            expect(same, "one-window, grouped and tail residuals agree exactly");
+        }
+    }
+}
+
 int main() {
+    test_short_histories_and_partial_simd_groups();
     test_low_volatility();
     test_low_beta_exact();
     test_residual_momentum();

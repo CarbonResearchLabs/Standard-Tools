@@ -295,11 +295,60 @@ class TestClangClIsACorrectBuild:
 
     def test_cl_only_options_stay_cl_only(self, rules):
         assert "if(MSVC AND NOT SQT_CLANG_CL)\n    if(SQT_OPENMP_LLVM)" in rules
-        pgo = _block(rules, "if(SQT_CLANG_CL AND (SQT_PGO_GENERATE OR SQT_PGO_USE))")
-        assert "FATAL_ERROR" in pgo
+        assert "if(MSVC AND NOT SQT_CLANG_CL)" in rules
+        assert "sqt_llvm_profile(_sqt_core)" in rules
+
+    def test_llvm_training_is_tied_to_the_build(self, rules):
+        recipe = (CMAKE.parent / "cmake" / "llvm_pgo.cmake").read_text(encoding="utf8")
+        for token in (
+            "SQT_LLVM_PROFDATA",
+            "-fprofile-generate=",
+            "-fprofile-update=atomic",
+            "-fprofile-use=",
+            "CMAKE_CONFIGURE_DEPENDS",
+            "Python3_SOABI",
+            "profile_hash",
+            "SQT_NATIVE_ARCH",
+            "if(NOT counts)",
+            "Maximum function count",
+            "clang_rt.profile",
+        ):
+            assert token in recipe
+        assert "set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)" in rules
+        assert "MSVC_CXX_ARCHITECTURE_ID" in rules
+        assert "if(SQT_NATIVE_ARCH AND MSVC AND NOT SQT_X86)" in rules
 
     def test_git_ignores_the_copied_runtime(self):
         ignore = REPO / ".gitignore"
         if not ignore.is_file():
             pytest.skip("not a checkout")
         assert "libomp.dll" in ignore.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.slow
+def test_training_exercises_all_native_entry_points():
+    import numpy as np
+
+    core = pytest.importorskip("standard_quant_tools._sqt_core")
+    from tests.bench.pgo_training import run_round
+
+    called = set()
+
+    class Recording:
+        def __getattr__(self, name):
+            function = getattr(core, name)
+
+            def record(*args, **kwargs):
+                value = function(*args, **kwargs)
+                called.add(name)
+                return value
+
+            return record
+
+    run_round(Recording(), np.random.default_rng(1000))
+    exposed = {
+        name
+        for name in dir(core)
+        if not name.startswith("_") and callable(getattr(core, name))
+    }
+    assert called == exposed

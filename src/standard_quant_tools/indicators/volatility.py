@@ -5,6 +5,7 @@ from typing import Any, Optional
 import numpy as np
 import pandas as pd
 
+from standard_quant_tools._jit import njit
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.indicators._missing import refuse_infinities
 from standard_quant_tools.indicators.momentum import _LastFinite
@@ -22,13 +23,6 @@ try:
     HAS_CPP = True
 except ImportError:
     pass
-
-try:
-    from numba import njit
-except ImportError:
-
-    def njit(func):
-        return func
 
 
 def require_bollinger_period(period: int, func: str) -> None:

@@ -1,13 +1,14 @@
 #include "sqt/fp_contract.hpp"  // first: no contraction in this unit
 #include "sqt/reality_check.hpp"
 
+#include "sqt/numerics.hpp"
 #include "sqt/numpy_sum.hpp"
 #include "sqt/omp_policy.hpp"
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <memory>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -21,13 +22,6 @@ namespace {
 // measured as time per call on one thread at 5-500 columns and 2,000-4,000
 // draws (Intel i7-13620H, MSVC /arch:AVX2).
 constexpr omp_policy::serial_cost kDrawCost{0.3, 300.0};
-
-#ifdef _OPENMP
-inline int thread_budget() {
-    return omp_policy::max_threads() > 0 ? omp_policy::max_threads()
-                                         : omp_get_max_threads();
-}
-#endif
 
 // One draw of k > 1 columns: whole rows added one after another, numpy's
 // order for a sum over the blocks axis of a (draws, blocks, k) gather.
@@ -119,23 +113,30 @@ void reality_check_draws(const double* block_sums,
 
     // block_sums[s] / block_size, the per-block means numpy divides out of
     // the gather: the same division, done once per start.
-    std::vector<double> means;
+    std::unique_ptr<double[]> means;
     if (errors != nullptr) {
-        means.resize(n_starts * k);
-        for (std::size_t i = 0; i < n_starts * k; ++i) means[i] = block_sums[i] / bsize;
+        const auto cells = numerics::checked_mul(n_starts, k, "reality check means");
+        means.reset(new double[cells]);
+        for (std::size_t i = 0; i < cells; ++i) means[i] = block_sums[i] / bsize;
     }
-    const double* block_means = means.data();
+    const double* block_means = means.get();
 
     const std::size_t units = n_blocks * k + (errors != nullptr ? 2 * whole * k : 0);
     const omp_policy::parallel_call call(n_draws, units, kDrawCost);
 #ifdef _OPENMP
-    const int threads = call.parallel() ? thread_budget() : 1;
+    const int threads = call.threads();
 #else
     const int threads = 1;
 #endif
-    const std::size_t per_thread = k > 1 ? 2 * k : 0;
-    std::vector<double> scratch(per_thread * static_cast<std::size_t>(threads));
-    double* const scratch_data = scratch.data();
+    // Only studentized draws need the second row for squared deviations.
+    // draw_rows overwrites each scratch row before accumulating into it.
+    const auto per_thread = k == 1 ? 0 : numerics::checked_mul(
+        k, errors ? 2 : 1, "reality check scratch");
+    std::unique_ptr<double[]> scratch;
+    if (per_thread)
+        scratch.reset(new double[numerics::checked_mul(
+            per_thread, static_cast<std::size_t>(threads), "reality check workers")]);
+    double* const scratch_data = scratch.get();
     const long long n_draws_ll = static_cast<long long>(n_draws);
 
 #ifdef _OPENMP

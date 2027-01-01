@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cstdint>
 #include <cstddef>
 #include <cstdlib>
 #include <string>
@@ -58,8 +59,8 @@ namespace omp_policy {
  * threads ranking at once -- every binding releases the GIL -- split the
  * cores instead of each splitting its sort across all of them; that sort's
  * run count follows its thread count, and the share measured 1.2-1.6x
- * faster from 8 threads. Every other region takes `max_threads()`, the
- * configured count, as before: shared the same way, the per-date and
+ * faster from 8 threads. Other regions use the configured count capped
+ * by the number of independent work items. Shared the same way, the per-date and
  * per-pair loops measured up to 17% slower, because a share fixed when a
  * region starts leaves cores idle as the calls around it finish. How many
  * threads ran a region is never observable in its output (see
@@ -83,8 +84,8 @@ namespace omp_policy {
  * speed of each thread are both uniform. Neither is something a library can
  * assume:
  *
- *   - Work per iteration varies for real. rolling_hurst's per-window cost
- *     depends on how many boxes log_sizes yields for that window.
+ *   - Work per iteration varies. For example, the automatic lag search
+ *     can take a different number of steps on each cointegration pair.
  *   - Threads are not equal. SMT siblings share a physical core; hybrid
  *     P/E designs (Intel 12th gen+, Apple silicon, ARM big.LITTLE) differ by
  *     ~2x; a cgroup CPU quota, a co-tenant process, or thermal throttling
@@ -111,8 +112,12 @@ inline long long env_ll(const char* name, long long fallback) {
 #endif
     if (raw == nullptr || *raw == '\0') return fallback;
     try {
-        const long long v = std::stoll(raw);
-        return (v < 0) ? fallback : v;
+        const std::string value(raw);
+        std::size_t end = 0;
+        const long long v = std::stoll(value, &end);
+        if (v < 0 || value.find_first_not_of(" \t\n\r\f\v", end) != std::string::npos)
+            return fallback;
+        return v;
     } catch (...) {
         return fallback;  // unparsable: behave as though it were unset
     }
@@ -266,9 +271,10 @@ inline bool decide(std::size_t tasks, std::size_t units_per_task,
     if (tasks <= 1) return false;
     if (cap == 1) return false;
     if (min_work_units >= 0) {
-        const long long total = static_cast<long long>(tasks) *
-                                static_cast<long long>(units_per_task);
-        return total >= min_work_units;
+        // Compare against ceil(threshold / tasks). Multiplying first can
+        // overflow even when both dimensions separately fit in size_t.
+        const auto threshold = static_cast<std::uintmax_t>(min_work_units);
+        return threshold == 0 || units_per_task >= 1 + (threshold - 1) / tasks;
     }
     const double serial_ns =
         static_cast<double>(tasks) *
@@ -286,6 +292,13 @@ inline int share(int cap, int openmp_default, int active) noexcept {
     if (active <= 1) return cap;
     const int total = cap > 0 ? cap : openmp_default;
     return std::max(1, total / active);
+}
+
+// A team cannot use more workers than independent loop iterations.
+// Narrow after clamping, and always give num_threads a positive value.
+inline int bounded_threads(std::size_t items, int budget) noexcept {
+    return items <= 1 || budget <= 1 ? 1
+        : static_cast<int>(std::min(items, static_cast<std::size_t>(budget)));
 }
 
 }  // namespace detail
@@ -349,21 +362,47 @@ inline int shared_threads() {
  */
 class parallel_call {
 public:
-    explicit parallel_call(bool parallel) noexcept : parallel_(parallel) {
-        if (parallel_) active_calls().fetch_add(1, std::memory_order_relaxed);
-    }
+    // Kernels that batch multiple inputs into SIMD lanes, or split an
+    // input into blocks, estimate cost using the original input count
+    // and size their team using the actual loop trip count.
+    struct work {
+        std::size_t inputs;
+        std::size_t items;
+    };
+
+    explicit parallel_call(bool parallel) noexcept
+        : parallel_call(parallel, INT_MAX) {}
     parallel_call(std::size_t tasks, std::size_t units_per_task, serial_cost c)
-        : parallel_call(worth_parallel(tasks, units_per_task, c)) {}
+        : parallel_call(work{tasks, tasks}, units_per_task, c) {}
+    parallel_call(work w, std::size_t units_per_task, serial_cost c)
+        : parallel_call(w.items > 1 && worth_parallel(w.inputs, units_per_task, c),
+                        w.items) {}
     ~parallel_call() {
-        if (parallel_) active_calls().fetch_sub(1, std::memory_order_relaxed);
+        if (parallel()) active_calls().fetch_sub(1, std::memory_order_relaxed);
     }
     parallel_call(const parallel_call&) = delete;
     parallel_call& operator=(const parallel_call&) = delete;
 
-    bool parallel() const noexcept { return parallel_; }
+    bool parallel() const noexcept { return team_ > 1; }
+    int threads() const noexcept { return team_; }
 
 private:
-    const bool parallel_;
+    static int budget() noexcept {
+        const int configured = max_threads();
+#ifdef _OPENMP
+        return configured > 0 ? configured : omp_get_max_threads();
+#else
+        // Header-only policy tests simulate an explicit thread cap.
+        return configured;
+#endif
+    }
+
+    parallel_call(bool enabled, std::size_t items) noexcept
+        : team_(enabled ? detail::bounded_threads(items, budget()) : 1) {
+        if (parallel()) active_calls().fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const int team_;
 };
 
 }  // namespace omp_policy

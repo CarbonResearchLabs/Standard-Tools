@@ -214,12 +214,6 @@ class AuditWriter:
             )
         return entry
 
-    def _last_index_hash(self, index_path: Path) -> str:
-        """Hash of the chain index's last entry, or the genesis hash when it
-        has none. Must be called while the index lock is held."""
-        entry = self._last_index_entry(index_path)
-        return entry["index_hash"] if entry is not None else _GENESIS_HASH
-
     def _chain_head_before(self, day_path: Path) -> str:
         """The record_hash a NEW day file's first record should chain onto:
         the last record_hash of the most recent existing day file strictly

@@ -81,7 +81,8 @@ def _instrument_map(
     values: Mapping[str, float], field: str, names: List[str]
 ) -> np.ndarray:
     missing = [n for n in names if n not in values]
-    extra = [n for n in values if n not in set(names)]
+    expected = set(names)
+    extra = [n for n in values if n not in expected]
     if missing or extra:
         parts = []
         if missing:
@@ -168,36 +169,63 @@ def capacity_curve(
         not overlap, or an AUM that is not positive.
     """
     names = [str(c) for c in weights.columns]
+    if len(set(names)) != len(names):
+        raise ValidationError(f"{_WHO}: weights must have unique instrument names.")
     if not names:
         raise ValidationError(f"{_WHO}: the weights name no instrument.")
     volume = _instrument_map(adv, "adv", names)
     vol = _instrument_map(daily_volatility, "daily_volatility", names)
     spread = _instrument_map(spread_bps, "spread_bps", names) / 10_000.0
     if np.any(~np.isfinite(volume)) or np.any(volume <= 0.0):
-        bad = [names[i] for i in np.flatnonzero(~(volume > 0.0))]
+        bad = [names[i] for i in np.flatnonzero(~np.isfinite(volume) | (volume <= 0.0))]
         raise ValidationError(
             f"{_WHO}: adv must be a positive volume in currency for every "
             f"instrument; {bad[:5]} are not. An instrument with no volume has "
             "no capacity to estimate -- drop it or supply its volume."
         )
+    if not (np.isfinite(vol).all() and np.isfinite(spread).all()):
+        raise ValidationError(
+            f"{_WHO}: daily_volatility and spread_bps must be finite."
+        )
     if np.any(vol < 0.0) or np.any(spread < 0.0):
         raise ValidationError(f"{_WHO}: daily_volatility and spread_bps must be >= 0.")
     k = float(impact_coefficient)
+    if not math.isfinite(k) or k < 0.0:
+        raise ValidationError(f"{_WHO}: impact_coefficient must be finite and >= 0.")
+    if (
+        not math.isfinite(periods_per_year)
+        or periods_per_year <= 0
+        or int(periods_per_year) != periods_per_year
+    ):
+        raise ValidationError(f"{_WHO}: periods_per_year must be a positive integer.")
     periods = int(periods_per_year)
     rate = float(risk_free_rate) / periods
+    if not math.isfinite(rate):
+        raise ValidationError(f"{_WHO}: risk_free_rate must be finite.")
     gross = returns.to_numpy(dtype=float)
     n = gross.shape[0]
     if n < 3:
         raise ValidationError(f"{_WHO}: {n} returns; a Sharpe ratio needs at least 3.")
 
+    # searchsorted assigns trades to return dates. Its input must already
+    # be in date order, with just one gross return per date.
+    if not (returns.index.is_monotonic_increasing and returns.index.is_unique):
+        raise ValidationError(f"{_WHO}: returns need unique dates in increasing order.")
+    if not np.isfinite(gross).all():
+        raise ValidationError(f"{_WHO}: returns must be finite.")
     trades = _trades(returns, weights)
     change = trades["change"]
+    if not np.isfinite(change).all():
+        raise ValidationError(f"{_WHO}: weight changes must be finite.")
     where = trades["where"]
     # Products over every weight row: on one BLAS thread, so a wide panel's
     # costs are the same bits whatever the caller's thread count.
     with single_threaded_blas():
         spread_row = change @ (spread / 2.0)
-        impact_row = (change**1.5) @ (k * vol / np.sqrt(volume))
+        impact = change**1.5
+        impact_row = impact @ (k * vol / np.sqrt(volume))
+        impact_by = impact.sum(axis=0) * k * vol / np.sqrt(volume)
+        del impact
     spread_t = np.bincount(where, weights=spread_row, minlength=n)
     impact_t = np.bincount(where, weights=impact_row, minlength=n)
 
@@ -259,6 +287,8 @@ def capacity_curve(
         grid_aum = list(np.geomspace(centre / 1000.0, centre * 10.0, _GRID_POINTS))
     else:
         grid_aum = [float(x) for x in aum]
+        if not grid_aum:
+            raise ValidationError(f"{_WHO}: aum must contain at least one amount.")
         bad = [x for x in grid_aum if not (math.isfinite(x) and x > 0.0)]
         if bad:
             raise ValidationError(
@@ -266,6 +296,10 @@ def capacity_curve(
             )
         grid_aum = sorted(grid_aum)
 
+    # For a given instrument AUM and ADV are constant over time and
+    # positive. Scale its largest trade only, retaining multiply-then-divide
+    # rounding and avoiding another full position matrix at every size.
+    largest = change.max(axis=0)
     curve: List[Dict[str, float]] = []
     for size in grid_aum:
         root = math.sqrt(size)
@@ -278,17 +312,16 @@ def capacity_curve(
                 "net_sharpe": _sharpe(net, rate, periods),
                 "cost_per_year": float(cost.mean()) * periods,
                 "impact_cost_per_year": b * root * periods,
-                "max_participation": float(np.max(change * size / volume)),
+                "max_participation": float(np.max(largest * size / volume)),
             }
         )
 
     reference = breakeven if breakeven > 0.0 else grid_aum[-1]
-    impact_by = (change**1.5).sum(axis=0) * k * vol / np.sqrt(volume)
     spread_by = change.sum(axis=0) * spread / 2.0
     total_impact = float(impact_by.sum())
     cost_by = spread_by + impact_by * math.sqrt(reference)
     total_cost = float(cost_by.sum())
-    participation = (change * reference / volume).max(axis=0)
+    participation = largest * reference / volume
     years = n / periods
     binding: List[Dict[str, Any]] = []
     for i in np.argsort(-impact_by, kind="stable")[:_BINDING_SHOWN]:

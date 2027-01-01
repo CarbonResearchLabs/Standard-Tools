@@ -215,6 +215,7 @@ def cross_sectional_ic(
     up-market days both predictions and realized returns are high for
     nearly every name.
 
+    Undated observations do not participate in a cross-section.
     Dates with fewer than 2 entities are dropped: a correlation over a
     single point is undefined, not zero.
 
@@ -252,10 +253,19 @@ def cross_sectional_ic(
                 "frame['target'].to_numpy()."
             )
 
+    if y_pred.size != y_true.size or dates.size != y_true.size:
+        raise ValidationError(
+            "cross_sectional_ic: y_true, y_pred and dates must have the same length."
+        )
     if y_true.size == 0:
         return pd.Series(dtype=float)
 
     all_codes, uniques = pd.factorize(dates, sort=True)
+    # An undated row cannot belong to any cross-section. Match pandas
+    # groupby and NDCG rather than sending the -1 sentinel to bincount.
+    if all_codes.min() < 0:
+        dated = all_codes >= 0
+        y_true, y_pred, all_codes = y_true[dated], y_pred[dated], all_codes[dated]
     n_dates = len(uniques)
     # Which dates appear in the output is decided by the RAW row count, not
     # the count of usable rows. That is the rule the per-date version used
@@ -276,7 +286,7 @@ def cross_sectional_ic(
         ic_native = _cpp_core.cross_sectional_correlation(
             np.ascontiguousarray(y_true),
             np.ascontiguousarray(y_pred),
-            np.ascontiguousarray(all_codes.astype(np.int64)),
+            np.ascontiguousarray(all_codes, dtype=np.int64),
             n_dates,
             method == "spearman",
         )

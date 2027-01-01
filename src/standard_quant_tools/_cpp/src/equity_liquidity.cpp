@@ -105,11 +105,8 @@ void rolling_equity_liquidity(const double* close, const double* volume,
 #ifdef _OPENMP
     const omp_policy::parallel_call call(columns, rows, {14.0, 0.0});
     if (call.parallel()) {
-        const int configured = omp_policy::max_threads();
-        const int limit = configured > 0 ? configured : omp_get_max_threads();
-        const int threads = static_cast<int>(std::min<std::size_t>(columns, limit));
         std::vector<const char*> errors(columns);
-        #pragma omp parallel for schedule(static) num_threads(threads)
+        #pragma omp parallel for schedule(static) num_threads(call.threads())
         for (std::ptrdiff_t c = 0; c < static_cast<std::ptrdiff_t>(columns); ++c) {
             const auto column = static_cast<std::size_t>(c);
             errors[column] = liquidity_column(close, volume, rows, column, width, output);

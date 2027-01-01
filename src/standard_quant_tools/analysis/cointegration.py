@@ -9,6 +9,8 @@ import pandas as pd
 from statsmodels.tsa.stattools import coint
 
 from standard_quant_tools._blas import single_threaded_blas
+from standard_quant_tools._jit import HAS_NUMBA as HAS_NUMBA
+from standard_quant_tools._jit import njit
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.validation import require_finite_array
 
@@ -108,18 +110,6 @@ try:
     HAS_CPP = True
 except ImportError:
     pass
-
-# ── numba (Kalman filter recursion is inherently sequential) ─────────────────
-
-try:
-    from numba import njit
-
-    HAS_NUMBA = True
-except ImportError:
-    HAS_NUMBA = False
-
-    def njit(func):  # type: ignore[misc]
-        return func
 
 
 def _half_life_gate(spread: np.ndarray) -> Dict[str, Any]:

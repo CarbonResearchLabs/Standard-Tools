@@ -221,10 +221,10 @@ bool forward_paths_impl(
     // with the measurements -- lives once in omp_policy.hpp's header
     // comment rather than being restated at each call site.
     const sqt::omp_policy::parallel_call omp_call(
-        static_cast<std::size_t>(n_simulations), horizon,
+        {static_cast<std::size_t>(n_simulations), static_cast<std::size_t>(n_groups)}, horizon,
         terminal ? sqt::omp_policy::cost::bootstrap_terminal
                  : sqt::omp_policy::cost::bootstrap_paths);
-    #pragma omp parallel if(omp_call.parallel()) num_threads(sqt::omp_policy::max_threads() > 0 ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+    #pragma omp parallel if(omp_call.parallel()) num_threads(omp_call.threads())
 #endif
     {
         Mt19937_64OnDemand gens[kSeedLanes];

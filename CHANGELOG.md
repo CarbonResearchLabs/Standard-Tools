@@ -1,5 +1,25 @@
 # Changelog
 
+## 2027-01-01 — Native scheduling, model panels and tool startup
+
+- Bounded OpenMP teams by independent iterations. Fixed overflow in the
+  work threshold and ignored malformed environment overrides. Python
+  auto budgets use process affinity and the number of jobs.
+- Wrote 13 output arrays directly into NumPy storage. Kept the C++
+  value-returning interfaces and checked ownership, resizing, empty
+  inputs and oversized requests.
+- Reused grouped rows for ranking and diagnostics, reduced repeated
+  work in capacity curves and PCA, and shared the optional JIT fallback.
+- Cached schema snapshots while preserving independent results for each
+  caller. Scoped servers render only the selected definitions. Fixed
+  scoped cost reporting and date validation for intraday cache bounds.
+- Unified Release link-time optimization settings for native tests and
+  the extension. Added opt-in LLVM profile training, profile validation
+  and a check that exercises all 56 exported bindings.
+- Updated Windows CI to test standalone LLVM alongside MSVC. Verified
+  [all 304 tool dispatches](Documentation/25_testing.md#december-2026-verification)
+  and [recorded performance and replay checks](Documentation/16_performance.md#thread-budgets-output-buffers-and-python-workloads).
+
 ## 2026-12-31 — Signal, simulation and pricing kernels
 
 - Added runtime AVX2 dispatch for Donchian, VWAP and barrier paths.

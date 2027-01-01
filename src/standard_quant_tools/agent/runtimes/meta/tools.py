@@ -1555,13 +1555,13 @@ def describe_tool(input_data: DescribeToolInput) -> DescribeToolResult:
     the answer to "why was that refused" is a description, not a wider
     scope.
     """
-    from standard_quant_tools.mcp.catalog import build_catalog, catalog_entry
+    from standard_quant_tools.mcp.catalog import catalog_entry, catalog_names
 
     entry = catalog_entry(input_data.tool_name)
     if entry is None:
         from difflib import get_close_matches
 
-        near = get_close_matches(input_data.tool_name, sorted(build_catalog()), n=3)
+        near = get_close_matches(input_data.tool_name, catalog_names(), n=3)
         suggestion = f" Did you mean: {near}?" if near else ""
         raise ValidationError(
             f"no tool named {input_data.tool_name!r} in any runtime.{suggestion}"

@@ -204,3 +204,40 @@ class TestEdgeCases:
             check_exact=False,
             atol=1e-6,
         )
+
+
+@pytest.mark.parametrize(
+    "allowed,requested,expected",
+    [(2, None, 2), (128, None, 4), (1, None, None), (2, 3, 3)],
+)
+def test_worker_budget_for_the_python_grid(
+    monkeypatch, price_df, allowed, requested, expected
+):
+    from standard_quant_tools.backtest import engine
+
+    pools = []
+
+    class RecordingPool:
+        def __init__(self, max_workers):
+            pools.append(max_workers)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def map(self, fn, jobs):
+            return map(fn, jobs)
+
+    def available():
+        assert requested is None
+        return allowed
+
+    monkeypatch.setattr(engine, "HAS_CPP", False)
+    monkeypatch.setattr(engine, "available_cpus", available)
+    monkeypatch.setattr(engine, "ProcessPoolExecutor", RecordingPool)
+    grid = {"fast_period": [5, 10], "slow_period": [30, 50]}
+    result = backtest_grid(price_df, "sma_crossover", grid, n_workers=requested)
+    assert pools == ([] if expected is None else [expected])
+    assert len(result) == 4

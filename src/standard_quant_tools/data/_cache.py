@@ -241,7 +241,9 @@ def _norm_date(d: Union[str, datetime, _date]) -> str:
     # failed there, and the retry layer asked twice more for a date that
     # does not exist. Refused here, by name, before any request.
     try:
-        datetime.strptime(norm, "%Y-%m-%d")
+        # The shape check above already excludes compact and week-date
+        # formats. Use the ISO parser on this frequent provider path.
+        _date.fromisoformat(norm)
     except ValueError as exc:
         raise ValidationError(
             f"date {d!r} is not a calendar date ({exc}). Dates are YYYY-MM-DD "
@@ -363,7 +365,9 @@ def _norm_cache_bound(d: Union[str, datetime, _date], interval: str = "1d") -> s
     if not is_intraday_interval(interval):
         return _norm_date(d)
     if _is_bare_date(d):
-        return str(d).strip()
+        # Bare intraday bounds still need calendar validation. Otherwise
+        # a nonexistent session could reach the vendor and retry loop.
+        return _norm_date(str(d).strip())
     ts = pd.Timestamp(d)
     if pd.isna(ts):
         raise ValidationError(f"date must be parseable as a timestamp, got {d!r}")

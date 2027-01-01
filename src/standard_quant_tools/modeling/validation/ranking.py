@@ -34,12 +34,14 @@ handled by the embargo and the label-overlap purge.
 
 from __future__ import annotations
 
-from typing import Dict, List
+from typing import Dict
 
 import numpy as np
 import pandas as pd
 
 from standard_quant_tools.error import ValidationError
+from standard_quant_tools.modeling._grouping import grouped_order, grouped_rows
+from standard_quant_tools.modeling.features.transforms import _ranks_and_counts
 
 from .metrics import cross_sectional_ic, summarize_cross_sectional_ic
 
@@ -64,6 +66,8 @@ def relevance_grades(
         raise ValidationError(f"n_grades must be >= 2, got {n_grades}")
     target = np.asarray(target, dtype=float)
     dates = np.asarray(dates)
+    if target.ndim != 1 or dates.ndim != 1:
+        raise ValidationError("relevance_grades: target and dates must be 1-D.")
     if target.size != dates.size:
         raise ValidationError(
             f"target and dates must be the same length, got {target.size} and {dates.size}"
@@ -71,20 +75,22 @@ def relevance_grades(
     if target.size == 0:
         return np.empty(0, dtype=np.int32)
 
-    frame = pd.DataFrame({"date": dates, "target": target})
-    grouped = frame.groupby("date")["target"]
-    counts = grouped.transform("count")
-    ranks = grouped.rank(method="average")
+    # Share the panel rank kernel and its fallback. Undated rows were
+    # dropped by groupby and receive grade zero, even when several exist.
+    ranked, counted = _ranks_and_counts(
+        pd.DataFrame({"target": target}, copy=False), dates
+    )
+    ranks = ranked.to_numpy(dtype=float)[:, 0]
+    counts = counted.to_numpy(dtype=float)[:, 0]
 
     # Buckets are cut on the RANK, not on the value: a fat-tailed return
     # distribution would put almost every name in one value-bucket, which is
     # exactly the case a ranker is supposed to be robust to.
-    levels = np.minimum(counts.to_numpy(dtype=float), float(n_grades))
+    levels = np.minimum(counts, float(n_grades))
     with np.errstate(invalid="ignore", divide="ignore"):
-        scaled = (
-            (ranks.to_numpy(dtype=float) - 1.0) * levels / counts.to_numpy(dtype=float)
-        )
-    grades = np.floor(np.nan_to_num(scaled, nan=0.0)).astype(np.int32)
+        scaled = (ranks - 1.0) * levels / counts
+    scaled[pd.isna(dates) | np.isnan(scaled)] = 0.0
+    grades = np.floor(scaled).astype(np.int32)
     return np.clip(grades, 0, n_grades - 1)
 
 
@@ -158,47 +164,79 @@ def _ndcg_by_k(
     date_values = np.asarray(dates)
     score = np.asarray(scores, dtype=float)
     grade = np.asarray(grades, dtype=float)
+    if (
+        score.ndim != 1
+        or grade.shape != score.shape
+        or date_values.shape != score.shape
+    ):
+        raise ValidationError(
+            "ndcg_at_k: scores, grades and dates must be 1-D and the same length."
+        )
     keep = ~(pd.isna(date_values) | np.isnan(score) | np.isnan(grade))
     if not keep.any():
         return nan
-    codes = pd.factorize(date_values[keep], sort=False)[0]
-    score, grade = score[keep], grade[keep]
-    # Rows grouped by date, dates in order of their first usable row, rows
-    # in their own order inside each date.
-    order = np.argsort(codes, kind="stable")
-    codes, score, grade = codes[order], score[order], grade[order]
-    bounds = np.flatnonzero(np.r_[True, codes[1:] != codes[:-1], True])
+    if not keep.all():
+        date_values, score, grade = date_values[keep], score[keep], grade[keep]
+    codes = pd.factorize(date_values, sort=False)[0]
+    order, bounds = grouped_order(codes)
+    if order is not None:
+        score, grade = score[order], grade[order]
 
-    # An arbitrarily deep cutoff means the entire cross-section. It
-    # must not allocate a discount vector larger than the largest query.
-    deepest = min(max(ks), int(np.max(np.diff(bounds))))
+    # Dates of one width share a sort and a reduction along contiguous
+    # rows. Write into first-seen date order before the final mean, so
+    # ragged panels retain the same floating-point summation order.
+    sizes = np.diff(bounds)
+    deepest = min(max(ks), int(sizes.max()))
     discount = 1.0 / np.log2(np.arange(2, deepest + 2))
-    values: Dict[int, List[float]] = {k: [] for k in ks}
-    for start, stop in zip(bounds[:-1], bounds[1:]):
-        size = stop - start
+    values = {k: np.empty(sizes.size) for k in ks}
+    used = {k: np.zeros(sizes.size, dtype=bool) for k in values}
+    for group in grouped_rows(sizes):
+        size = int(sizes[group[0]])
         if size < 2:
             continue
-        s = score[start:stop]
-        g = grade[start:stop]
         depth = min(deepest, size)
-        if depth < size:
-            # The `depth` best scores, with the names tied at the cut
-            # taken first-row-first.
-            cut = s[np.argpartition(-s, depth - 1)[depth - 1]]
-            above = np.flatnonzero(s > cut)
-            top = np.r_[above, np.flatnonzero(s == cut)[: depth - above.size]]
-        else:
-            top = np.arange(size)
-        top = top[np.lexsort((top, -s[top]))]
-        gain = np.power(2.0, g[top]) - 1.0
-        ideal_gain = np.power(2.0, np.sort(g)[::-1][:depth]) - 1.0
-        for k in ks:
-            width = min(k, depth)
-            ideal = float(np.sum(ideal_gain[:width] * discount[:width]))
-            if ideal <= 0:
-                continue
-            values[k].append(float(np.sum(gain[:width] * discount[:width])) / ideal)
-    return {k: float(np.mean(v)) if v else float("nan") for k, v in values.items()}
+        # Bound scratch even for a single nearly-balanced panel. Never
+        # allocate the rectangular product of all dates and the widest one.
+        chunk = max(1, 262144 // size)
+        offset = np.arange(size)
+        for start in range(0, group.size, chunk):
+            rows = group[start : start + chunk]
+            indices = bounds[rows, None] + offset
+            s = score[indices]
+            g = grade[indices]
+            if size > 256 and depth * 4 < size:
+                # Pick the leading names in linear time for wide queries.
+                # Equal scores across the cut need the full stable ordering
+                # on that row, including ties at the first position.
+                partial = np.argpartition(-s, depth, axis=1)[:, : depth + 1]
+                leaders = np.sort(partial[:, :depth], axis=1)
+                best = np.take_along_axis(s, leaders, axis=1)
+                top = np.take_along_axis(
+                    leaders, np.argsort(-best, axis=1, kind="stable"), axis=1
+                )
+                cut = np.take_along_axis(s, partial[:, depth:], axis=1)[:, 0]
+                tied = best.min(axis=1) == cut
+                if tied.any():
+                    top[tied] = np.argsort(-s[tied], axis=1, kind="stable")[:, :depth]
+                ideal = np.partition(g, size - depth, axis=1)[:, -depth:]
+            else:
+                top = np.argsort(-s, axis=1, kind="stable")[:, :depth]
+                ideal = g
+            gain = np.power(2.0, np.take_along_axis(g, top, axis=1)) - 1.0
+            ideal_gain = np.power(2.0, np.sort(ideal, axis=1)[:, ::-1][:, :depth]) - 1.0
+            for k, result in values.items():
+                width = min(k, depth)
+                denom = np.sum(ideal_gain[:, :width] * discount[:width], axis=1)
+                valid = denom > 0
+                numer = np.sum(gain[:, :width] * discount[:width], axis=1)
+                used[k][rows] = valid
+                result[rows[valid]] = numer[valid] / denom[valid]
+    # Preserve NaN from an overflowing gain. Only zero-ideal queries and
+    # singleton dates are absent from the mean.
+    return {
+        k: float(v[used[k]].mean()) if used[k].any() else float("nan")
+        for k, v in values.items()
+    }
 
 
 def ranking_metrics(

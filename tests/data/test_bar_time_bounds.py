@@ -128,3 +128,14 @@ def test_fractional_token_never_opens_a_path_component(suffix, tmp_path, monkeyp
     monkeypatch.setenv("SQT_CACHE_DIR", str(tmp_path))
     with pytest.raises(ValidationError):
         cache._parquet_path("AAA", "2026-12-31T000000" + suffix, "2026-12-31", "1s")
+
+
+@pytest.mark.parametrize("interval", ["1d", "1m", "1s"])
+@pytest.mark.parametrize("invalid", ["2025-02-29", "2026-04-31", "2026-13-12"])
+def test_cache_key_rejects_impossible_dates_at_every_resolution(interval, invalid):
+    with pytest.raises(ValidationError, match="not a calendar date"):
+        cache._norm_cache_bound(invalid, interval)
+
+
+def test_intraday_bare_bound_still_allows_trimmed_leap_date():
+    assert cache._norm_cache_bound(" 2024-02-29 ", "1m") == "2024-02-29"

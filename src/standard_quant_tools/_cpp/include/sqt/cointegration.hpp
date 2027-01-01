@@ -161,6 +161,24 @@ void batch_engle_granger(
     bool          use_aic,
     double*       out);
 
+// A rejected request returns empty arrays. Both vector and external
+// buffer callers use this sizing rule before allocating any output.
+inline std::size_t kalman_output_size(std::size_t n, double delta,
+                                      double observation_noise) noexcept {
+    return delta > 0.0 && delta < 1.0 && observation_noise > 0.0 ? n : 0;
+}
+
+// Supply a separate, writable array of kalman_output_size doubles for
+// each field. A zero-length request does not touch any buffers.
+void kalman_filter_1state_into(
+    const double* y, const double* x, std::size_t n,
+    double delta, double observation_noise,
+    double* beta, double* gain, double* innovation);
+void kalman_filter_2state_into(
+    const double* y, const double* x, std::size_t n,
+    double delta, double observation_noise,
+    double* alpha, double* beta, double* gain, double* innovation);
+
 /**
  * 1-state (slope-only) Kalman filter for a time-varying hedge ratio.
  *

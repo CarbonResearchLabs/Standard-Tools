@@ -97,8 +97,11 @@ def _summarize(payload: Dict[str, Any], limit: int) -> Tuple[Dict[str, Any], Lis
     kept: Dict[str, Any] = {}
     omitted: List[str] = []
     for key, value in payload.items():
+        if not isinstance(value, (list, dict)):
+            kept[key] = value
+            continue
         encoded = len(json.dumps(value, default=str))
-        if isinstance(value, (list, dict)) and encoded > limit // 4:
+        if encoded > limit // 4:
             size = len(value)
             omitted.append(
                 f"{key} ({'rows' if isinstance(value, list) else 'keys'}={size}, "
@@ -120,8 +123,10 @@ def store_result(
     is persisted and a summary is returned alongside the URI that serves the
     original.
     """
+    if limit <= 0:
+        return payload, None
     encoded = json.dumps(payload, default=str)
-    if limit <= 0 or len(encoded) <= limit:
+    if len(encoded) <= limit:
         return payload, None
 
     digest = hashlib.sha256(f"{tool_name}:{encoded}".encode("utf-8")).hexdigest()[:32]

@@ -8,7 +8,6 @@ tool surface.
 """
 
 import math
-import os
 from collections import Counter
 from typing import Annotated, ClassVar, Dict, List, Literal, Optional, Union
 
@@ -24,6 +23,7 @@ from pydantic import (
     model_validator,
 )
 
+from standard_quant_tools._cpu import available_cpus
 from standard_quant_tools.backtest.financing import FinancingSpecInput
 
 from .features.base import reserved_panel_column
@@ -1757,11 +1757,7 @@ def auto_parallelism() -> int:
     requested = env_int(NUM_THREADS_ENV, 0, minimum=0)
     if requested:
         return int(min(requested, MAX_PARALLELISM_CEILING))
-    try:
-        available = len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
-    except (AttributeError, OSError):
-        available = os.cpu_count() or 1
-    return int(max(1, min(available, MAX_PARALLELISM_CEILING)))
+    return min(available_cpus(), MAX_PARALLELISM_CEILING)
 
 
 class ComputeBudgetSpec(BaseModel):

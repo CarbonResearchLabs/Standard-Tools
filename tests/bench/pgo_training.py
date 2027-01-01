@@ -2,8 +2,8 @@
 
 Step 2 of the PGO workflow in Documentation/30_build_guide.md: run this
 against the instrumented extension (SQT_PGO_GENERATE=ON) and the process
-writes its branch and call counts beside the extension when it exits; the
-SQT_PGO_USE configure folds them into the profile.
+writes branch and call counts on exit. LLVM keeps them in the build tree.
+The SQT_PGO_USE configure merges the counts into the training profile.
 
 It calls the raw bindings of every kernel family -- indicators, single and
 batched backtests, the signal state machines, the portfolio bar loop,
@@ -28,13 +28,7 @@ the fallback trains nothing.
 import os
 import sys
 
-os.environ.setdefault("SQT_NUM_THREADS", "1")
-
-import numpy as np  # noqa: E402
-
-import standard_quant_tools  # noqa: E402
-
-ROUNDS = int(os.environ.get("PGO_ROUNDS", "5"))
+import numpy as np
 
 
 def prices(rng, n, vol=0.01):
@@ -299,7 +293,68 @@ def lattice_regimes_and_order_events(c, rng):
     c.order_lifetimes(orders, n, actions, snapshot, stamps)
 
 
+def factors_and_paths(c, rng):
+    """Include the newer panel, resampling, surface and path kernels."""
+    c.isa_path()
+    r = rng.normal(0.0002, 0.012, (520, 18))
+    market = r.mean(axis=1)
+    close = 100.0 * np.cumprod(1 + r, axis=0)
+    volume = rng.uniform(0.0, 1e5, size=r.shape)
+    r[::53, 2] = np.nan
+    c.rolling_equity_liquidity(close, volume, 21)
+    c.rolling_high_52w_proximity(r, 252, 202)
+    c.rolling_low_volatility(r, 63, 51, np.sqrt(252.0))
+    c.rolling_low_beta(r, market, 252, 202)
+    c.rolling_residual_momentum(r, market, 252, 126, 202, 101)
+    c.garch11_neg_loglik_grad_hess(market**2, 1e-6, 0.05, 0.9)
+    blocks = rng.normal(0.0, 0.02, (256, 32))
+    starts = rng.integers(0, 256, size=(512, 32), dtype=np.int64)
+    c.reality_check_draws(blocks, blocks, starts, 31, 8, 256, 1.0, False)
+
+    days = np.arange(1.0, 25.0) * 15
+    offsets = np.arange(len(days) + 1, dtype=np.int64) * 51
+    strikes = np.tile(np.linspace(-0.2, 0.2, 51), len(days))
+    variance = rng.uniform(0.001, 0.2, size=len(strikes))
+    c.option_surface_grid(
+        strikes,
+        variance,
+        offsets,
+        days,
+        np.arange(1.0, 365.0),
+        np.linspace(-0.25, 0.25, 101),
+    )
+    shocks = rng.standard_normal((4099, 90))
+    scale = np.full(90, 0.2 / np.sqrt(90.0))
+    drift = np.arange(1, 91) * (-0.02 / 90.0)
+    for averages in (True, False):
+        c.option_path_pairs(shocks, drift, scale, averages)
+
+
+def run_round(c, rng):
+    """Exercise every computational binding against deterministic fixtures."""
+    for family in (
+        indicators,
+        backtests,
+        state_machines,
+        portfolio,
+        regression_and_series,
+        panel_stats,
+        options,
+        # Last, so every family above draws the inputs it always has.
+        correlation,
+        lattice_regimes_and_order_events,
+        factors_and_paths,
+    ):
+        family(c, rng)
+
+
 def main():
+    os.environ.setdefault("SQT_NUM_THREADS", "1")
+    import standard_quant_tools
+
+    rounds = int(os.environ.get("PGO_ROUNDS", "5"))
+    if rounds < 1:
+        sys.exit("PGO_ROUNDS must be positive")
     status = standard_quant_tools.native_build_status()
     if not status.used:
         sys.exit(f"the extension is not in use ({status.verdict}): nothing to train")
@@ -310,22 +365,9 @@ def main():
         sys.exit(
             f"this extension is not instrumented (pgo={pgo!r}); build with SQT_PGO_GENERATE=ON"
         )
-    for round_ in range(ROUNDS):
-        rng = np.random.default_rng(1_000 + round_)
-        for family in (
-            indicators,
-            backtests,
-            state_machines,
-            portfolio,
-            regression_and_series,
-            panel_stats,
-            options,
-            # Last, so every family above draws the inputs it always has.
-            correlation,
-            lattice_regimes_and_order_events,
-        ):
-            family(c, rng)
-        print(f"round {round_ + 1}/{ROUNDS} done", flush=True)
+    for round_ in range(rounds):
+        run_round(c, np.random.default_rng(1_000 + round_))
+        print(f"round {round_ + 1}/{rounds} done", flush=True)
 
 
 if __name__ == "__main__":

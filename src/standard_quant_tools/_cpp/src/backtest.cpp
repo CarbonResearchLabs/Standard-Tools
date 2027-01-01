@@ -720,25 +720,19 @@ namespace {
 
     template <bool kCurve = false>
     BacktestResult summary_of(const SummaryInputs& in, const double* signals,
-                              double* returns = nullptr)
+                              double* returns = nullptr, double* curve = nullptr)
     {
         if (in.n == 0) return empty_summary(in.initial_capital);
         return dispatch_fill(in.intraday != nullptr, in.fin.on,
                              [&](auto two_leg, auto financed) {
             constexpr bool kTwoLeg   = decltype(two_leg)::value;
             constexpr bool kFinanced = decltype(financed)::value;
-            std::vector<double> curve;
-            if constexpr (kCurve) {
-                curve.resize(in.n);
-                curve[0] = in.initial_capital;
-            }
+            if constexpr (kCurve) curve[0] = in.initial_capital;
             const SummaryPass1 p1 = summary_pass1<kTwoLeg, kFinanced, kCurve>(
-                in, signals, curve.data(), returns);
+                in, signals, curve, returns);
             const Dispersion disp = summary_pass2<kTwoLeg, kFinanced, kCurve>(
                 in, signals, p1.sum_r / static_cast<double>(in.n));
-            auto result = summary_result(in, p1, disp);
-            if constexpr (kCurve) result.equity_curve.swap(curve);
-            return result;
+            return summary_result(in, p1, disp);
         });
     }
 
@@ -779,7 +773,8 @@ static BacktestResult single_strategy(
     double periods_per_year,
     const double* ref_prices,
     double risk_free_rate,
-    const StrategyFinancing& financing)
+    const StrategyFinancing& financing,
+    double* curve = nullptr)
 {
     if (n == 0) return empty_summary(initial_capital);
     const PerBarFinancing fin =
@@ -788,7 +783,38 @@ static BacktestResult single_strategy(
     const SummaryInputs in{terms.first, terms.intraday, terms.excess, n,
                            initial_capital, commission_pct + slippage_pct,
                            periods_per_year, fin};
-    return summary_of<kCurve>(in, signals, kCurve ? terms.first : nullptr);
+    if constexpr (kCurve) {
+        // For C++ callers, allocate only after BarTerms validates the workspace.
+        std::vector<double> owned;
+        if (!curve) {
+            owned.resize(n);
+            curve = owned.data();
+        }
+        auto result = summary_of<true>(in, signals, terms.first, curve);
+        result.equity_curve.swap(owned);
+        return result;
+    } else {
+        return summary_of(in, signals);
+    }
+}
+
+BacktestResult run_strategy_into(
+    const double* prices,
+    const double* signals,
+    std::size_t   n,
+    double initial_capital,
+    double commission_pct,
+    double slippage_pct,
+    double periods_per_year,
+    const double* ref_prices,
+    double risk_free_rate,
+    const StrategyFinancing& financing,
+    double* equity)
+{
+    if (n && !equity)
+        throw std::invalid_argument("run_strategy_into: missing equity buffer");
+    return single_strategy<true>(prices, signals, n, initial_capital, commission_pct,
+        slippage_pct, periods_per_year, ref_prices, risk_free_rate, financing, equity);
 }
 
 BacktestResult run_strategy(
@@ -1399,8 +1425,7 @@ std::vector<BacktestResult> batch_backtest_crossover(
     const sqt::omp_policy::parallel_call omp_call(num_pairs, 2 * n, sqt::omp_policy::cost::batch_backtest_crossover);
 #pragma omp parallel reduction(||: region_error) \
     if(omp_call.parallel()) \
-    num_threads(sqt::omp_policy::max_threads() > 0 \
-                ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+    num_threads(omp_call.threads())
     {
         std::vector<double> signals;
         try {
@@ -1481,8 +1506,7 @@ std::vector<BacktestResult> batch_run_strategy(
     const sqt::omp_policy::parallel_call omp_call(num_pairs, 2 * n, sqt::omp_policy::cost::batch_run_strategy);
     #pragma omp parallel for schedule(guided) \
         if(omp_call.parallel()) \
-        num_threads(sqt::omp_policy::max_threads() > 0 \
-                    ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        num_threads(omp_call.threads())
 #endif
     for (long long p = 0; p < num_pairs_ll; ++p) {
         const std::size_t ta = 2 * static_cast<std::size_t>(p);

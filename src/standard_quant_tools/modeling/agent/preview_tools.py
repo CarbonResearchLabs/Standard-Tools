@@ -532,6 +532,7 @@ def _step_previews(
             current, entry.get("state") or {}, train_ctx
         )
         after = list(current.columns)
+        previous, remaining = set(before), set(after)
         previews.append(
             StepPreview(
                 type=step_type,
@@ -540,10 +541,10 @@ def _step_previews(
                 column_wise=definition.column_wise,
                 n_columns_in=len(before),
                 n_columns_out=len(after),
-                columns_added=[str(c) for c in after if c not in set(before)][
+                columns_added=[str(c) for c in after if c not in previous][
                     :_MAX_NAMES_PER_STEP
                 ],
-                columns_removed=[str(c) for c in before if c not in set(after)][
+                columns_removed=[str(c) for c in before if c not in remaining][
                     :_MAX_NAMES_PER_STEP
                 ],
             )

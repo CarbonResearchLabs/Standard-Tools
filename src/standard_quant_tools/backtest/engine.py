@@ -1,5 +1,5 @@
 import logging
-import os
+import sys
 import time
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 import numpy as np
 import pandas as pd
 
+from standard_quant_tools._cpu import available_cpus
 from standard_quant_tools.backtest.financing import (
     FinancingSpec,
     as_financing_spec,
@@ -1864,7 +1865,8 @@ def backtest_grid(
                         `attrs["n_unrankable"]`.
         ascending:      Sort direction (default: False = best first).
         n_workers:      Worker processes for the PYTHON grid loop, defaulting
-                        to os.cpu_count(); pass 1 to run sequentially.
+                        to the CPUs available to this process, bounded by
+                        the number of jobs. Pass 1 to run sequentially.
                         HAS NO EFFECT ON A NORMAL INSTALL. The C++ batch path
                         below runs the whole sweep in one call with no
                         subprocessing, and `_sqt_core` is built by
@@ -2331,11 +2333,22 @@ def backtest_grid(
             }
             for combo in combos
         ]
-        workers = n_workers if n_workers is not None else (os.cpu_count() or 4)
-        if not builtin:
+        if not builtin or len(jobs) <= 1:
             # A spawned worker imports the original registry. Only the
             # current process knows about run-time strategy replacements.
             workers = 1
+        elif n_workers is not None:
+            workers = n_workers
+        else:
+            workers = min(len(jobs), available_cpus())
+            if sys.platform == "win32":
+                # Supplying a count bypasses ProcessPoolExecutor's default
+                # Windows cap on the number of wait handles it can manage.
+                from concurrent.futures import process
+
+                workers = min(
+                    workers, getattr(process, "_MAX_WINDOWS_WORKERS", workers)
+                )
         logger.debug(
             "[backtest_grid] strategy=%s  combos=%d  workers=%d  path=Python  sort_by=%s",
             strategy_label,
@@ -2344,7 +2357,7 @@ def backtest_grid(
             sort_by,
         )
 
-        if workers == 1 or len(jobs) == 1:
+        if workers == 1:
             results = [_run_grid_job(job) for job in jobs]
         else:
             with ProcessPoolExecutor(max_workers=workers) as pool:

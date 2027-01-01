@@ -1097,11 +1097,12 @@ def compare_feature_sets(
                 "to mean much; widen holdout_fraction or the panel."
             )
 
+    left_set, right_set = set(left), set(right)
     per_feature = [
         {
             "feature": feature,
-            "in_left": feature in set(left),
-            "in_right": feature in set(right),
+            "in_left": feature in left_set,
+            "in_right": feature in right_set,
             "abs_rank_ic": _abs_rank_ic(predictive, feature),
         }
         for feature in everything
@@ -1111,9 +1112,9 @@ def compare_feature_sets(
     return {
         "left": left_summary,
         "right": right_summary,
-        "only_in_left": sorted(set(left) - set(right)),
-        "only_in_right": sorted(set(right) - set(left)),
-        "shared": sorted(set(left) & set(right)),
+        "only_in_left": sorted(left_set - right_set),
+        "only_in_right": sorted(right_set - left_set),
+        "shared": sorted(left_set & right_set),
         "features": per_feature,
         "delta": {
             "n_features": right_summary["n_features"] - left_summary["n_features"],

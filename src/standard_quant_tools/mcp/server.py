@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import sys
+from functools import cached_property
 from typing import Any, Dict, List, Optional, Sequence, Set
 
 try:
@@ -69,9 +70,11 @@ from standard_quant_tools.mcp import progress as _progress
 from standard_quant_tools.mcp import prompts as _prompts
 from standard_quant_tools.mcp import resources as _resources
 from standard_quant_tools.mcp.catalog import (
+    RUNTIME_CATEGORY_MAP,
     SCHEMA_FETCH_TOOL,
     ToolEntry,
     build_catalog,
+    catalog_entry,
     category_costs,
     dispatch_for,
     plan_detail,
@@ -158,18 +161,18 @@ class StandardToolsServer:
 
     def __init__(self, config: ServerConfig) -> None:
         self.config = config
-        catalog = build_catalog()
-        # Runtime first, then category. The order does not change the result
-        # -- a category is owned by exactly one runtime -- but it makes the
-        # scoping read the way it is documented: the runtime is the boundary,
-        # the category narrows within it.
-        selected = [
-            e
-            for e in select(catalog, config.categories)
-            if e.runtime in set(config.runtimes)
-        ]
-        if not config.enable_long_running:
-            selected = [e for e in selected if e.name not in LONG_RUNNING]
+        # Compute the intersection before Pydantic generates a schema.
+        # select() still validates the original category list.
+        owned = {
+            category
+            for runtime in config.runtimes
+            for category in RUNTIME_CATEGORY_MAP.get(runtime, ())
+        }
+        catalog = build_catalog(
+            categories=owned.intersection(config.categories),
+            exclude=() if config.enable_long_running else LONG_RUNNING,
+        )
+        selected = select(catalog, config.categories)
 
         self.thinned: Set[str] = plan_detail(
             selected,
@@ -185,7 +188,7 @@ class StandardToolsServer:
             # every scoped deployment to remember `+meta`, the server adds
             # it and says so at startup. Scope is still real: this is the
             # one tool whose absence would make the listing itself a lie.
-            fetch = catalog.get(SCHEMA_FETCH_TOOL)
+            fetch = catalog_entry(SCHEMA_FETCH_TOOL)
             if fetch is not None:
                 selected = sorted(selected + [fetch], key=lambda e: e.name)
 
@@ -194,7 +197,11 @@ class StandardToolsServer:
             _to_mcp_tool(e, config.include_output_schemas, thin=e.name in self.thinned)
             for e in selected
         ]
-        self.catalog = catalog
+
+    @cached_property
+    def catalog(self) -> Dict[str, ToolEntry]:
+        """Expose all entries on demand, preserving selected entry identity."""
+        return build_catalog(_reuse=self.entries)
 
     def context_bytes(self) -> int:
         return sum(
@@ -223,7 +230,7 @@ class StandardToolsServer:
         help. This mirrors `Runtime.dispatch`'s refusal, which names the
         owner for the same reason.
         """
-        known = self.catalog.get(name)
+        known = catalog_entry(name)
         if known is None:
             return (
                 f"unknown tool {name!r}. No tool by that name exists in this "
@@ -251,7 +258,7 @@ class StandardToolsServer:
                 f"`--runtime {known.runtime}` to serve it -- widening scope "
                 "is a decision, not a fallback."
             )
-        if name in LONG_RUNNING:
+        if name in LONG_RUNNING and not self.config.enable_long_running:
             return (
                 f"{name!r} is served by this runtime but is hidden because it "
                 "can run for minutes. Restart with --enable-long-running to "

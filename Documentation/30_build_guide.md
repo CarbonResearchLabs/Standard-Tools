@@ -1212,12 +1212,10 @@ where it has to be. Like every build tree, this one writes
 `src/standard_quant_tools/_sqt_core.*.pyd`, replacing the cl build: to go
 back, configure a fresh tree with `-DCMAKE_CXX_COMPILER=cl.exe` and build
 it. When returning to a previously used tree, a newer output from another
-compiler can cause Ninja to skip relinking. Use `--fresh` in that case. It is not for wheels or for a binary that
-leaves the machine — `libomp.dll` is not in any Microsoft redistributable,
-and vendoring it would carry LLVM's licence notice — and
-`SQT_PGO_GENERATE`/`SQT_PGO_USE` are refused under it (lld-link does not take
-cl's `/GENPROFILE` workflow); `SQT_OPENMP_LLVM` is cl's and is ignored with a
-warning, since clang-cl always links LLVM's runtime. Loading
+compiler can cause Ninja to skip relinking. Use `--fresh` in that case. The
+development preset assumes a local installation. Distributing libomp.dll
+also requires its license notice. `SQT_OPENMP_LLVM` selects a runtime for
+cl.exe only. clang-cl links LLVM's runtime directly. Loading
 the extension directly by file path, rather than through the package, needs
 a backslash path: Windows searches the extension's own directory for
 `libomp.dll` only then.
@@ -1250,6 +1248,43 @@ PGO tree normally uses the same interpreter, so it does collide.) Use a
 separate build directory for PGO experiments (`build-pgo` below) and restore
 your normal extension afterwards as step 4 says — rebuilding the normal
 tree on its own does not.
+
+#### LLVM training on Windows
+
+Use a Visual Studio x64 developer PowerShell with the LLVM tools from
+the [Windows preset](#windows-development-with-openmp-51), including
+`llvm-profdata` and the x64 compiler-rt profile library. This uses
+the same build directory through both phases. Keep Python pointed at
+this checkout so the training process loads the instrumented extension.
+
+```powershell
+$python = (Get-Command python.exe).Source
+$env:PYTHONPATH = (Resolve-Path src).Path
+cmake --preset windows-openmp --fresh "-DPython3_EXECUTABLE=$python" -DSQT_PGO_GENERATE=ON -DSQT_PGO_USE=OFF
+cmake --build --preset windows-openmp --parallel
+& $python tests/bench/pgo_training.py
+cmake --preset windows-openmp -DSQT_PGO_GENERATE=OFF -DSQT_PGO_USE=ON
+cmake --build --preset windows-openmp --parallel
+ctest --preset windows-openmp
+& $python -c "from standard_quant_tools import _sqt_core as c; assert c.__build_info__['pgo'] == 'use'"
+```
+
+Stop on a failed command. The harness exercises all 56 public bindings,
+including the instruction set query. It defaults to five rounds. Add
+representative local workloads before the use phase if needed. LLVM
+writes raw counts under the build tree, keyed by native source content,
+compiler, Python ABI and build options. Configure merges them with
+`llvm-profdata` and rejects missing or empty counts. Rebuilding after
+training uses the profile digest to invalidate objects. Retrain after
+changing native sources or switching interpreters. Compare the resulting
+binary with a normal Release build on your own workload.
+
+To restore the ordinary build in this tree run
+`cmake --preset windows-openmp -DSQT_PGO_GENERATE=OFF -DSQT_PGO_USE=OFF`
+and `cmake --build --preset windows-openmp`. Check that the reported PGO
+mode has returned to `off`.
+
+#### MSVC training
 
 The workflow below is the MSVC one, run end to end on this project. On
 Windows, configure from a Visual Studio developer prompt (`vcvars64.bat`),
@@ -1320,22 +1355,18 @@ counts of every function whose code changed no longer apply to it, and the
 source digest changes, so the previous PGO extension is refused at import
 until it is rebuilt — retrain after every change you want optimized.
 
-GCC and Clang use `-fprofile-generate`/`-fprofile-use`; that path is wired
-but was not exercised in the measurement above. GCC writes `.gcda` files
-beside each object in the build tree and reads them back from the same tree
-at step 3. Clang writes `.profraw` files into the working directory of the
-process that ran the training, and they must be merged with
-`llvm-profdata merge -o default.profdata` into the directory the compiler
-runs in at step 3 — `-fprofile-use` without a path reads
-`default.profdata` from there.
+GCC uses `-fprofile-generate` and `-fprofile-use` with per-object
+`.gcda` files in the same tree. Missing profile warnings fail the use
+build. Clang uses the LLVM training and merge workflow above with a
+single-configuration Release generator. The Windows validation covered
+clang-cl. The timings above apply to MSVC.
 
-### Why the MSVC build uses OpenMP 2.0
+### OpenMP compatibility with MSVC
 
-The compiler sets the OpenMP version, not this project, and on Windows that
-is a ceiling nothing here can lift. MSVC's `/openmp` has implemented OpenMP
-2.0 (March 2002) since Visual Studio 2005 and has not been advanced: there is
-no MSVC mode for 4.5, 5.x or 6.0. Its two other modes are partial, and they
-are a trade rather than an upgrade:
+The Windows development preset requires Clang and OpenMP 5.1 or later.
+Use cl.exe for MSVC compatibility testing or when standalone LLVM is
+unavailable. The following results apply to the MSVC 19.44 installation
+used for the compatibility tests.
 
 - **`/openmp:llvm`** swaps the runtime (LLVM's `libomp140` for `vcomp140`;
   this build's `SQT_OPENMP_LLVM` option, above) and admits tasking and
@@ -1360,20 +1391,11 @@ No mode reaches 4.5, and none combines `simd` with tasking. Plain `/openmp`
 is not strictly 2.0 either — `collapse` is a 3.0 feature and compiles under
 all three — so the version number is a floor, not a description.
 
-**Why no action is needed.** The code uses one directive past what `/openmp`
-compiles: the `omp simd reduction` on the scalar fallback of `rolling_beta`'s
-window reduction in `rolling_regression.cpp`, scoped to compilers whose
-OpenMP accepts it: GCC, Clang and clang-cl (the guard tests `__clang__` as
-well as `_MSC_VER`, because clang-cl defines both).
-On x86 that loop only runs on a CPU without AVX2 and FMA; every other CPU
-takes the hand-written AVX2 intrinsics instead, so on AVX2 hardware the
-ceiling costs nothing. GCC and Clang builds compile the same pragmas against
-their own, much newer OpenMP, and there the hint is live. (That part is from
-those compilers' documentation; only the MSVC table above was measured
-here.) One consequence is worth knowing: a reduction the pragma lets the
-compiler reorder rounds differently from one it does not, which is one of
-the reasons the audit trail promises twelve significant digits, not bits,
-across builds — see
+The MSVC compatibility build skips the `omp simd reduction` hint on
+the scalar fallback for rolling beta. Clang and GCC can compile that
+directive. On CPUs with AVX2 and FMA, runtime dispatch selects the
+specialized implementation. Results can round differently when a
+compiler reorders a reduction. See
 [the reproducibility contract](10_auditability.md#the-reproducibility-contract).
 
 ---

@@ -138,9 +138,10 @@ def brinson_fachler(
     wanted = list(periods)
     if not wanted:
         raise ValidationError(f"{_WHO}: no periods to attribute.")
+    expected = set(wanted)
     for field, mapping in maps.items():
         missing = [p for p in wanted if p not in mapping]
-        extra = [p for p in mapping if p not in set(wanted)]
+        extra = [p for p in mapping if p not in expected]
         if missing or extra:
             raise ValidationError(
                 f"{_WHO}: {field} must cover exactly the same periods as the "

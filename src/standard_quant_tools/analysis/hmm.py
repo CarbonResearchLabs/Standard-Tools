@@ -29,8 +29,8 @@ from __future__ import annotations
 from typing import Any, Dict, Tuple
 
 import numpy as np
-from numba import njit
 
+from standard_quant_tools._jit import njit
 from standard_quant_tools.error import ValidationError
 
 #: Observations a fit needs: below this the transition matrix is estimated

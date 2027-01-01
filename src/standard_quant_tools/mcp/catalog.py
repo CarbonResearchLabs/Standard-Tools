@@ -50,30 +50,20 @@ from typing import (
     Tuple,
 )
 
+from standard_quant_tools.agent._tool_definitions import ToolDefinition, model_schema
 from standard_quant_tools.agent.router import TOOL_CATEGORY
 from standard_quant_tools.agent.runtimes import RUNTIME_CATEGORIES
 from standard_quant_tools.agent.runtimes import resolve as resolve_runtime
-from standard_quant_tools.agent.tools import get_agent_tools
 from standard_quant_tools.mcp.schemas import (
     dereference,
     property_names,
     schema_bytes,
 )
-from standard_quant_tools.modeling.agent import (
-    MODELING_TOOL_DISPATCH,
-    get_modeling_tools,
-    modeling_dispatch,
-)
-from standard_quant_tools.modeling.agent.feature_tools import (
-    FEATURE_TOOL_DISPATCH,
-    get_feature_tools,
-)
+from standard_quant_tools.modeling.agent import modeling_dispatch
 
 #: Retained under their original names because `ToolEntry.registry` is a
-#: public field and the MCP tests, the server and downstream callers all
-#: read it. ANALYSIS_REGISTRY is no longer a single dispatch table -- it is
-#: the four non-modeling runtimes -- so it survives only as the answer to
-#: "is this tool from the modeling side or the rest of the library".
+#: public field. Analysis spans several runtimes that share the same
+#: registry. Modeling and feature lab have separate registries.
 ANALYSIS_REGISTRY = "analysis"
 MODELING_REGISTRY = "modeling"
 
@@ -89,8 +79,7 @@ _CATEGORY_RUNTIME = {
 #: pipeline -- so it is a single category whose name matches its registry.
 MODELING_CATEGORY = "modeling"
 
-#: Same for feature_lab: nine tools that all ask questions about the
-#: features of one dataset, with no useful sub-grouping among them.
+#: Feature lab also has one category for all tools working on a dataset.
 FEATURE_LAB_REGISTRY = "feature_lab"
 FEATURE_LAB_CATEGORY = "feature_lab"
 
@@ -218,7 +207,7 @@ def _output_schema(fn: Callable[..., Any]) -> Optional[Dict[str, Any]]:
     dump = getattr(annotation, "model_json_schema", None)
     if dump is None:
         return None
-    return dereference(dump())
+    return dereference(model_schema(annotation))
 
 
 def _reads_market_data(input_schema: Dict[str, Any]) -> bool:
@@ -274,125 +263,88 @@ def _writes_artifact(input_schema: Dict[str, Any], result_fields: Set[str]) -> b
     return takes_address and any(_is_reference_field(f) for f in result_fields)
 
 
-def _entries_for_registry(
-    schemas: Sequence[Dict[str, Any]],
-    dispatch_table: Dict[str, Any],
-    registry: str,
-    category_of: Callable[[str], str],
-) -> Iterable[ToolEntry]:
-    for tool in schemas:
-        fn_schema = tool["function"]
-        name = fn_schema["name"]
-        entry = dispatch_table[name]
-        fn = entry[0] if isinstance(entry, tuple) else entry
-        input_schema = dereference(fn_schema["parameters"])
-        result_fields = set()
-        annotation = typing.get_type_hints(fn).get("return")
-        if annotation is not None:
-            result_fields = set(getattr(annotation, "model_fields", {}) or {})
-        category = category_of(name)
-        yield ToolEntry(
-            name=name,
-            category=category,
-            registry=registry,
-            runtime=_CATEGORY_RUNTIME.get(category, registry),
-            description=fn_schema["description"],
-            input_schema=input_schema,
-            reads_market_data=_reads_market_data(input_schema),
-            persists_artifact=_writes_artifact(input_schema, result_fields),
-            fn=fn,
-        )
-
-
-def build_catalog() -> Dict[str, ToolEntry]:
-    """Every tool in both registries, keyed by name."""
+def _registries():
+    """Use the same ordered declarations and dispatch tables as the front ends."""
     from standard_quant_tools.agent import tools as analysis_tools
 
+    yield ANALYSIS_REGISTRY, analysis_tools.TOOL_DEFS, analysis_tools._TOOL_DISPATCH
+    for registry in (MODELING_REGISTRY, FEATURE_LAB_REGISTRY):
+        runtime = resolve_runtime(registry)
+        yield registry, runtime.tool_defs, runtime.dispatch_table
+
+
+def catalog_names() -> List[str]:
+    """Enumerate public names without generating schemas for typo suggestions."""
+    return sorted(
+        name for _, definitions, _ in _registries() for name, _, _ in definitions
+    )
+
+
+def _make_entry(
+    definition: ToolDefinition, fn: Callable[..., Any], registry: str, category: str
+) -> ToolEntry:
+    name, description, model = definition
+    input_schema = dereference(model_schema(model))
+    annotation = typing.get_type_hints(fn).get("return")
+    result_fields = set(getattr(annotation, "model_fields", {}) or {})
+    return ToolEntry(
+        name=name,
+        category=category,
+        registry=registry,
+        runtime=_CATEGORY_RUNTIME.get(category, registry),
+        description=description,
+        input_schema=input_schema,
+        reads_market_data=_reads_market_data(input_schema),
+        persists_artifact=_writes_artifact(input_schema, result_fields),
+        fn=fn,
+    )
+
+
+def build_catalog(
+    *,
+    categories: Optional[Iterable[str]] = None,
+    exclude: Iterable[str] = (),
+    _reuse: Optional[Dict[str, ToolEntry]] = None,
+) -> Dict[str, ToolEntry]:
+    """Build the requested entries, filtering before rendering any schemas."""
+    wanted = set(categories) if categories is not None else None
+    excluded = set(exclude)
     catalog: Dict[str, ToolEntry] = {}
-    for entry in _entries_for_registry(
-        get_agent_tools(),
-        analysis_tools._TOOL_DISPATCH,
-        ANALYSIS_REGISTRY,
-        lambda name: TOOL_CATEGORY[name],
-    ):
-        catalog[entry.name] = entry
-    for entry in _entries_for_registry(
-        get_modeling_tools(),
-        MODELING_TOOL_DISPATCH,
-        MODELING_REGISTRY,
-        lambda _name: MODELING_CATEGORY,
-    ):
-        if entry.name in catalog:  # pragma: no cover - pinned by a test
-            raise RuntimeError(
-                f"tool name {entry.name!r} exists in both registries; the MCP "
-                "server routes by name and cannot disambiguate it"
+    for registry, definitions, dispatch_table in _registries():
+        for definition in definitions:
+            name = definition[0]
+            category = (
+                TOOL_CATEGORY[name] if registry == ANALYSIS_REGISTRY else registry
             )
-        catalog[entry.name] = entry
-    for entry in _entries_for_registry(
-        get_feature_tools(),
-        FEATURE_TOOL_DISPATCH,
-        FEATURE_LAB_REGISTRY,
-        lambda _name: FEATURE_LAB_CATEGORY,
-    ):
-        if entry.name in catalog:  # pragma: no cover - pinned by a test
-            raise RuntimeError(
-                f"tool name {entry.name!r} exists in two registries; the "
-                "MCP server routes by name and cannot disambiguate it"
-            )
-        catalog[entry.name] = entry
+            if name in excluded or (wanted is not None and category not in wanted):
+                continue
+            if name in catalog:
+                raise RuntimeError(
+                    f"duplicate tool name {name!r} in the MCP catalog. "
+                    "The server routes by name and cannot disambiguate it."
+                )
+            if _reuse is not None and name in _reuse:
+                catalog[name] = _reuse[name]
+            else:
+                catalog[name] = _make_entry(
+                    definition, dispatch_table[name][0], registry, category
+                )
     return catalog
 
 
 def catalog_entry(name: str) -> Optional[ToolEntry]:
-    """
-    `build_catalog().get(name)`, building that one tool's entry rather than
-    every tool's.
-
-    `describe_tool` asks for one entry, and building every tool's to read one
-    cost a quarter of a second per call -- the call a thinned listing tells
-    an agent to make before every tool it has not used yet. An analysis
-    tool's schema is generated with its category's alone; the modeling and
-    feature_lab registries are generated as `build_catalog` does, and only
-    when the name is not an analysis tool's.
-    """
-    from standard_quant_tools.agent import tools as analysis_tools
-
-    category = TOOL_CATEGORY.get(name)
-    if category is not None:
-        found = [
-            t for t in get_agent_tools([category]) if t["function"]["name"] == name
-        ]
-        if found:
-            # The last, as the catalog's own dict would keep it.
-            return list(
-                _entries_for_registry(
-                    found[-1:],
-                    analysis_tools._TOOL_DISPATCH,
-                    ANALYSIS_REGISTRY,
-                    lambda tool: TOOL_CATEGORY[tool],
+    """Build just the named schema, including in modeling and feature_lab."""
+    for registry, definitions, dispatch_table in _registries():
+        if name not in dispatch_table:
+            continue
+        for definition in definitions:
+            if definition[0] == name:
+                category = (
+                    TOOL_CATEGORY[name] if registry == ANALYSIS_REGISTRY else registry
                 )
-            )[0]
-    for tools, table, registry, category_name in (
-        (
-            get_modeling_tools,
-            MODELING_TOOL_DISPATCH,
-            MODELING_REGISTRY,
-            MODELING_CATEGORY,
-        ),
-        (
-            get_feature_tools,
-            FEATURE_TOOL_DISPATCH,
-            FEATURE_LAB_REGISTRY,
-            FEATURE_LAB_CATEGORY,
-        ),
-    ):
-        found = [t for t in tools() if t["function"]["name"] == name]
-        if found:
-            return list(
-                _entries_for_registry(
-                    found[-1:], table, registry, lambda _tool: category_name
+                return _make_entry(
+                    definition, dispatch_table[name][0], registry, category
                 )
-            )[0]
     return None
 
 
@@ -559,13 +511,18 @@ def plan_detail(
     if mode == "thin":
         return {e.name for e in thinnable}
 
-    ordered = sorted(thinnable, key=lambda e: -e.cost_bytes(include_output_schemas))
-    total = sum(e.cost_bytes(include_output_schemas) for e in entries)
+    # Measure each schema once. Sorting and thinning previously encoded
+    # the same nested schema as many as three times per listing.
+    costs = {e.name: e.cost_bytes(include_output_schemas) for e in entries}
+    total = sum(costs.values())
+    if total <= budget:
+        return set()
+    ordered = sorted(thinnable, key=lambda e: -costs[e.name])
     thinned: Set[str] = set()
     for entry in ordered:
         if total <= budget:
             break
-        total -= entry.cost_bytes(include_output_schemas) - len(
+        total -= costs[entry.name] - len(
             json.dumps(thin_schema(entry.name), separators=(",", ":"))
         )
         thinned.add(entry.name)
@@ -632,7 +589,8 @@ def runtime_costs(
     where `category_costs` reports the number it pays per filter WITHIN
     that scope.
     """
-    catalog = catalog or build_catalog()
+    if catalog is None:
+        catalog = build_catalog()
     costs: Dict[str, Tuple[int, int]] = {}
     for entry in catalog.values():
         count, size = costs.get(entry.runtime, (0, 0))
@@ -648,7 +606,8 @@ def category_costs(
     include_output_schemas: bool = False,
 ) -> Dict[str, Tuple[int, int]]:
     """category -> (tool count, schema bytes), for the budget report."""
-    catalog = catalog or build_catalog()
+    if catalog is None:
+        catalog = build_catalog()
     costs: Dict[str, Tuple[int, int]] = {}
     for entry in catalog.values():
         count, size = costs.get(entry.category, (0, 0))

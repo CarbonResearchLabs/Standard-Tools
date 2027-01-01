@@ -159,6 +159,21 @@ BacktestResult run_strategy(
     const StrategyFinancing& financing = StrategyFinancing{}
 );
 
+// Buffer-writing version. The caller supplies n independent doubles
+// for equity and receives the metrics with equity_curve left empty.
+BacktestResult run_strategy_into(
+    const double* prices,
+    const double* signals,
+    std::size_t   n,
+    double initial_capital,
+    double commission_pct,
+    double slippage_pct,
+    double periods_per_year,
+    const double* ref_prices,
+    double risk_free_rate,
+    const StrategyFinancing& financing,
+    double* equity);
+
 /**
  * Same algorithm and output as run_strategy(), but computes only the 11
  * scalar metrics with zero equity_curve/strat_ret/trade_rets array

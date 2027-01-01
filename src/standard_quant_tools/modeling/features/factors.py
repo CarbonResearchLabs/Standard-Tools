@@ -70,6 +70,21 @@ def _validate_window_params(window: int, refit_every: int, feature_id: str) -> N
         )
 
 
+def _pca_refits(
+    panel: pd.DataFrame, context: FeatureContext, window: int, refit_every: int
+):
+    """Yield a loading vector and the exact interval for which it is held."""
+    mask = refit_mask(
+        panel.index, window, refit_every, getattr(context, "interval", None)
+    )
+    starts = np.flatnonzero(mask)
+    for i, start in enumerate(starts):
+        stop = starts[i + 1] if i + 1 < len(starts) else len(panel)
+        history = panel.iloc[start + 1 - window : start + 1]
+        result = _pca_returns(history, n_components=1, method="power_iteration")
+        yield start, stop, result["loadings"]["PC1"].to_numpy()
+
+
 def _pca_loading(
     returns_panel: pd.DataFrame,
     context: FeatureContext,
@@ -77,15 +92,12 @@ def _pca_loading(
     refit_every: int = 21,
 ) -> pd.DataFrame:
     _validate_window_params(window, refit_every, "factors.pca_loading")
-    out = pd.DataFrame(np.nan, index=returns_panel.index, columns=returns_panel.columns)
-    refit = refit_mask(
-        returns_panel.index, window, refit_every, getattr(context, "interval", None)
-    )
-    for end in np.flatnonzero(refit) + 1:
-        window_slice = returns_panel.iloc[end - window : end]
-        result = _pca_returns(window_slice, n_components=1, method="power_iteration")
-        out.iloc[end - 1] = result["loadings"]["PC1"]
-    return out.ffill()
+    out = np.full(returns_panel.shape, np.nan)
+    for start, _, loadings in _pca_refits(returns_panel, context, window, refit_every):
+        out[start] = loadings
+    return pd.DataFrame(
+        out, index=returns_panel.index, columns=returns_panel.columns, copy=False
+    ).ffill()
 
 
 def _pca_factor_return(
@@ -95,25 +107,20 @@ def _pca_factor_return(
     refit_every: int = 21,
 ) -> pd.DataFrame:
     _validate_window_params(window, refit_every, "factors.pca_factor_return")
-    n = len(returns_panel)
-    values = pd.Series(np.nan, index=returns_panel.index)
-    current_loadings = None
-    refit = refit_mask(
-        returns_panel.index, window, refit_every, getattr(context, "interval", None)
-    )
-    for i in range(n):
-        if refit[i]:
-            window_slice = returns_panel.iloc[i + 1 - window : i + 1]
-            result = _pca_returns(
-                window_slice, n_components=1, method="power_iteration"
-            )
-            current_loadings = result["loadings"]["PC1"]
-        if current_loadings is not None:
-            values.iloc[i] = float(
-                returns_panel.iloc[i].to_numpy() @ current_loadings.to_numpy()
-            )
+    panel = returns_panel.to_numpy()
+    values = np.full(len(panel), np.nan)
+    for start, stop, loadings in _pca_refits(
+        returns_panel, context, window, refit_every
+    ):
+        # One dot per row retains the original reduction order, including
+        # when the panel is truncated mid-block. Avoid a Series per bar.
+        for i in range(start, stop):
+            values[i] = panel[i] @ loadings
     return pd.DataFrame(
-        {col: values for col in returns_panel.columns}, index=returns_panel.index
+        np.broadcast_to(values[:, None], returns_panel.shape),
+        index=returns_panel.index,
+        columns=returns_panel.columns,
+        copy=True,
     )
 
 
