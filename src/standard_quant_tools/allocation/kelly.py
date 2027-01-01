@@ -50,9 +50,8 @@ the sample's own portfolio returns with f-hat held fixed.
 EVERYTHING IS IN-SAMPLE. f-hat, its interval and every growth and drawdown
 figure take the sample's mean and covariance as the truth; the empirical
 Kelly is the leverage that would have grown this sample the most, which is
-the most in-sample number of all. A negative mean excess return gives a
-negative f*: Kelly shorts the stream, and it is reported as such, never as
-zero.
+the most in-sample number of all. A single stream's leverage has the sign
+of its excess return. In a portfolio the covariances can reverse that sign.
 """
 
 from __future__ import annotations
@@ -337,11 +336,16 @@ def kelly_report(
             "sharpe_ratio": float(mu[i]) / math.sqrt(float(sigma2[i, i])),
         }
         if f_i < 0.0:
+            explanation = (
+                "With one stream, a negative mean excess return gives negative "
+                "leverage. The long-only optimum is zero."
+                if k == 1
+                else "The joint solution depends on covariances across streams. "
+                "A long-only portfolio requires a separate constrained optimization."
+            )
             warnings.append(
-                f"{_WHO}: {name!r} has a negative mean excess return "
-                f"({float(mu[i]):.4g} a year), so its Kelly leverage is "
-                f"negative ({f_i:.4g}): Kelly SHORTS it. Where it cannot be "
-                "shorted, the long-only Kelly holding is none of it."
+                f"{_WHO}: Kelly SHORTS {name!r} at leverage {f_i:.4g}. Its mean "
+                f"excess return is {float(mu[i]):.4g} a year. {explanation}"
             )
 
     with single_threaded_blas():

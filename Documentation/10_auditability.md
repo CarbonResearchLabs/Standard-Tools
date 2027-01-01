@@ -704,6 +704,15 @@ config flag.
 
 ## Replay verification
 
+When replaying a successful publication to an existing reference, the
+runtime checks the recalculated frame against the stored values, labels
+and attributes. It also checks the associated metadata. An external
+registration uses its recorded path, schema and file fingerprint. The
+replay notes identify the references checked. A difference stops the
+comparison, even if the summary statistics happen to match. The original
+files stay intact. Ordinary calls and replays of failed publications
+retain their duplicate-name checks.
+
 ```python
 import json
 from standard_quant_tools.agent import verify_replay

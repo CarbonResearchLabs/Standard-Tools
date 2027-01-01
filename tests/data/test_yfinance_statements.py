@@ -736,3 +736,44 @@ class TestTheInstalledYfinance:
         result = YFinanceProvider().get_financial_statements("AAPL")
         assert result.periods[-1].period_end == "2024-12-31"
         assert result.periods[-1].items["revenue"] == 1000.0
+
+
+class TestEarningsCalendar:
+    @pytest.mark.parametrize("dates", [[], [None], ["bad"], [pd.NaT], [1, 2]])
+    def test_retain_history_failure_when_calendar_is_ambiguous(
+        self, monkeypatch, dates
+    ):
+        provider = YFinanceProvider()
+        issue = VendorUnavailableError("no response")
+
+        def query(symbol, what, fn):
+            if what == "earnings dates":
+                raise issue
+            return {"Earnings Date": dates}, []
+
+        monkeypatch.setattr(provider, "_ticker_read", query)
+        with pytest.raises(VendorUnavailableError) as err:
+            provider.get_earnings_dates("XYZ")
+        assert err.value is issue
+
+    def test_single_scheduled_date_never_claims_a_release_or_estimate(
+        self, monkeypatch
+    ):
+        provider = YFinanceProvider()
+
+        def query(symbol, what, fn):
+            if what == "earnings dates":
+                raise VendorUnavailableError("history failed")
+            return {"Earnings Date": [pd.Timestamp("2026-11-02").date()]}, []
+
+        monkeypatch.setattr(provider, "_ticker_read", query)
+        out = provider.get_earnings_dates("XYZ")
+        assert out["events"] == [
+            dict(
+                date="2026-11-02",
+                eps_reported=None,
+                eps_estimate=None,
+                surprise_pct=None,
+            )
+        ]
+        assert "scheduled" in out["warnings"][0]

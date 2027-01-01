@@ -288,7 +288,10 @@ off the panel or holds a missing return, or the event repeats.
 share that day's market news, which inflates every t above; the result
 counts how many events share a day 0 and names the most crowded date.
 
-**This library has no earnings calendar.** The dates are yours.
+Supply events and release timing for historical studies. `get_earnings_dates`
+can return a single tentative date from Yahoo's current calendar if the
+history service fails. A warning identifies this case. The calendar supplies
+neither historical surprises nor release times.
 
 ---
 

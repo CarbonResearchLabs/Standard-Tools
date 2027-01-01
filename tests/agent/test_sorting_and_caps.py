@@ -176,6 +176,13 @@ PASSES_NOTHING = {"pe_ratio_max": 1.0}
 
 
 class TestTheScreenerSaysWhenItCannotSort:
+    def test_ticker_is_a_sortable_field_even_without_metrics(self, patched_factory):
+        result = run_screener(
+            ScreenerInput(tickers=["MSFT", "AAPL"], filters={}, sort_by="ticker")
+        )
+        assert result.tickers_passed == ["AAPL", "MSFT"]
+        assert result.results == [{"ticker": "AAPL"}, {"ticker": "MSFT"}]
+
     def test_a_column_this_screen_did_not_produce_is_refused_by_name(
         self, patched_factory
     ):

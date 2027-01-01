@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-31 — Market data validation and runtime fixes
+
+- Fixed audit replay of published panels and external dataset registrations.
+  The runtime checks the existing outputs and refuses inconsistent values.
+- Aligned Databento bar windows with cost preflight and cache keys. Preserved
+  explicit midnight, fractional timestamps, offsets and local daily labels.
+  Rejected ambiguous overlapping publisher bars, including old cache entries.
+- Added optional `quote_sequence` for tied option updates and rejected
+  unspecified multipliers. Reduced sorting work on repeated quote updates.
+- Corrected missing-value handling in the screener and reduced unnecessary
+  work on broad panels. Corrected drawdown percentiles, Kelly diagnostics
+  and exposure timing for constant positions.
+- Added a warning and a single scheduled-date fallback when Yahoo earnings
+  history is unavailable. EPS and surprise remain unknown in that case.
+
 ## 2026-12-31 — Equity research and option books
 
 - Connected shareholder returns, liquidity screens, breadth, sector rotation

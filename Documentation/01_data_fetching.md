@@ -35,7 +35,11 @@ Supported intervals: `"1d"` (default), `"1wk"`, `"1mo"`, `"1h"`, `"15m"`, etc.
 
 `get_ohlcv("AAPL", "2023-01-01", "2024-01-01")` returns bars **through**
 2024-01-01, not up to it. A bare date means "through the end of that day" at
-every interval; an explicit intraday timestamp means exactly that instant.
+every interval. An explicit intraday timestamp includes bars up to that
+instant. For example, `2026-12-31T00:00:00Z` includes midnight and excludes
+later minutes on December 31. Cache keys distinguish midnight, full dates
+and fractional seconds. Offset-bearing intraday times are compared in UTC.
+Daily labels keep their calendar date, even across offset changes.
 
 This is stated by the `DataProvider` ABC and is not optional for
 implementations. It had to be stated because the shipped providers had
@@ -331,7 +335,10 @@ earnings = provider.get_earnings_dates("AAPL", limit=12)
   announcements, oldest first, `limit` from 1 to 100. `eps_estimate` is the
   consensus as Yahoo stores it now, not on the day; `surprise_pct` is in
   percent (5.0 is 5%); whether an announcement fell before or after the
-  session is not normalized.
+  session is not normalized. If Yahoo cannot return its history, the
+  provider can return one tentative calendar date with a warning. EPS and
+  surprise fields stay null. A range of dates cannot identify a release.
+  Authentication failures and throttling propagate to the caller.
 
 The `equity` runtime's `get_financial_statements`,
 `get_corporate_actions` and `get_earnings_dates` tools serve these to an
@@ -711,6 +718,13 @@ than silently guessing a mapping.
 ---
 
 ## Databento Provider
+
+The cost preflight and fetch use the same inclusive bar window. Overlapping
+bars from different publishers can have different opens and closes for a
+single option in the same minute. The provider rejects duplicate timestamps
+on fresh and cached bars because row order cannot resolve those prices.
+Use one publisher where available, or request timestamped trades explicitly
+and aggregate them. The provider never orders extra trades automatically.
 
 `standard_quant_tools.data.databento_provider.DatabentoProvider` implements
 the same `DataProvider` ABC against Databento Historical, and is the one

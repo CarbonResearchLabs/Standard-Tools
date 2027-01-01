@@ -14,6 +14,27 @@ The [benchmark guide](../tests/bench/README.md)
 lists the runnable harnesses and the [changelog](../CHANGELOG.md) records
 the implementation changes.
 
+## December 31 market data replay
+
+Median elapsed time in milliseconds for five warm runs on Windows with
+Python 3.12, measured against `e43b2f4`. The inputs were already local.
+These timings exclude vendor latency.
+
+| Workload | Previous | Updated | Time saved |
+|---|---:|---:|---:|
+| Snapshot from an AAPL quote tape | 212.78 | 114.59 | 46.1% |
+| Full chain including the snapshot | 219.18 | 123.20 | 43.8% |
+| Screen 338 equities | 205.60 | 183.35 | 10.8% |
+
+Both chain versions used the same tape with timestamp ties resolved in
+feed order before timing. The new path selects the most recent quote
+time per contract before sorting the remaining revisions. On the original
+287,023 updates, including ties and an explicit `quote_sequence`, the
+new builder took 160.76 ms and produced the same contract values. The
+screen returned the same 75 matches. These are workload measurements,
+and the benefit depends on how often contracts repeat and how many
+symbols survive each filter.
+
 ## Equity liquidity and option surfaces
 
 Median milliseconds over seven calls per path after one warm-up, alternating

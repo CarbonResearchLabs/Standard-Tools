@@ -572,3 +572,95 @@ class TestQualityReadsTheCalendarAndTheVolume:
             ("thin", str(index[35].date())),
         ]
         assert found[1]["trailing_median"] == 1_000_000.0
+
+
+class TestVendorTimeBounds:
+    def test_previous_disk_entry_cannot_bypass_publisher_check(self):
+        symbol = "AAPL  240419C00190000"
+        client = StubClient({DATASET_OPTIONS: WIDE})
+        provider = _provider(client)
+        day = "2024-03-01"
+        path = provider._bar_cache_path(
+            provider.resolve_symbol(symbol), DATASET_OPTIONS, day, day, "1m"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        bars = _bars(2).rename(columns=str.capitalize)
+        bars.index = pd.DatetimeIndex(["2024-03-01 19:26"] * 2)
+        bars.to_parquet(path)
+        with pytest.raises(NonRetryableAPIError, match="publisher"):
+            provider.get_ohlcv(symbol, day, day, "1m")
+        assert not client.calls and path.exists()
+
+    def test_bare_end_cannot_include_midnight_of_the_next_day(self):
+        client = StubClient({DATASET_FUTURES: WIDE}, default=_bars(2), billable=1)
+        provider = _provider(client)
+        args = ("ES.c.0", "2024-03-02T00:00:00Z", "2024-03-01")
+        with pytest.raises(ValidationError, match="empty window"):
+            provider.get_billable_size(*args, "ohlcv-1m")
+        with pytest.raises(ValidationError, match="empty window"):
+            provider.get_ohlcv(*args, "1m")
+        assert not client.calls and not client.metadata.billable_calls
+
+    def test_same_option_minute_from_multiple_publishers_is_not_one_bar(self):
+        symbol = "AAPL  240419C00190000"
+        bars = _bars(2).assign(symbol=symbol, publisher_id=[22, 26])
+        bars.index = pd.DatetimeIndex(["2024-03-01T19:26:00Z"] * 2)
+        client = StubClient({DATASET_OPTIONS: WIDE}, default=bars)
+        provider = _provider(client)
+        args = (symbol, "2024-03-01T19:25:00Z", "2024-03-01T19:27:00Z", "1m")
+        with pytest.raises(NonRetryableAPIError, match="publisher"):
+            provider.get_ohlcv(*args)
+        assert len(client.calls) == 1
+        client.default = bars.iloc[:1]
+        assert len(provider.get_ohlcv(*args)) == 1
+        assert len(client.calls) == 2
+
+    @pytest.mark.parametrize(
+        "cutoff", ["2024-03-01T00:00:00Z", "2024-02-29T19:00:00-05:00"]
+    )
+    def test_explicit_midnight_prices_and_fetches_the_same_bar(self, cutoff):
+        bars = _bars(3)
+        bars.index = pd.date_range("2024-03-01", periods=3, freq="min", tz="UTC")
+        client = StubClient({DATASET_FUTURES: WIDE}, default=bars, billable=1)
+        provider = _provider(client)
+        start = "2024-02-29T23:59:00Z"
+        provider.get_billable_size("ES.c.0", start, cutoff, "ohlcv-1m")
+        result = provider.get_ohlcv("ES.c.0", start, cutoff, "1m")
+        assert len(result) == 1 and result.index[0] == pd.Timestamp("2024-03-01")
+        assert (
+            client.calls[-1]["end"]
+            == client.metadata.billable_calls[-1]["end"]
+            == "2024-03-01T00:01:00"
+        )
+        assert len(provider.get_ohlcv("ES.c.0", start, "2024-03-01", "1m")) == 3
+
+    def test_fractional_vendor_boundaries_survive_preflight_and_fetch(self):
+        bars = _bars(2)
+        bars.index = pd.date_range("2024-03-01T00:00:00Z", periods=2, freq="s")
+        client = StubClient({DATASET_FUTURES: WIDE}, default=bars, billable=1)
+        provider = _provider(client)
+        start = "2024-03-01T00:00:00.000000001Z"
+        end = "2024-03-01T00:00:01Z"
+        provider.get_billable_size("ES.c.0", start, end, "ohlcv-1s")
+        result = provider.get_ohlcv("ES.c.0", start, end, "1s")
+        assert len(result) == 1 and result.index[0].second == 1
+        assert (
+            client.calls[-1]["start"]
+            == client.metadata.billable_calls[-1]["start"]
+            == start[:-1]
+        )
+
+    def test_daily_midnight_in_exchange_zone_preserves_calendar_date(self):
+        bars = _bars(2)
+        client = StubClient({DATASET_OPTIONS: WIDE}, default=bars, billable=1)
+        provider = _provider(client)
+        symbol = "AAPL  240419C00190000"
+        stamp = pd.Timestamp("2024-03-01T00:00:00+09:00")
+        provider.get_billable_size(symbol, stamp, stamp, "ohlcv-1d")
+        out = provider.get_ohlcv(symbol, stamp, stamp, "1d")
+        assert out.index.tolist() == [pd.Timestamp("2024-03-01")]
+        assert (
+            client.calls[-1]["end"]
+            == client.metadata.billable_calls[-1]["end"]
+            == "2024-03-02"
+        )

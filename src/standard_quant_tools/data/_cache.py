@@ -51,10 +51,9 @@ logger = logging.getLogger(__name__)
 _SYMBOL_RE = re.compile(r"^[A-Za-z0-9./\-^=]+$")
 _DATE_STR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # Cache-path date bound: either a plain date (daily and coarser) or a
-# date-plus-time-of-day (intraday). Both forms are filesystem-safe by
-# construction -- digits, hyphens and a single 'T' -- so neither can carry
-# a path separator or '..' past _parquet_path's containment check.
-_BOUND_STR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(T\d{6})?$")
+# date-plus-time-of-day (intraday). Fractional seconds are an optional
+# single dot followed by exactly nine digits, never a path component.
+_BOUND_STR_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{6}(?:\.\d{9})?)?")
 # Bounded, generic allow-list for the interval token — deliberately NOT
 # tied to any one provider's specific interval vocabulary (yfinance's
 # "1m".."3mo", Bloomberg's DAILY/WEEKLY/MONTHLY, Polygon's "1m".."3mo" are
@@ -270,6 +269,14 @@ def is_intraday_interval(interval: str) -> bool:
     return bool(_INTRADAY_INTERVAL_RE.match(str(interval).strip()))
 
 
+def _is_bare_date(value: str | datetime | _date) -> bool:
+    """Only a date without a clock denotes a whole intraday session."""
+    if isinstance(value, str):
+        return _DATE_STR_RE.fullmatch(value.strip()) is not None
+    # datetime (including pandas Timestamp) is a subclass of date.
+    return isinstance(value, _date) and not isinstance(value, datetime)
+
+
 def inclusive_end_timestamp(
     end_date: Union[str, datetime, _date], interval: str = "1d"
 ) -> "pd.Timestamp":
@@ -292,9 +299,13 @@ def inclusive_end_timestamp(
         raise ValidationError(
             f"end_date must be parseable as a timestamp, got {end_date!r}"
         )
-    if (ts.hour, ts.minute, ts.second, ts.microsecond) == (0, 0, 0, 0):
-        return ts.normalize() + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
-    return ts
+    if is_intraday_interval(interval) and not _is_bare_date(end_date):
+        return ts
+    # A daily bar's label is its calendar date in the source zone. Work
+    # on that clock before localizing, since a DST day can span 23 or 25h.
+    day = ts.tz_localize(None).normalize()
+    end = day + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+    return end.tz_localize(ts.tz) if ts.tz is not None else end
 
 
 def trim_to_inclusive_end(
@@ -312,8 +323,24 @@ def trim_to_inclusive_end(
         return df
     bound = inclusive_end_timestamp(end_date, interval)
     idx = pd.DatetimeIndex(df.index)
-    if idx.tz is not None:
-        bound = bound.tz_localize(idx.tz) if bound.tzinfo is None else bound
+    if not is_intraday_interval(interval):
+        # Match _normalize_ohlcv_index: daily labels retain local dates,
+        # even when the same instant falls on a different UTC day.
+        if idx.tz is not None:
+            idx = idx.tz_localize(None)
+        if bound.tz is not None:
+            bound = bound.tz_localize(None)
+    elif idx.tz is None and bound.tz is not None:
+        # Providers already converted intraday bars to UTC before stripping
+        # their zone. Preserve the instant of an offset-bearing cutoff.
+        bound = bound.tz_convert(None)
+    elif idx.tz is not None and bound.tz is None:
+        bound = bound.tz_localize(idx.tz, ambiguous="NaT", nonexistent="NaT")
+        if pd.isna(bound):
+            raise ValidationError(
+                f"end_date {end_date!r} is ambiguous or nonexistent in {idx.tz}. "
+                "Specify an explicit UTC offset for the intraday cutoff."
+            )
     return df[idx <= bound]
 
 
@@ -335,16 +362,18 @@ def _norm_cache_bound(d: Union[str, datetime, _date], interval: str = "1d") -> s
     """
     if not is_intraday_interval(interval):
         return _norm_date(d)
-    if isinstance(d, str) and _DATE_STR_RE.match(d):
-        return d
+    if _is_bare_date(d):
+        return str(d).strip()
     ts = pd.Timestamp(d)
     if pd.isna(ts):
         raise ValidationError(f"date must be parseable as a timestamp, got {d!r}")
     if ts.tz is not None:
-        ts = ts.tz_convert(None) if ts.tzinfo is not None else ts
-    if (ts.hour, ts.minute, ts.second) == (0, 0, 0):
-        return ts.strftime("%Y-%m-%d")
-    return ts.strftime("%Y-%m-%dT%H%M%S")
+        ts = ts.tz_convert(None)
+    # Keep existing whole-second keys. Explicit midnight and fractions
+    # have their own keys, including when UTC conversion crosses a day.
+    token = ts.strftime("%Y-%m-%dT%H%M%S")
+    fraction = ts.microsecond * 1000 + ts.nanosecond
+    return f"{token}.{fraction:09d}" if fraction else token
 
 
 def _normalize_ohlcv_index(df: pd.DataFrame, interval: str = "1d") -> pd.DataFrame:
@@ -458,10 +487,10 @@ def _parquet_path(
             "is never allowed."
         )
     for value, name in ((start, "start"), (end, "end")):
-        if not _BOUND_STR_RE.match(value):
+        if not _BOUND_STR_RE.fullmatch(value):
             raise ValidationError(
                 f"{name}={value!r} must already be normalized to YYYY-MM-DD "
-                "(or YYYY-MM-DDTHHMMSS for an intraday interval) before "
+                "(or YYYY-MM-DDTHHMMSS with optional .fffffffff for intraday) before "
                 "building a cache path (call _norm_cache_bound first)."
             )
     if not _INTERVAL_RE.match(interval):
@@ -732,7 +761,11 @@ _PERIOD_RE = re.compile(r"^(\d+)\s*(d|day|wk|w|week|mo|month)s?$", re.IGNORECASE
 def _bound_timestamp(token: str) -> pd.Timestamp:
     """A cache-path bound token back to the instant it names."""
     if "T" in token:
-        return pd.Timestamp(datetime.strptime(token, "%Y-%m-%dT%H%M%S"))
+        seconds, _, fraction = token.partition(".")
+        stamp = pd.Timestamp(datetime.strptime(seconds, "%Y-%m-%dT%H%M%S"))
+        if fraction:
+            stamp += pd.Timedelta(nanoseconds=int(fraction))
+        return stamp
     return pd.Timestamp(token)
 
 
@@ -746,14 +779,17 @@ def _window(
     The end is the inclusive end every provider trims to before it writes.
     The start is widened by one bar period for daily and coarser bars,
     because a weekly or monthly bar is labelled by the start of its period,
-    which can precede the requested start. An intraday request is widened a
-    day either way: its bounds are naive and in the caller's zone, while
-    the bars are UTC instants, and the two can differ by up to a day.
+    which can precede the requested start. Intraday starts can be passed
+    through to a vendor in its local zone, so allow a day of lead time.
+    Every intraday end is enforced on the normalized frame before writing.
     """
     lower = _bound_timestamp(start_str)
-    upper = inclusive_end_timestamp(_bound_timestamp(end_str), interval)
+    # Keep a bare day distinct from an explicit midnight through decoding.
+    upper = inclusive_end_timestamp(
+        _bound_timestamp(end_str) if "T" in end_str else end_str, interval
+    )
     if is_intraday_interval(interval):
-        return lower - pd.Timedelta(days=1), upper + pd.Timedelta(days=1)
+        return lower - pd.Timedelta(days=1), upper
     match = _PERIOD_RE.match(str(interval).strip())
     days = int(match.group(1)) * _DAYS_PER_UNIT[match.group(2).lower()] if match else 92
     return lower - pd.Timedelta(days=days + 3), upper

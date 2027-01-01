@@ -131,6 +131,22 @@ def _same(a: pd.DataFrame, b: pd.DataFrame) -> None:
 
 
 class TestTheDefault:
+    @pytest.mark.parametrize("ascending", [True, False])
+    def test_sort_unfiltered_tickers_in_one_or_many_batches(
+        self, market, inline_pool, ascending
+    ):
+        tickers = ["MSFT", "AAPL", "GOOGL"]
+        args = dict(filters={}, sort_by="ticker", ascending=ascending)
+        one = screen_stocks(tickers, **args)
+        many = screen_stocks(tickers, **args, n_workers=2)
+        _same(one, many)
+        assert list(one.index) == sorted(tickers, reverse=not ascending)
+
+    def test_empty_universe_does_not_start_workers(self, market, inline_pool):
+        result = screen_stocks([], filters={}, n_workers=2)
+        assert not len(result)
+        assert not inline_pool.created
+
     def test_a_large_universe_is_screened_in_this_process(self, market, monkeypatch):
         monkeypatch.setattr(screener, "ProcessPoolExecutor", _NoPool)
         out = screen_stocks(_universe(235), FILTERS, "2024-01-02", "2024-12-31")

@@ -385,7 +385,7 @@ def _session_days(clock: SessionClock, days: pd.DatetimeIndex) -> np.ndarray:
     holidays. A day outside its range, or every day when the optional
     `exchange_calendars` package is absent, is judged by the weekday alone,
     which catches a weekend and cannot catch a holiday."""
-    weekday = np.asarray(days.weekday < 5)
+    weekday = np.asarray(days.day_of_week < 5)
     cal = _exchange_calendar(clock.calendar) if clock.calendar else None
     if cal is None or len(days) == 0:
         return weekday

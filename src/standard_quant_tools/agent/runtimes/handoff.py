@@ -545,6 +545,12 @@ def _covariance_frame(frame: pd.DataFrame, sidecar: Dict[str, Any], ref: str):
     return out
 
 
+def _check_replay_metadata(ref: str, record: bytes, run_id: str, name: str) -> None:
+    """Check the registration as stored, including any external fingerprint."""
+    if _read_sidecar(run_id, name) != json.loads(record):
+        raise ValidationError(f"Replay metadata differs for {ref}.")
+
+
 def publish(
     data: Any,
     kind: str,
@@ -650,6 +656,33 @@ def publish(
             )
         payload = data
 
+    fields: Dict[str, Any] = {"kind": kind, "producer": producer}
+    if meta is not None:
+        fields["meta"] = meta
+    record = json.dumps(fields, indent=1).encode("utf-8")
+    ref = f"{SCHEME}://{kind}/{run_id}/{name}"
+    sidecar = _resolved_within_runs_dir(_runs_dir() / run_id / _sidecar_name(name))
+
+    # A recorded result may hash only a reference and a few statistics.
+    # Returning that reference blindly could certify a different panel.
+    from standard_quant_tools.audit.context import _replay_publications
+
+    checked = _replay_publications()
+    if checked is not None:
+        overwrite = False
+        if sidecar.exists():
+            _check_replay_metadata(ref, record, run_id, name)
+            stored = _load_path(run_id, name)
+            if (
+                not stored.equals(payload)
+                or stored.index.names != payload.index.names
+                or stored.columns.names != payload.columns.names
+                or stored.attrs != json.loads(json.dumps(payload.attrs))
+            ):
+                raise ValidationError(f"Replay data differs for {ref}.")
+            checked.append(ref)
+            return ref
+
     def _already_published() -> ValidationError:
         return ValidationError(
             f"a value is already published at run_id={run_id!r} "
@@ -673,11 +706,6 @@ def publish(
     # external registration's sidecar IS that registration, and replacing
     # it would silently repoint every holder of the reference at this
     # value instead.
-    sidecar = _resolved_within_runs_dir(_runs_dir() / run_id / _sidecar_name(name))
-    fields: Dict[str, Any] = {"kind": kind, "producer": producer}
-    if meta is not None:
-        fields["meta"] = meta
-    record = json.dumps(fields, indent=1).encode("utf-8")
     if overwrite:
         write_bytes_atomically(sidecar, record)
     elif not write_bytes_exclusively(sidecar, record):
@@ -687,7 +715,7 @@ def publish(
             Path(uri).unlink(missing_ok=True)
         raise _already_published()
 
-    return f"{SCHEME}://{kind}/{run_id}/{name}"
+    return ref
 
 
 def _read_text_when_free(sidecar: Path) -> str:
@@ -786,6 +814,7 @@ def publish_external(
     Returns the reference and the `ExternalDataset` handle, so a caller that
     just registered something does not have to resolve it to learn its shape.
     """
+    from standard_quant_tools.audit.context import _replay_publications
     from standard_quant_tools.data import external as _external
 
     if kind not in KINDS:
@@ -822,7 +851,11 @@ def publish_external(
     # The sidecar IS the registration. This early check refuses a duplicate
     # before a CSV row count is paid for; it is not the guard, because two
     # registrations can both pass it. The exclusive write below is.
-    if sidecar.exists() and not overwrite:
+    checked = _replay_publications()
+    if checked is not None:
+        overwrite = False
+    registered = sidecar.exists()
+    if registered and not overwrite and checked is None:
         raise _already_registered()
     record = json.dumps(
         {
@@ -840,11 +873,15 @@ def publish_external(
         },
         indent=1,
     ).encode("utf-8")
-    if overwrite:
+    ref = f"{SCHEME}://{kind}/{run_id}/{name}"
+    if registered and checked is not None:
+        _check_replay_metadata(ref, record, run_id, name)
+        checked.append(ref)
+    elif overwrite:
         write_bytes_atomically(sidecar, record)
     elif not write_bytes_exclusively(sidecar, record):
         raise _already_registered()
-    return f"{SCHEME}://{kind}/{run_id}/{name}", handle
+    return ref, handle
 
 
 def _resolve_external(reference: "Reference", sidecar: Dict[str, Any]) -> Any:

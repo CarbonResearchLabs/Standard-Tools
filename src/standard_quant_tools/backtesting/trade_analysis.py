@@ -151,12 +151,10 @@ def monte_carlo_trade_paths(
     deep_tail = float(np.percentile(drawdowns, 5))
     if observed[0] > deep_tail:
         warnings.append(
-            f"The backtested drawdown of {observed[0]:.1%} sits at the "
-            f"{percentile_of_observed:.0f}th percentile of what this same "
-            f"edge produces in a different order. The DEEP tail -- the 5th "
-            f"percentile, since these are negative numbers -- is "
-            f"{deep_tail:.1%}. Sizing so the backtested drawdown is survivable is "
-            "sizing on a lucky ordering."
+            f"{percentile_of_observed:.1f}% of reshuffled paths had a shallower "
+            f"drawdown than the backtest ({observed[0]:.1%}). The 5th percentile "
+            f"of signed drawdowns is {deep_tail:.1%}. Sizing for the backtested "
+            "drawdown alone risks relying on a lucky ordering."
         )
     warnings.append(
         "Paths are RESHUFFLES, so every one holds the same trades and ends "
@@ -434,23 +432,25 @@ def exposure_attribution(
             f"exposure_attribution: {r.size} usable observations, needs 30."
         )
 
-    strategy = e * r
-    mean_exposure = float(e.mean())
+    # For a constant decimal such as 0.3, the floating mean can differ by
+    # an ulp from every element. That gives a spurious nonzero variance,
+    # a correlation and sometimes even a negative timing warning.
+    fixed_exposure = bool(np.all(e == e[0]))
+    constant = fixed_exposure or bool(np.all(r == r[0]))
+    mean_exposure = float(e[0] if fixed_exposure else e.mean())
+    total = float((e * r).mean())
     # E[e*r] = E[e]E[r] + Cov(e, r): the passive part and the timing part.
-    passive = mean_exposure * float(r.mean())
-    timing = float(strategy.mean() - passive)
-    total = float(strategy.mean())
+    passive = total if constant else mean_exposure * float(r.mean())
+    timing = total - passive
 
     invested = float((np.abs(e) > 1e-12).mean())
     long_share = float((e > 0).mean())
 
     warnings: List[str] = []
-    if total != 0 and timing / total < 0.2:
+    if total != 0 and 0 <= timing / total < 0.2:
         warnings.append(
-            f"Only {timing / total:.0%} of the mean return comes from TIMING "
-            "-- being larger before good periods. The rest is average "
-            "exposure to an asset that rose, which is beta and is available "
-            "for nothing."
+            f"Timing accounts for {timing / total:.1%} of the mean return. "
+            "The rest comes from average exposure to the asset (beta)."
         )
     if timing < 0:
         # Fires on ANY negative timing, not only when the total is still
@@ -459,15 +459,8 @@ def exposure_attribution(
         # negative AND whose total is negative had nothing said about it,
         # exactly when the diagnosis matters most.
         warnings.append(
-            "The timing contribution is NEGATIVE: the strategy was "
-            "systematically smaller before good periods and larger before "
-            "bad ones."
-            + (
-                " It is profitable in spite of its timing, not because of it."
-                if total > 0
-                else " The timing is part of why it lost money -- inverting "
-                "the exposure signal is the first thing to check."
-            )
+            "The timing contribution is NEGATIVE. Exposure tended to be "
+            "lower before stronger returns and higher before weaker ones."
         )
     if invested < 0.5:
         warnings.append(
@@ -489,7 +482,9 @@ def exposure_attribution(
         "annualized_passive": float(passive * periods_per_year),
         "annualized_timing": float(timing * periods_per_year),
         "exposure_return_correlation": (
-            float(np.corrcoef(e, r)[0, 1]) if e.std() > 0 and r.std() > 0 else None
+            float(np.corrcoef(e, r)[0, 1])
+            if not constant and e.std() > 0 and r.std() > 0
+            else None
         ),
         "warnings": warnings,
     }

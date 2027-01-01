@@ -26,7 +26,9 @@ class BuildOptionChainInput(BaseModel):
             "CSV or Parquet under SQT_RUNS_DIR or SQT_EXTERNAL_DIRS with contract_id "
             "(string), quote_time, available_time, bid and ask per unit. Include "
             "the terms from definitions_path on each quote when omitting that "
-            "file. Every timestamp needs an explicit timezone."
+            "file. Every timestamp needs an explicit timezone. If both timestamps "
+            "tie per contract, include nonnegative integer quote_sequence in "
+            "original feed order. The highest sequence wins ties."
         ),
     )
     definitions_path: str | None = Field(

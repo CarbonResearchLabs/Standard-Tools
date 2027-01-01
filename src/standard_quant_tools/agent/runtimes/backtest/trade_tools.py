@@ -92,8 +92,8 @@ class MonteCarloTradesResult(_Result):
     observed_final_equity: Stat = None
     observed_drawdown_percentile: Stat = Field(
         None,
-        description="Where the BACKTESTED drawdown sits among the orderings "
-        "the same trades could have produced.",
+        description="Percentage of reshuffles with a strictly shallower drawdown "
+        "than the backtest. Higher means the observed loss was deeper.",
     )
     median_max_drawdown: Stat = None
     p05_max_drawdown: Stat = Field(
@@ -214,16 +214,11 @@ def get_exposure_attribution(
 TRADE_TOOL_DEFS = [
     (
         "run_monte_carlo_trade_paths",
-        "The distribution of outcomes the same edge could have produced, by "
-        "RESHUFFLING the trades. A strategy with a 20% backtested drawdown "
-        "does not have a 20% drawdown -- it has a distribution of them, and "
-        "the backtested one is a single draw that routinely sits near the "
-        "middle while the 95th percentile is half again as deep. Sizing so "
-        "the backtested drawdown is survivable is sizing on the median "
-        "outcome, and half of all realizations are worse. Reshuffles rather "
-        "than resamples with replacement, so every path holds the same trades "
-        "and ends at the same total return -- which isolates SEQUENCE risk "
-        "from edge uncertainty instead of mixing the two.",
+        "Measure drawdown risk by reshuffling the same trades. The backtest "
+        "shows one ordering. Compare its drawdown with the 5th percentile of "
+        "signed drawdowns to see how much deeper the loss could be if losing "
+        "trades clustered. Each path uses every trade once and ends at the "
+        "same total return, so the distribution measures sequence risk.",
         MonteCarloTradesInput,
     ),
     (

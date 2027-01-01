@@ -434,6 +434,10 @@ def verify_replay(record: Dict[str, Any]) -> ReplayResult:
             if _hash_version(entry) == 1 and entry.get("content_hash") is not None
         }
     )
+    # A failed call may itself be an attempted duplicate publication.
+    # Preserve the ordinary exclusive-write contract when replaying it.
+    if original_status == "ok":
+        replay_sources.checked_publications = []
     token_data = _data_sources_var.set(replay_sources)
     try:
         result_obj = fn(model_cls(**record["input"]))
@@ -609,6 +613,12 @@ def verify_replay(record: Dict[str, Any]) -> ReplayResult:
     ]
     data_matches: List[Dict[str, Any]] = [entry for entry, _kind in compared]
     notes.extend(_data_source_notes(compared, output_moved))
+    if replay_sources.checked_publications:
+        notes.append(
+            "Compared recalculated values and metadata against existing "
+            "published outputs without replacing them: "
+            + ", ".join(replay_sources.checked_publications)
+        )
 
     return ReplayResult(
         request_id=record["request_id"],

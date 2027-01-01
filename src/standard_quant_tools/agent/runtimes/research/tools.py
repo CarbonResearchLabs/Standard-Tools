@@ -613,7 +613,11 @@ def run_screener(input_data: ScreenerInput) -> ScreenerResult:
     # compute returned INPUT ORDER wearing the appearance of a ranking. The
     # screen has to run before the real columns are known, so the refusal
     # lands here rather than in the input model.
-    if input_data.sort_by and input_data.sort_by not in result_df.columns:
+    if (
+        input_data.sort_by
+        and input_data.sort_by != "ticker"
+        and input_data.sort_by not in result_df.columns
+    ):
         available = ["ticker"] + [str(c) for c in result_df.columns]
         raise ValidationError(
             f"run_screener: sort_by='{input_data.sort_by}' is not a column "

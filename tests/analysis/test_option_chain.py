@@ -314,3 +314,28 @@ def test_invalid_clocks_and_insufficient_coverage_are_refused():
 def test_invalid_settings_are_named(field, value):
     with pytest.raises(ValidationError, match=field):
         _build([_row()], **{field: value})
+
+
+def test_exact_ties_follow_explicit_feed_sequence_only():
+    rows = [
+        _row(quote_sequence=5),
+        _row(quote_sequence=7, ask=3.9),
+        _row(quote_sequence=999, quote_time="2025-02-03T14:59:57Z", ask=5.1),
+        _row(quote_sequence=1, available_time=DECISION, ask=4.0),
+    ]
+    assert _build(rows[:-1])["panel"].iloc[0].ask == 3.9
+    assert _build(rows)["panel"].iloc[0].ask == 4.0
+    pd.testing.assert_frame_equal(_build(rows)["panel"], _build(rows[::-1])["panel"])
+    with pytest.raises(ValidationError, match="Ambiguous quotes"):
+        _build([_row(quote_sequence=1), _row(quote_sequence=1, ask=3.9)])
+
+
+@pytest.mark.parametrize("sequence", [-1, True, 0.3, "5", None])
+def test_sequence_must_be_a_nonnegative_integer(sequence):
+    with pytest.raises(ValidationError, match="quote_sequence"):
+        _build([_row(quote_sequence=sequence)])
+
+
+def test_vendor_missing_multiplier_cannot_become_a_position_size():
+    result = _build([_row(), _row("002", multiplier=2**31 - 1)])
+    assert list(result["panel"].status) == ["ok", "invalid_terms"]

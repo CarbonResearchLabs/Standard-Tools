@@ -37,7 +37,6 @@ from standard_quant_tools.error import (
 from ._cache import (
     _is_historical,
     _norm_cache_bound,
-    _norm_date,
     _normalize_ohlcv_index,
     _read_cached_ohlcv,
     _safe_parquet_path,
@@ -47,6 +46,7 @@ from ._cache import (
     inclusive_end_timestamp,
     trim_to_inclusive_end,
 )
+from ._cache import _norm_date as _norm_date
 from ._retry import retry
 from .adjustment import stamp_adjustment
 from .bar_hygiene import (
@@ -1605,7 +1605,45 @@ class YFinanceProvider(DataProvider):
                 return reader(limit=limit)
             return ticker.earnings_dates
 
-        frame, refused = self._ticker_read(symbol, "earnings dates", read)
+        try:
+            frame, refused = self._ticker_read(symbol, "earnings dates", read)
+        except VendorUnavailableError as exc:
+            # A broken event-history response can coexist with a working
+            # quote calendar. Do not turn throttling into another request.
+            if exc.status in (401, 403, 429):
+                raise
+            try:
+                calendar, _ = self._ticker_read(
+                    symbol, "earnings calendar", lambda ticker: ticker.calendar
+                )
+            except (APIError, DataNotFoundError, AttributeError):
+                raise exc from None
+            dates = (
+                calendar.get("Earnings Date") if isinstance(calendar, dict) else None
+            )
+            # Two dates describe a forecast range, not two announcements.
+            if not isinstance(dates, (list, tuple)) or len(dates) != 1:
+                raise
+            from datetime import date
+
+            if not isinstance(dates[0], date) or pd.isna(dates[0]):
+                raise
+            day = dates[0].isoformat()[:10]
+            return {
+                "events": [
+                    {
+                        "date": day,
+                        "eps_estimate": None,
+                        "eps_reported": None,
+                        "surprise_pct": None,
+                    }
+                ],
+                "warnings": [
+                    "Yahoo earnings history was unavailable. Only the scheduled "
+                    "date from the current calendar is available. It may change. "
+                    "No release time, historical EPS or surprise is implied."
+                ],
+            }
         if not _is_frame(frame):
             raise DataNotFoundError(
                 _not_found(f"No earnings dates found for '{symbol}'.", refused[:1])

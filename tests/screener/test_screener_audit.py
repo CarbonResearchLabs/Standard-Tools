@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from standard_quant_tools.data.base import FinancialRatios
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.screener.screener import (
     _MIN_BETA_OBS,
@@ -98,6 +99,67 @@ class TestBetaEstimability:
         )
         assert status == "passed"
         assert "beta" in payload
+
+    @pytest.mark.parametrize("bound", [{"beta_max": 0.5}, {"beta_min": 1.5}])
+    def test_constant_benchmark_cannot_pass_a_beta_filter(self, bound):
+        asset = _ohlcv(60, "2025-01-02")
+        spy = asset.assign(Close=100.0)
+        status, _, detail = asyncio.run(
+            _fetch_ticker_data(
+                _provider(asset, spy), "AAA", "2025-01-02", "2025-03-31", bound, spy
+            )
+        )
+        assert status == "error"
+        assert "beta not estimable" in detail
+        assert "benchmark variation" in detail
+
+    def test_real_zero_beta_survives_the_estimability_check(self):
+        spy = _ohlcv(60, "2025-01-02")
+        asset = spy.assign(Close=100.0)
+        status, _, detail = asyncio.run(
+            _fetch_ticker_data(
+                _provider(asset, spy),
+                "AAA",
+                "2025-01-02",
+                "2025-03-31",
+                {"beta_max": 0.5},
+                spy,
+            )
+        )
+        assert status == "passed" and detail["beta"] == 0.0
+
+
+def test_nonfinite_ratios_cannot_pass_a_bound_and_pe_can_fall_back():
+    provider = MagicMock()
+    provider.get_financial_ratios.return_value = FinancialRatios(
+        forward_pe=np.nan, trailing_pe=18, price_to_book=np.nan
+    )
+
+    def check(filters):
+        return asyncio.run(
+            _fetch_ticker_data(provider, "AAA", "2025-01-02", "2025-03-31", filters)
+        )
+
+    assert check({"pb_ratio_max": 5})[0] == "failed_filter"
+    assert check({"pe_ratio_max": 15})[0] == "failed_filter"
+    status, _, row = check({"pe_ratio_max": 20})
+    assert status == "passed" and row["pe_basis"] == "trailing"
+    assert row["forward_pe"] is None and row["price_to_book"] is None
+
+
+def test_an_unavailable_last_close_cannot_pass_a_technical_filter():
+    bars = _ohlcv(60, "2025-01-02")
+    bars.iloc[-1, bars.columns.get_loc("Close")] = np.nan
+    status, _, reason = asyncio.run(
+        _fetch_ticker_data(
+            _provider(bars, bars),
+            "AAA",
+            "2025-01-02",
+            "2025-03-31",
+            {"price_above_sma": 10},
+        )
+    )
+    assert status == "error" and "last close" in reason
 
 
 class TestFilterValueValidation:

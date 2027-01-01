@@ -150,7 +150,7 @@ compared with 6:54 for the compiled run. The suite has grown since then.
 ### December 2026 verification
 
 On Windows with Python 3.12 and the native extension, pytest collected
-**22,156 tests**. The standard selection includes 20,135 tests and excludes
+**22,231 tests**. The standard selection includes 20,210 tests and excludes
 2,021 cases marked integration, slow or benchmark.
 
 The focused compatibility selection passed 457 tests and skipped 68 with

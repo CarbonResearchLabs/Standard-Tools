@@ -194,6 +194,7 @@ async def _fetch_ticker_data(
     spy_df: Optional[pd.DataFrame] = None,
     min_beta_obs: int = DEFAULT_MIN_BETA_OBS,
     pe_bases: Optional[Dict[str, str]] = None,
+    spy_returns: Optional[pd.Series] = None,
 ) -> Tuple[str, str, Any]:
     """
     Fetch all required data for one ticker and evaluate filters.
@@ -238,17 +239,6 @@ async def _fetch_ticker_data(
             ratios = await asyncio.get_event_loop().run_in_executor(
                 None, provider.get_financial_ratios, ticker
             )
-            # The P/E the bound is compared with: forward, else trailing.
-            # pe_ratio_max read forward_pe alone, which Polygon never fills
-            # -- every Polygon name failed it whatever its earnings -- and
-            # a yfinance name with no analyst estimate failed it too. A
-            # trailing figure stands in where there is no forward one, and
-            # `pe_basis` says which was compared, per ticker.
-            pe_value, pe_basis = ratios.forward_pe, "forward"
-            if pe_value is None and ratios.trailing_pe is not None:
-                pe_value, pe_basis = ratios.trailing_pe, "trailing"
-            if "pe_ratio_max" in filters:
-                pe_bases[ticker] = pe_basis if pe_value is not None else "none"
             row.update(
                 {
                     "forward_pe": ratios.forward_pe,
@@ -262,38 +252,53 @@ async def _fetch_ticker_data(
                 }
             )
 
+            # Providers can encode missing ratios as NaN. Treat them as
+            # missing before choosing a P/E basis or applying any bound.
+            for key, value in row.items():
+                if key != "ticker" and value is not None and not math.isfinite(value):
+                    row[key] = None
+            # The P/E the bound is compared with: forward, else trailing.
+            # pe_ratio_max read forward_pe alone, which Polygon never fills
+            # -- every Polygon name failed it whatever its earnings -- and
+            # a yfinance name with no analyst estimate failed it too. A
+            # trailing figure stands in where there is no forward one, and
+            # `pe_basis` says which was compared, per ticker.
+            pe_value, pe_basis = row["forward_pe"], "forward"
+            if pe_value is None and row["trailing_pe"] is not None:
+                pe_value, pe_basis = row["trailing_pe"], "trailing"
             if "pe_ratio_max" in filters:
+                pe_bases[ticker] = pe_basis if pe_value is not None else "none"
                 row["pe_basis"] = pe_basis if pe_value is not None else None
                 if pe_value is None or pe_value > filters["pe_ratio_max"]:
                     return ("failed_filter", ticker, "pe_ratio_max")
             if "pb_ratio_max" in filters and (
-                ratios.price_to_book is None
-                or ratios.price_to_book > filters["pb_ratio_max"]
+                row["price_to_book"] is None
+                or row["price_to_book"] > filters["pb_ratio_max"]
             ):
                 return ("failed_filter", ticker, "pb_ratio_max")
             if "debt_equity_max" in filters and (
-                ratios.debt_to_equity is None
-                or ratios.debt_to_equity > filters["debt_equity_max"]
+                row["debt_to_equity"] is None
+                or row["debt_to_equity"] > filters["debt_equity_max"]
             ):
                 return ("failed_filter", ticker, "debt_equity_max")
             if "roe_min" in filters and (
-                ratios.return_on_equity is None
-                or ratios.return_on_equity < filters["roe_min"]
+                row["return_on_equity"] is None
+                or row["return_on_equity"] < filters["roe_min"]
             ):
                 return ("failed_filter", ticker, "roe_min")
             if "profit_margin_min" in filters and (
-                ratios.profit_margins is None
-                or ratios.profit_margins < filters["profit_margin_min"]
+                row["profit_margins"] is None
+                or row["profit_margins"] < filters["profit_margin_min"]
             ):
                 return ("failed_filter", ticker, "profit_margin_min")
             if "div_yield_min" in filters and (
-                ratios.dividend_yield is None
-                or ratios.dividend_yield < filters["div_yield_min"]
+                row["dividend_yield"] is None
+                or row["dividend_yield"] < filters["div_yield_min"]
             ):
                 return ("failed_filter", ticker, "div_yield_min")
             if "market_cap_min" in filters and (
-                ratios.market_cap is None
-                or ratios.market_cap < filters["market_cap_min"]
+                row["market_cap"] is None
+                or row["market_cap"] < filters["market_cap_min"]
             ):
                 return ("failed_filter", ticker, "market_cap_min")
 
@@ -301,6 +306,8 @@ async def _fetch_ticker_data(
             df = await provider.get_ohlcv_async(ticker, start_date, end_date)
             close = df["Close"]
             last_close = float(close.iloc[-1])
+            if not math.isfinite(last_close):
+                return ("error", ticker, "The last close must be finite.")
             row["last_close"] = round(last_close, 2)
 
             if "rsi_max" in filters or "rsi_min" in filters:
@@ -314,39 +321,27 @@ async def _fetch_ticker_data(
 
             if "price_above_sma" in filters:
                 n = int(filters["price_above_sma"])
-                sma_vals = calc_sma(close, n)
-                if last_close <= last_finite(sma_vals, "sma_vals"):
+                average = last_finite(calc_sma(close, n), "sma_vals")
+                if last_close <= average:
                     return ("failed_filter", ticker, "price_above_sma")
-                row[f"sma_{n}"] = round(last_finite(sma_vals, "sma_vals"), 2)
+                row[f"sma_{n}"] = round(average, 2)
 
             if "price_below_sma" in filters:
                 n = int(filters["price_below_sma"])
-                sma_vals = calc_sma(close, n)
-                if last_close >= last_finite(sma_vals, "sma_vals"):
+                average = last_finite(calc_sma(close, n), "sma_vals")
+                if last_close >= average:
                     return ("failed_filter", ticker, "price_below_sma")
-                row[f"sma_{n}"] = round(last_finite(sma_vals, "sma_vals"), 2)
+                row[f"sma_{n}"] = round(average, 2)
 
             if "beta_max" in filters or "beta_min" in filters:
-                _spy = (
-                    spy_df
-                    if spy_df is not None
-                    else await provider.get_ohlcv_async("SPY", start_date, end_date)
-                )
                 asset_ret = close.pct_change(fill_method=None).dropna()
-                spy_ret = _spy["Close"].pct_change(fill_method=None).dropna()
-                # calculate_beta returns {"alpha": 0, "beta": 0, "r_squared": 0}
-                # when fewer than 2 points overlap -- a sentinel, but an
-                # indistinguishable one, because 0.0 is also a perfectly
-                # legitimate beta. This module then FILTERED on it: a ticker
-                # whose history did not overlap the benchmark at all reported
-                # beta 0.0 and PASSED beta_max=0.5, so "beta could not be
-                # estimated" was silently read as "this is a very low-beta
-                # stock" -- backwards for the defensive screen that bound
-                # exists to express.
-                #
-                # The overlap is checked here rather than inferred from the
-                # returned value, since the sentinel and a real answer are the
-                # same number.
+                spy_ret = spy_returns
+                if spy_ret is None:
+                    if spy_df is None:
+                        spy_df = await provider.get_ohlcv_async(
+                            "SPY", start_date, end_date
+                        )
+                    spy_ret = spy_df["Close"].pct_change(fill_method=None).dropna()
                 overlap = len(asset_ret.index.intersection(spy_ret.index))
                 if overlap < min_beta_obs:
                     return (
@@ -359,6 +354,15 @@ async def _fetch_ticker_data(
                     )
                 stats = calculate_beta(asset_ret, spy_ret)
                 beta = stats["beta"]
+                # Even a long overlap is singular if SPY never moves. Both
+                # comparisons against NaN are false, admitting undefined betas.
+                if not math.isfinite(beta):
+                    return (
+                        "error",
+                        ticker,
+                        f"beta not estimable over {overlap} shared returns. "
+                        "Check benchmark variation or widen the date range.",
+                    )
                 row["beta"] = round(beta, 4)
                 if "beta_max" in filters and beta > filters["beta_max"]:
                     return ("failed_filter", ticker, "beta_max")
@@ -379,6 +383,16 @@ async def _fetch_ticker_data(
 #: processes it replaced, each of which brought its own 20). Capped so a
 #: large universe does not open a thousand connections to one vendor.
 _FETCH_THREADS = 64
+
+
+def _sort_screen(
+    frame: pd.DataFrame, sort_by: Optional[str], ascending: bool
+) -> pd.DataFrame:
+    if sort_by == "ticker":
+        return frame.sort_index(ascending=ascending, kind="stable")
+    if sort_by and sort_by in frame.columns:
+        return frame.sort_values(sort_by, ascending=ascending, kind="stable")
+    return frame
 
 
 async def _on_fetch_threads(work: Any, threads: int) -> Any:
@@ -463,18 +477,28 @@ async def screen_stocks_async(
         DataFactory.get_provider(source) if source else DataFactory.get_provider()
     )
 
-    # Pre-fetch SPY once for the whole batch when beta filters are active
+    # Compute the benchmark returns once for the whole universe.
     spy_df: Optional[pd.DataFrame] = None
+    spy_returns: Optional[pd.Series] = None
     if "beta_max" in filters or "beta_min" in filters:
         try:
             spy_df = await provider.get_ohlcv_async("SPY", start, end)
+            spy_returns = spy_df["Close"].pct_change(fill_method=None).dropna()
         except Exception:
             spy_df = None
 
     pe_bases: Dict[str, str] = {}
     tasks = [
         _fetch_ticker_data(
-            provider, ticker, start, end, filters, spy_df, min_beta_obs, pe_bases
+            provider,
+            ticker,
+            start,
+            end,
+            filters,
+            spy_df,
+            min_beta_obs,
+            pe_bases,
+            spy_returns=spy_returns,
         )
         for ticker in tickers
     ]
@@ -497,8 +521,7 @@ async def screen_stocks_async(
         df = pd.DataFrame()
     else:
         df = pd.DataFrame(passing).set_index("ticker")
-        if sort_by and sort_by in df.columns:
-            df = df.sort_values(sort_by, ascending=ascending)
+        df = _sort_screen(df, sort_by, ascending)
 
     df.attrs["failed_filters"] = failed_filters
     df.attrs["failed_tickers"] = failed_tickers
@@ -724,7 +747,7 @@ def screen_stocks(
 
     n = len(tickers)
 
-    if n_workers is None:
+    if n_workers is None or n == 0:
         n_workers = 1
     if n_workers > 1:
         held = _process_state_a_worker_would_drop(source)
@@ -804,13 +827,12 @@ def screen_stocks(
         failed_tickers.update(df.attrs.get("failed_tickers", {}))
         pe_bases.update(df.attrs.get("pe_basis", {}))
 
-    non_empty = [df for df in batch_results if not df.empty]
+    # An unfiltered screen has the ticker index but no metric columns.
+    non_empty = [df for df in batch_results if not df.index.empty]
     if not non_empty:
         combined = pd.DataFrame()
     else:
-        combined = pd.concat(non_empty)
-        if sort_by and sort_by in combined.columns:
-            combined = combined.sort_values(sort_by, ascending=ascending)
+        combined = _sort_screen(pd.concat(non_empty), sort_by, ascending)
 
     combined.attrs["failed_filters"] = failed_filters
     combined.attrs["failed_tickers"] = failed_tickers

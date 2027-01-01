@@ -904,12 +904,13 @@ def _to_utc(value: Union[str, datetime], *, end_of_day: bool) -> datetime:
     """
     if isinstance(value, datetime):
         moment = value
-        bare = False
     else:
         text = str(value).strip()
-        bare = len(text) == 10
         try:
             moment = datetime.fromisoformat(text)
+            if "." in text:
+                # datetime silently truncates a nanosecond vendor boundary.
+                moment = pd.Timestamp(text)
         except ValueError as exc:
             raise ValidationError(
                 f"{value!r} is not an ISO date or datetime: {exc}"
@@ -917,11 +918,40 @@ def _to_utc(value: Union[str, datetime], *, end_of_day: bool) -> datetime:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     moment = moment.astimezone(timezone.utc)
-    if end_of_day and (
-        bare or (moment.hour, moment.minute, moment.second) == (0, 0, 0)
-    ):
+    if end_of_day and _cache._is_bare_date(value):
         moment = moment + timedelta(days=1)
     return moment
+
+
+def _vendor_stamp(value: datetime, fmt: str) -> str:
+    """Use the same precision for the quote, gate and actual range request."""
+    stamp = value.strftime(fmt)
+    if "%S" in fmt:
+        nanos = value.microsecond * 1000 + getattr(value, "nanosecond", 0)
+        if nanos:
+            stamp += f".{nanos:09d}".rstrip("0")
+    return stamp
+
+
+def _request_window(schema, start_date, end_date):
+    """Convert an inclusive bar cutoff into a half-open vendor window once."""
+    start = _to_utc(start_date, end_of_day=False)
+    end = _to_utc(end_date, end_of_day=True)
+    if schema == "ohlcv-1d":
+        # Daily keys are local calendar dates. UTC conversion can otherwise
+        # move a Tokyo midnight into a different file from the date queried.
+        start = _to_utc(_cache._norm_date(start_date), end_of_day=False)
+        end = _to_utc(_cache._norm_date(end_date), end_of_day=True)
+    width = None if _cache._is_bare_date(end_date) else _BAR_WIDTH.get(schema)
+    if end < start or (end == start and width is None):
+        raise ValidationError(
+            f"empty window: start {start_date!r} is not before end "
+            f"{end_date!r} (the end date is INCLUSIVE, so a same-day "
+            "request is valid and this is not one)."
+        )
+    if width is not None:
+        end += width
+    return start, end
 
 
 def _record(
@@ -1057,7 +1087,7 @@ def _cme_trade_date_bars(hourly: pd.DataFrame) -> pd.DataFrame:
         return hourly
     local = pd.DatetimeIndex(hourly.index).tz_convert(_CME_TIMEZONE).tz_localize(None)
     dates = (local + _CME_ROLL).normalize()
-    weekday = np.asarray(dates.weekday)
+    weekday = np.asarray(dates.day_of_week)
     carry = np.where(weekday == 5, 2, np.where(weekday == 6, 1, 0))
     dates = dates + pd.to_timedelta(carry, unit="D")
     grouped = hourly.groupby(dates, sort=True)
@@ -1714,7 +1744,7 @@ class DatabentoProvider(DataProvider):
         client = self._get_client()
 
         def _call(request_end: datetime, fmt: str) -> pd.DataFrame:
-            begin, finish = start.strftime(fmt), request_end.strftime(fmt)
+            begin, finish = _vendor_stamp(start, fmt), _vendor_stamp(request_end, fmt)
             gate = request_gate()
             if gate is not None:
                 request = BillableRequest(
@@ -1833,21 +1863,7 @@ class DatabentoProvider(DataProvider):
         """
         route = self.resolve_symbol(symbol)
         raw = route.raw
-        start = _to_utc(start_date, end_of_day=False)
-        end = _to_utc(end_date, end_of_day=True)
-        if end <= start:
-            raise ValidationError(
-                f"empty window: start {start_date!r} is not before end "
-                f"{end_date!r} (the end date is INCLUSIVE, so a same-day "
-                "request is valid and this is not one)."
-            )
-        width = _BAR_WIDTH.get(schema)
-        if width is not None and end == _to_utc(end_date, end_of_day=False):
-            # An explicit intraday end, sent to a half-open range: one bar
-            # more, so the bar AT the end is served (see `_BAR_WIDTH`). It
-            # is added before the edge clamp in `_range`, which still pulls
-            # it back to what the dataset has published.
-            end = end + width
+        start, end = _request_window(schema, start_date, end_date)
 
         span = f"({schema}) between {start:%Y-%m-%d} and {end:%Y-%m-%d}"
         empty: List[str] = []
@@ -2086,6 +2102,11 @@ class DatabentoProvider(DataProvider):
             served = _with_attrs(cached.copy(), cached.attrs)
             served = self._sessions_only(served, symbol, interval)
             return disclose_served(served, symbol, interval, _bar_clock(symbol, served))
+        if interval == "1d":
+            # Futures turn daily requests into an hourly range. Carry the
+            # date-only convention to that lower layer, including midnight.
+            _request_window(schema, start_date, end_date)
+            start_date, end_date = start_str, end_str
         result, preferred, complete = self._fetch_ohlcv_uncached(
             symbol, start_date, end_date, interval, schema, start_str, end_str, route
         )
@@ -2204,6 +2225,7 @@ class DatabentoProvider(DataProvider):
             frame = _read_cached_ohlcv(path, interval, start_str, end_str)
             if frame is None:
                 return None
+            self._require_unique_bars(frame, symbol, interval)
             frame.attrs["dataset"] = dataset
             frame.attrs["provider"] = "databento"
             _record(
@@ -2390,6 +2412,7 @@ class DatabentoProvider(DataProvider):
                 path, interval, start_str, day_str, settled_only=True
             )
             if frame is not None:
+                self._require_unique_bars(frame, symbol, interval)
                 part = (day, frame)
                 break
         if part is None:
@@ -2714,7 +2737,22 @@ class DatabentoProvider(DataProvider):
             out["Volume"] = out["Volume"].astype("int64")
         if listed is not None:
             listed.append(pd.DatetimeIndex(out.index))
-        return trim_to_inclusive_end(out, end_date, interval)
+        out = trim_to_inclusive_end(out, end_date, interval)
+        self._require_unique_bars(out, symbol, interval)
+        return out
+
+    @staticmethod
+    def _require_unique_bars(out: pd.DataFrame, symbol: str, interval: str) -> None:
+        # OPRA can publish one bar per venue for the same contract and
+        # minute. Neither publisher order nor volume orders the first and
+        # last trades. Never choose a close by row order or buy more data.
+        if out.index.has_duplicates:
+            stamp = out.index[out.index.duplicated()][0]
+            raise NonRetryableAPIError(
+                f"Databento returned multiple {interval} bars for {symbol!r} "
+                f"at {stamp}. Overlapping publisher bars cannot determine one "
+                "open and close. Use a single publisher or aggregate timestamped trades."
+            )
 
     @staticmethod
     def _to_ohlcv(frame: pd.DataFrame, symbol: str) -> pd.DataFrame:
@@ -3078,14 +3116,7 @@ class DatabentoProvider(DataProvider):
         `VendorUnavailableError` rather than pricing the next dataset: that
         would be the size of a different request.
         """
-        start = _to_utc(start_date, end_of_day=False)
-        end = _to_utc(end_date, end_of_day=True)
-        if end <= start:
-            raise ValidationError(
-                f"empty window: start {start_date!r} is not before end "
-                f"{end_date!r} (the end date is INCLUSIVE, so a same-day "
-                "request is valid and this is not one)."
-            )
+        start, end = _request_window(schema, start_date, end_date)
         route = self.resolve_symbol(symbol)
         candidates = (
             [str(dataset)]
@@ -3124,8 +3155,8 @@ class DatabentoProvider(DataProvider):
                     schema=request_schema,
                     symbols=[route.raw],
                     stype_in=route.stype_in,
-                    start=window[0].strftime(fmt),
-                    end=window[1].strftime(fmt),
+                    start=_vendor_stamp(window[0], fmt),
+                    end=_vendor_stamp(window[1], fmt),
                 )
 
             try:

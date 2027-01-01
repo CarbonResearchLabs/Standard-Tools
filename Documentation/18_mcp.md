@@ -171,7 +171,7 @@ that most often causes the disconnect.
 ## Choosing what to serve
 
 The catalog contains 298 tools. Their input schemas and descriptions
-use 841,892 bytes, about 210,473 tokens at four bytes per token.
+use 841,722 bytes, about 210,430 tokens at four bytes per token.
 At full detail, MCP tool objects average 3,024 bytes with annotations.
 
 Two flags control the scope.
@@ -187,19 +187,19 @@ sqt-mcp --print-budget
 ```
 runtime              tools    bytes   ~tokens
 modeling                41  252,519    63,129
-backtest                35  105,351    26,337
-research                46   76,380    19,095
+backtest                35  105,039    26,259
+research                46   76,386    19,096
 portfolio               23   58,108    14,527
 allocation              11   57,056    14,264
 feature_lab             11   54,028    13,507
 delta_one               18   46,746    11,686
-derivatives             21   44,984    11,246
+derivatives             21   45,120    11,280
 data                    21   37,336     9,334
 microstructure          17   31,693     7,923
 equity                  20   27,953     6,988
 meta                    25   25,966     6,491
 finance                  9   23,772     5,943
-all                    298  841,892   210,473
+all                    298  841,722   210,430
 
   a client is served ONE runtime: modeling is the most expensive at 252,519 bytes (30% of the total).
 
@@ -209,9 +209,9 @@ portfolio_risk          23   58,108    14,527
 allocation              11   57,056    14,264
 feature_lab             11   54,028    13,507
 backtest_execution      12   49,737    12,434
-backtest_validation     21   46,913    11,728
 delta_one               18   46,746    11,686
-derivatives             21   44,984    11,246
+backtest_validation     21   46,601    11,650
+derivatives             21   45,120    11,280
 quant_research          30   44,450    11,112
 data                    21   37,336     9,334
 microstructure          17   31,693     7,923
@@ -222,7 +222,7 @@ discovery               17   18,034     4,508
 custom_signal            2    8,701     2,175
 provenance               8    7,932     1,983
 fundamentals             7    6,265     1,566
-screener                 2    3,018       754
+screener                 2    3,024       756
 ```
 
 The largest runtime is `modeling` at 247 KiB of input schemas

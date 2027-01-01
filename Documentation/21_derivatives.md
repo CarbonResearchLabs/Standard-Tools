@@ -28,6 +28,17 @@ Supply `underlying`, `expiry_time`, `strike`, `option_type`, `exercise_style`
 and `multiplier` on each row or in `definitions_path` keyed by contract
 and availability time. Every timestamp needs a timezone.
 
+When both clocks tie for the same contract, supply `quote_sequence` as a
+nonnegative integer on every row. Capture the sequence in the original
+feed order before filtering or sorting. The highest sequence wins only
+within a tie. Without a reliable ordering, the snapshot rejects the tie.
+
+For [OPRA definitions](https://databento.com/docs/datasets/opra-pillar),
+interpret the expiration as a date and determine the settlement time and
+time zone from the contract. Verify the deliverable, especially for
+adjusted contracts. The DBN value `2147483647` for an unspecified
+multiplier is invalid for valuation.
+
 `build_option_chain` takes a single underlying and an explicit decision
 time. Supply spot and continuously compounded annual rates known at that
 instant. The snapshot respects publication times as well as quote times.

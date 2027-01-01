@@ -104,6 +104,22 @@ class TestTheFractionIsTheClosedForm:
         assert any("SHORTS" in w for w in out["warnings"])
         assert out["by_fraction"][0]["leverage"]["s"] < 0
 
+    def test_a_short_in_a_correlated_portfolio_can_have_positive_excess_return(self):
+        # A hedge can reduce portfolio variance despite its positive mean.
+        asset = _exact(756, 0.8, 0.15, seed=1)
+        hedge = asset - asset.mean() + _exact(756, 0.1, 0.06, seed=2)
+        out = kelly_report(
+            pd.DataFrame({"asset": asset, "hedge": hedge}),
+            periods_per_year=P,
+            n_bootstrap=0,
+        )
+        row = out["by_stream"]["hedge"]
+        assert row["mean_excess_return"] > 0 and row["kelly_fraction"] < 0
+        note = next(w for w in out["warnings"] if "SHORTS" in w)
+        assert "'hedge'" in note and "covariances" in note
+        assert "negative mean excess return" not in note
+        assert "long-only Kelly holding is none" not in note
+
 
 class TestTheUncertaintyMatchesSimulation:
     S, SIGMA, YEARS, DRAWS = 0.5, 0.10, 5, 4000

@@ -79,6 +79,17 @@ class TestMonteCarloTradePaths:
         if result["observed_max_drawdown"] > result["p05_max_drawdown"]:
             assert any("lucky ordering" in w for w in result["warnings"])
 
+    def test_drawdown_rank_counts_strictly_shallower_reshuffles(self):
+        # Alternating gains and losses keep the observed path near the peak.
+        # Random permutations can cluster those losses into a deeper drawdown.
+        trades = np.tile([0.1, -0.05], 30)
+        result = monte_carlo_trade_paths(trades, n_paths=300, seed=7)
+        rank = result["observed_drawdown_percentile"]
+        assert rank < 5
+        note = next(w for w in result["warnings"] if "lucky ordering" in w)
+        assert f"{rank:.1f}% of reshuffled paths had a shallower" in note
+        assert f"{result['p05_max_drawdown']:.1%}" in note
+
     def test_it_declares_what_reshuffling_destroys(self):
         """Reordering removes real between-trade dependence, so the
         distribution is optimistic about clustering. That has to be said."""
@@ -221,6 +232,24 @@ class TestExposureAttribution:
         assert result["passive_contribution"] == pytest.approx(
             result["total_mean_return"], rel=1e-12
         )
+
+    @pytest.mark.parametrize("flat", ["returns", "exposure"])
+    def test_constant_non_binary_fraction_has_no_covariance_or_correlation(self, flat):
+        market = self._market()
+        exposure = np.full(market.size, 0.3)
+        if flat == "returns":
+            market, exposure = np.full(market.size, 0.003), np.sign(market)
+        result = exposure_attribution(market, exposure)
+        assert result["timing_contribution"] == 0
+        assert result["passive_contribution"] == result["total_mean_return"]
+        assert result["exposure_return_correlation"] is None
+        assert not any("NEGATIVE" in w for w in result["warnings"])
+
+    def test_a_profitable_short_is_not_described_as_a_rising_asset(self):
+        market = np.tile([-0.03, 0.01], 30)
+        result = exposure_attribution(market, -np.ones_like(market))
+        assert result["passive_contribution"] > 0
+        assert all("asset that rose" not in w for w in result["warnings"])
 
     def test_perfect_timing_is_almost_entirely_timing(self):
         market = self._market()

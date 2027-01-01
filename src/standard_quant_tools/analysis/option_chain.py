@@ -81,8 +81,11 @@ def _visible(
     frame["available_time"] = available[visible]
     # Parquet dictionary encoding can arrive as an ordered categorical.
     # Compare and order identifiers by value, independent of file encoding.
-    ids = frame["contract_id"].astype(object)
-    if not all(map(_identifier, ids)):
+    ids = frame["contract_id"]
+    # A large tape repeats the same identifiers many thousands of times.
+    # Native string columns are homogeneous. Validate their dictionary once.
+    distinct = ids.unique() if isinstance(ids.dtype, pd.StringDtype) else ids
+    if not all(map(_identifier, distinct)):
         raise ValidationError(
             f"{name}.contract_id must contain nonempty strings without surrounding whitespace."
         )
@@ -99,16 +102,30 @@ def _snapshot(
     from standard_quant_tools.modeling.derivative_variance import _utc
 
     embedded = definitions is None
-    tape = _visible(quotes, _QUOTE + _TERMS if embedded else _QUOTE, cutoff, "quotes")
+    fields = _QUOTE + _TERMS if embedded else _QUOTE
+    sequence = isinstance(quotes, pd.DataFrame) and "quote_sequence" in quotes
+    if sequence:
+        fields += ("quote_sequence",)
+    tape = _visible(quotes, fields, cutoff, "quotes")
     if tape.empty:
         raise ValidationError("No quotes were available by as_of.")
     tape["quote_time"] = _utc(tape["quote_time"], "quotes.quote_time")
     if (tape["available_time"] < tape["quote_time"]).any():
         raise ValidationError("quotes.available_time cannot precede quote_time.")
     key = ["contract_id", "quote_time", "available_time"]
+    if sequence:
+        ordering = tape["quote_sequence"]
+        if (
+            not pd.api.types.is_integer_dtype(ordering)
+            or ordering.isna().any()
+            or (ordering < 0).any()
+        ):
+            raise ValidationError("quote_sequence must contain nonnegative integers.")
+        key.append("quote_sequence")
     if tape.duplicated(key).any():
         raise ValidationError(
-            "Ambiguous quotes with the same contract_id, quote_time and available_time."
+            "Ambiguous quotes with the same contract_id, quote_time and available_time. "
+            "Preserve the feed's original order with a distinct integer quote_sequence for each tie."
         )
     if embedded:
         # A late replay of an older quote cannot change a contract's terms.
@@ -127,8 +144,14 @@ def _snapshot(
     # Last event time wins. Publication time resolves a revision to that
     # event. Pick the row before any quality screen so a new bad quote
     # cannot silently resurrect an older good one.
+    # Select the last exchange event per contract in one linear pass.
+    # Only the surviving candidates need sorting for corrections and ties.
+    latest = tape.groupby("contract_id", sort=False, observed=True)[
+        "quote_time"
+    ].transform("max")
     panel = (
-        tape.sort_values(key)
+        tape.loc[tape["quote_time"].eq(latest)]
+        .sort_values(key)
         .drop_duplicates("contract_id", keep="last")
         .reset_index(drop=True)
     )
@@ -250,7 +273,9 @@ def build_option_chain(
     (european or american) and multiplier on each row or in a separate
     definitions table keyed by contract_id and available_time. Identifiers
     are exact strings. Timestamps require explicit zones. A definition takes
-    effect when published. A change requires a fresh quote.
+    effect when published. A change requires a fresh quote. If both clocks
+    tie for a contract, supply an integer quote_sequence preserving feed
+    order. Larger values win within a tie, never across distinct times.
 
     Supply spot and continuously compounded annual decimal rates known at
     as_of. Prices and Greeks are per unit of underlying. Expiries use ACT/365F
@@ -317,7 +342,9 @@ def build_option_chain(
     panel["relative_spread"] = (ask - bid) / panel["mid"]
     invalid_terms = (
         ~panel["strike"].between(0.0, 1e12, inclusive="right")
-        | ~(panel["multiplier"] > 0)
+        # The DBN int32 maximum denotes an unspecified contract multiplier.
+        # Multiplying exposure by that sentinel would dwarf the entire book.
+        | ~panel["multiplier"].between(0, np.iinfo(np.int32).max, inclusive="neither")
         | ~known_side
         | ~panel["exercise_style"].isin(["european", "american"])
         | (years > 100)

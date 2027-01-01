@@ -1076,8 +1076,8 @@ class ScreenerInput(BaseModel):
     sort_by: Optional[str] = Field(
         None,
         description=(
-            "Column of the passing rows to sort by, e.g. 'pe_ratio' or "
-            "'rsi'. Which columns exist depends on which filters ran, so a "
+            "Column of the passing rows to sort by, e.g. 'ticker', "
+            "'forward_pe' or 'rsi_14'. Available metrics depend on the filters, so a "
             "name is checked against the real result and a column this "
             "screen did not produce is REFUSED by name rather than ignored. "
             "None (the default) returns the tickers in input order."

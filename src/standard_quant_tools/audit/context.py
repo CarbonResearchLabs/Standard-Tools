@@ -173,6 +173,13 @@ class _ReplaySources(list):
     def __init__(self, legacy: Optional[Dict[Tuple[str, str, str, str], str]] = None):
         super().__init__()
         self.legacy: Dict[Tuple[str, str, str, str], str] = dict(legacy or {})
+        self.checked_publications: Optional[List[str]] = None
+
+
+def _replay_publications() -> Optional[List[str]]:
+    """Only a direct replay of a successful record may compare stored outputs."""
+    sources = _data_sources_var.get()
+    return sources.checked_publications if isinstance(sources, _ReplaySources) else None
 
 
 def recording_data_access() -> bool:

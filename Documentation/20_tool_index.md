@@ -880,7 +880,7 @@ Monte Carlo forward simulation of a portfolio's future equity paths via moving-b
 
 #### `run_monte_carlo_trade_paths`
 
-The distribution of outcomes the same edge could have produced, by RESHUFFLING the trades. A strategy with a 20% backtested drawdown does not have a 20% drawdown -- it has a distribution of them, and the backtested one is a single draw that routinely sits near the middle while the 95th percentile is half again as deep. Sizing so the backtested drawdown is survivable is sizing on the median outcome, and half of all realizations are worse. Reshuffles rather than resamples with replacement, so every path holds the same trades and ends at the same total return -- which isolates SEQUENCE risk from edge uncertainty instead of mixing the two.
+Measure drawdown risk by reshuffling the same trades. The backtest shows one ordering. Compare its drawdown with the 5th percentile of signed drawdowns to see how much deeper the loss could be if losing trades clustered. Each path uses every trade once and ends at the same total return, so the distribution measures sequence risk.
 
 **Required:** `trade_returns`\
 **Optional:** `n_paths`, `seed`, `starting_equity`
