@@ -2,6 +2,17 @@
 
 ## 2027-01-01 — Native scheduling, model panels and tool startup
 
+- Preserved saved logistic model specifications across scikit-learn
+  versions. The estimator and spline classifier now share a constructor
+  that translates regularization settings and avoids unsupported worker
+  arguments. Checked fitted probabilities on 1.7.2, 1.9.0 and 1.10.0.
+- Fixed Python 3.10 parsing of Databento UTC timestamps and fractional
+  seconds. Dataset coverage and requests now share timestamp parsing.
+  Portfolio validation confirms duplicate labels on sliced pandas
+  indices before rejecting a valid set of tickers.
+- Expanded blocked-import checks to all 29 native probes and verified
+  that installed wheels contain the standalone audit verifier.
+
 - Bounded OpenMP teams by independent iterations. Fixed overflow in the
   work threshold and ignored malformed environment overrides. Python
   auto budgets use process affinity and the number of jobs.

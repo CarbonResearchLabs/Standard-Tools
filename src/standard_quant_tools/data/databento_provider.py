@@ -893,6 +893,12 @@ def _not_found_symbols(store: Any) -> Set[str]:
         return set()
 
 
+_FRACTIONAL_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"\.[0-9]{1,9}(?:Z|[+-][0-9]{2}:?[0-9]{2})?"
+)
+
+
 def _to_utc(value: Union[str, datetime], *, end_of_day: bool) -> datetime:
     """
     Parse a boundary, honouring this library's INCLUSIVE end-date contract.
@@ -907,10 +913,22 @@ def _to_utc(value: Union[str, datetime], *, end_of_day: bool) -> datetime:
     else:
         text = str(value).strip()
         try:
-            moment = datetime.fromisoformat(text)
-            if "." in text:
-                # datetime silently truncates a nanosecond vendor boundary.
-                moment = pd.Timestamp(text)
+            # Python 3.10 rejects the ISO UTC suffix and accepts only
+            # three or six fractional digits. Keep the cheap datetime
+            # parser for whole seconds and preserve nanoseconds directly.
+            if "." in text or "," in text:
+                # The common vendor form needs only the scalar parser.
+                # Use explicit ISO parsing for other fractional formats.
+                if _FRACTIONAL_TIMESTAMP.fullmatch(text):
+                    moment = pd.Timestamp(text)
+                else:
+                    moment = pd.to_datetime(text, format="ISO8601")
+                    if pd.isna(moment):
+                        raise ValueError("missing timestamp")
+            else:
+                if text.endswith("Z"):
+                    text = text[:-1] + "+00:00"
+                moment = datetime.fromisoformat(text)
         except ValueError as exc:
             raise ValidationError(
                 f"{value!r} is not an ISO date or datetime: {exc}"
@@ -1407,8 +1425,10 @@ class DatabentoProvider(DataProvider):
                 self._range_errors[dataset] = str(exc)
             return None
         try:
-            start = datetime.fromisoformat(str(meta["start"]).replace("Z", "+00:00"))
-            end = datetime.fromisoformat(str(meta["end"]).replace("Z", "+00:00"))
+            # Metadata already describes half-open bounds, even for
+            # date-only endpoints. Reuse the same precision and UTC rules.
+            start = _to_utc(meta["start"], end_of_day=False)
+            end = _to_utc(meta["end"], end_of_day=False)
         except (KeyError, TypeError, ValueError) as exc:
             logger.warning("databento range for %s is unreadable: %s", dataset, exc)
             with self._lock:

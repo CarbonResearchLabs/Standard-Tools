@@ -65,6 +65,61 @@ def _spec(max_parallelism: int) -> ModelSpec:
     )
 
 
+@pytest.mark.parametrize(
+    "solver, penalty, ratio",
+    [
+        ("liblinear", "l1", 1.0),
+        ("lbfgs", "l2", 0.0),
+        ("saga", "elasticnet", 0.35),
+        ("saga", "l1", 1.0),
+        ("lbfgs", None, 0.0),
+    ],
+)
+def test_logistic_budget_and_saved_penalties_fit(solver, penalty, ratio):
+    import warnings
+    from inspect import signature
+
+    from sklearn.linear_model import LogisticRegression
+
+    from standard_quant_tools.modeling.estimators.registry import validate_params
+
+    params = dict(solver=solver, penalty=penalty, C=2.5, max_iter=500)
+    if penalty == "elasticnet":
+        params["l1_ratio"] = ratio
+    validate_params("classification", "logistic", params)
+    original = dict(params)
+    rng = np.random.default_rng(19)
+    x = rng.normal(size=(200, 5))
+    y = (x[:, 0] - x[:, 3] + rng.normal(size=200) > 0).astype(int)
+    arguments = signature(LogisticRegression).parameters
+    modern = "penalty" not in arguments or arguments["penalty"].default == "deprecated"
+    reference = dict(solver=solver, max_iter=500, random_state=71)
+    if modern:
+        reference["l1_ratio"] = ratio
+        if "alpha" in arguments:
+            reference["alpha"] = 0.0 if penalty is None else 0.4
+        else:
+            reference["C"] = np.inf if penalty is None else 2.5
+    else:
+        reference.update(params)
+        if penalty is None:
+            reference.pop("C")
+    # The SDK may warn about an explicitly requested solver. Preserve
+    # that choice and require exactly the warnings of the direct fit.
+    with warnings.catch_warnings(record=True) as baseline:
+        warnings.simplefilter("always")
+        expected = LogisticRegression(**reference).fit(x, y)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        actual = _instantiate(LogisticRegression, params, 71, n_jobs=3)
+        actual.fit(x, y)
+    assert [str(w.message) for w in recorded] == [str(w.message) for w in baseline]
+    assert params == original
+    jobs = None if modern or solver == "liblinear" else 3
+    assert getattr(actual, "n_jobs", None) == jobs
+    np.testing.assert_array_equal(actual.predict_proba(x), expected.predict_proba(x))
+
+
 class TestTheKnob:
     def test_it_reaches_an_estimator_that_accepts_it_and_never_overrides_params(self):
         assert _instantiate(RandomForestRegressor, {}, 0, n_jobs=3).n_jobs == 3

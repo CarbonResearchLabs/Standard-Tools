@@ -380,6 +380,14 @@ class TestTheInclusiveEndDate:
             2026, 3, 2, 15, 30, tzinfo=timezone.utc
         )
 
+    def test_dataset_coverage_preserves_utc_nanoseconds_and_exclusive_end(self):
+        first = "2024-02-29T19:00:00.000000001-05:00"
+        last = "2024-03-02T00:00:00Z"
+        client = StubClient({CONSOLIDATED: (first, last)})
+        start, end = _provider(client)._available_range(CONSOLIDATED)
+        assert start == pd.Timestamp("2024-03-01T00:00:00.000000001Z")
+        assert end == datetime(2024, 3, 2, tzinfo=timezone.utc)
+
     def test_an_unparseable_date_is_refused(self) -> None:
         with pytest.raises(ValidationError, match="ISO date"):
             _to_utc("last tuesday", end_of_day=False)

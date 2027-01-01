@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from inspect import signature
 from typing import Any
 
 import numpy as np
 from scipy.interpolate import BSpline
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
-from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.linear_model import Ridge
 from sklearn.utils.validation import check_is_fitted
 
 from standard_quant_tools.error import ValidationError
 
 from ._numerics import matrix, vector, weights
 from .bounds import EstimatorParamSchema, ParamBound
+from .classification import build_logistic
 from .registry import EstimatorCost, register_estimator, validate_params
 from .workspace import check_size, spline_width
 
@@ -74,12 +74,7 @@ class _AdditiveSpline(BaseEstimator):
                 raise ValidationError(
                     "spline classification needs both binary labels 0 and 1."
                 )
-            # sklearn 1.10 names the penalty strength directly. Earlier
-            # releases use the reciprocal C.
-            if "alpha" in signature(LogisticRegression).parameters:
-                head = LogisticRegression(alpha=self.alpha, max_iter=300)
-            else:
-                head = LogisticRegression(C=1.0 / self.alpha, max_iter=300)
+            head = build_logistic({"alpha": self.alpha, "max_iter": 300})
         self.head_ = head.fit(self._design(X), y, sample_weight=w)
         self.n_features_in_ = X.shape[1]
         return self

@@ -377,6 +377,13 @@ def _raise_portfolio_error(
     raise ValidationError(f"portfolio simulation failed with status {status}")
 
 
+def _has_duplicate_labels(labels: pd.Index) -> bool:
+    # pandas 2.x can inherit a stale duplicate flag when slicing a
+    # non-unique Index down to unique labels. Confirm positive flags on
+    # the actual labels. The common unique case needs no extra mask.
+    return labels.has_duplicates and bool(labels.duplicated().any())
+
+
 def run_portfolio_simulation(
     price_data: Dict[str, pd.DataFrame],
     target_weights: pd.DataFrame,
@@ -677,13 +684,13 @@ def run_portfolio_simulation(
     tickers = list(target_weights.columns)
     if not tickers:
         raise ValidationError("target_weights has no ticker columns — empty universe")
-    if target_weights.columns.has_duplicates:
+    if _has_duplicate_labels(target_weights.columns):
         raise ValidationError("target_weights has duplicate ticker columns.")
     if target_weights.empty:
         raise ValidationError(
             "target_weights has no rebalance dates — nothing to simulate"
         )
-    if target_weights.index.has_duplicates:
+    if _has_duplicate_labels(target_weights.index):
         dupes = (
             target_weights.index[target_weights.index.duplicated()].unique().tolist()
         )
@@ -708,9 +715,9 @@ def run_portfolio_simulation(
     # instead of a scalar, so float() raises a bare TypeError from deep inside
     # the per-bar loop with no indication of which ticker or date caused it.
     for t in tickers:
-        if price_data[t].columns.has_duplicates:
+        if _has_duplicate_labels(price_data[t].columns):
             raise ValidationError(f"price_data[{t!r}] has duplicate columns.")
-        if price_data[t].index.has_duplicates:
+        if _has_duplicate_labels(price_data[t].index):
             dupes = (
                 price_data[t].index[price_data[t].index.duplicated()].unique().tolist()
             )
@@ -808,7 +815,7 @@ def run_portfolio_simulation(
     if tradable is not None:
         if (
             not tradable.index.equals(master_index)
-            or tradable.columns.has_duplicates
+            or _has_duplicate_labels(tradable.columns)
             or set(tradable.columns) != set(tickers)
             or not all(pd.api.types.is_bool_dtype(dtype) for dtype in tradable.dtypes)
             or tradable.isna().to_numpy().any()

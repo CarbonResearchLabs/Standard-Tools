@@ -26,6 +26,7 @@ from sklearn.ensemble import (
     RandomForestClassifier,
     RandomForestRegressor,
 )
+from sklearn.linear_model import LogisticRegression
 
 from standard_quant_tools._blas import single_threaded_blas
 from standard_quant_tools.error import ValidationError
@@ -39,6 +40,7 @@ from .dataset.external_panel import (
     label_end_column_for,
     target_column_for,
 )
+from .estimators.classification import build_logistic
 from .estimators.registry import (
     estimator_cost,
     get_estimator_class,
@@ -877,17 +879,15 @@ def _instantiate(
     9.4 CPU-seconds in 2.4 s under a one-thread limit -- so its share is
     handed to it explicitly, one included.
     """
+    jobs = int(n_jobs) if n_jobs and (int(n_jobs) > 1 or exact_n_jobs) else None
+    if cls is LogisticRegression:
+        return build_logistic(dict(params, random_state=random_seed), jobs)
     sig = inspect.signature(cls.__init__)
     kwargs = dict(params)
     if "random_state" in sig.parameters:
         kwargs["random_state"] = random_seed
-    if (
-        n_jobs
-        and (int(n_jobs) > 1 or exact_n_jobs)
-        and "n_jobs" in sig.parameters
-        and "n_jobs" not in kwargs
-    ):
-        kwargs["n_jobs"] = int(n_jobs)
+    if jobs is not None and "n_jobs" in sig.parameters:
+        kwargs.setdefault("n_jobs", jobs)
     return cls(**kwargs)
 
 

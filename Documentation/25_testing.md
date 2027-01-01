@@ -149,11 +149,15 @@ compared with 6:54 for the compiled run. The suite has grown since then.
 ### December 2026 verification
 
 On Windows with Python 3.12 and the native extension, pytest collected
-**22,667 tests**. The standard selection includes 20,601 tests and excludes
+**22,673 tests**. The standard selection includes 20,607 tests and excludes
 2,066 cases marked integration, slow or benchmark.
 
-The standard selection ran in groups with 20,532 passes, 69 skips and
-no failures. Native CI verifies the imported file, configuration and digest
+The standard selection ran in groups with 20,538 passes, 69 skips and
+no failures. The total includes six new compatibility tests run with
+the affected suites after the main pass. A separate Python 3.10 run
+with pandas 2.3 and native loading disabled passed 246 and skipped two.
+It exercised UTC and nanosecond Databento windows, portfolio column
+validation, logistic regression and the standalone audit verifier. Native CI verifies the imported file, configuration and digest
 before the suite and again inside pytest. The sanitizer jobs also verify the
 extension's dynamic dependencies. The wheel job clears pytest's default
 source path, so the installed package has to pass independently.
@@ -178,7 +182,7 @@ For the performance audit, Python 3.12 function-entry events covered
 (`da1c250`). These included methods and nested functions. The remaining
 86 included JIT bodies, provider methods, process entry points and
 optional fallbacks. Execution in a child process or compiled code can
-escape this count. The updated source inventory spans 4,345 Python
+escape this count. The updated source inventory spans 4,347 Python
 definitions in 463 modules and 412 C++ definitions in 64 source and
 header files. The C++ count includes the module initializer and excludes
 lambdas. These counts measure inspection scope. They do not establish

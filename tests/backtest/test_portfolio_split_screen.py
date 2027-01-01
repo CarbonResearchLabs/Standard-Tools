@@ -153,6 +153,9 @@ def test_ambiguous_ticker_columns_are_refused_before_matrix_allocation():
     weights = pd.DataFrame([[0.1, 0.2]], index=DATES[:1], columns=["A", "A"])
     with pytest.raises(ValidationError, match="duplicate ticker columns"):
         run_portfolio_simulation(data, weights)
+    # pandas 2.x may carry the parent duplicate flag into this slice.
+    valid = weights.iloc[:, :1]
+    run_portfolio_simulation(data, valid)
     data["A"] = pd.concat([data["A"]["Close"]] * 2, axis=1)
     with pytest.raises(ValidationError, match="duplicate columns"):
-        run_portfolio_simulation(data, weights.iloc[:, :1])
+        run_portfolio_simulation(data, valid)
