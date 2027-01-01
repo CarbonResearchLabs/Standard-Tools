@@ -1,5 +1,6 @@
 #include "sqt/fp_contract.hpp"  // first: no contraction in this unit
 #include "sqt/indicators.hpp"
+#include "sqt/rolling_window.hpp"
 
 #include "sqt/numerics.hpp"
 #include "sqt/omp_policy.hpp"
@@ -565,43 +566,9 @@ void bollinger_bands_into(
     // scratch (same "periodic full recompute" idiom rolling_regression.cpp's
     // rolling_factor_loadings already uses to bound floating-point drift).
     double c = 0.0, Sx = 0.0, Sxx = 0.0;
-    std::size_t since_refresh = 0;
-
-    // ── Non-finite bars ───────────────────────────────────────────────────
-    // A NaN/Inf price is a MISSING observation, and the window it falls in
-    // has no mean or standard deviation -- pandas' rolling(min_periods=
-    // period) reports NaN for exactly those windows, and so does this
-    // kernel (`nan_in_window`).
-    //
-    // Inf is folded in with NaN here, as it is in every kernel in this
-    // file: an Inf entering these sums is unrecoverable, because the
-    // sliding update subtracts it back out as inf - inf = NaN, so an Inf bar
-    // would corrupt every later window exactly the way a NaN does. pandas
-    // reports an Inf mean and a NaN standard deviation for such a window;
-    // this reports NaN for all three bands, which is the same information
-    // without a middle band a caller could plot. The library's entry points
-    // refuse an infinity before it reaches this kernel.
-    //
-    // A period below 2 is refused by those entry points too: the sample
-    // standard deviation of one bar is 0/0, so there are no bands to report,
-    // and this kernel's all-NaN answer for it is what a direct caller sees.
-    //
-    // The second variable is the one that is easy to miss. An O(1) sliding
-    // sum cannot un-add a NaN: `Sx += (prices[i]-c) - (prices[old]-c)`
-    // leaves Sx as NaN forever once a NaN has entered it, because
-    // NaN - NaN is NaN, not 0. So the sums stayed poisoned for up to
-    // `period` further bars after the bad bar had already left the window
-    // -- until the periodic refresh happened to fire -- and the kernel
-    // reported NaN for a stretch of windows containing no bad data at all.
-    // `sums_polluted` records that a non-finite value was ever ADDED to the
-    // running sums, so the moment the window is clean again the sums are
-    // rebuilt from scratch rather than waiting on the refresh cadence.
-    std::size_t nan_in_window = 0;
-    bool        sums_polluted = false;
 
     // ── Finite outliers ───────────────────────────────────────────────────
-    // `sums_polluted` covers a value the sums cannot subtract back out. A
-    // large FINITE print is subtracted out, but it takes the low-order bits
+    // A large finite print can be subtracted out, but it takes low-order bits
     // with it: while it is in the window Sxx is of order print^2, and after
     // `Sxx -= d*d` removes it the remainder carries an absolute error of
     // order eps * print^2. Measured, one 1e8 print among ~100 +/- 0.01
@@ -620,42 +587,19 @@ void bollinger_bands_into(
         const std::size_t end = start + static_cast<std::size_t>(period);
         Sx = 0.0;
         Sxx = 0.0;
-        nan_in_window = 0;
-        for (std::size_t j = start; j < end; ++j) {
-            if (!numerics::is_finite(prices[j])) ++nan_in_window;
-        }
-        // The reference point must itself be finite or it poisons every
-        // shifted value in the window; fall back to 0.0 only when the
-        // window is unevaluable anyway. It is the NEWEST price of the
-        // window: that bar is the last to leave, on exactly the slide the
-        // next periodic refresh fires, so the reference is always a price
-        // inside the current window. The oldest price, used before, left one
-        // slide after the refresh -- and when it was a large print, every
-        // later window was shifted by the print's magnitude until the next
-        // refresh, which is the cancellation the shift exists to prevent.
-        c = numerics::is_finite(prices[end - 1]) ? prices[end - 1] : 0.0;
+        // Use the newest price. It stays inside the window until the
+        // next periodic rebuild, even after a large print rolls out.
+        c = prices[end - 1];
         for (std::size_t j = start; j < end; ++j) {
             const double d = prices[j] - c;
             Sx += d;
             Sxx += d * d;
         }
-        since_refresh = 0;
-        sums_polluted = (nan_in_window > 0);
         peak_Sxx = Sxx;
     };
 
     auto write_bands = [&](std::size_t i) {
         const std::size_t o = i * 3;
-        // A window holding a missing observation has no bands to report.
-        // Returning NaN here (rather than letting the arithmetic below
-        // produce it) also keeps the sums' own pollution state from
-        // leaking into the output for windows that are already clean.
-        if (nan_in_window > 0) {
-            out[o]     = kNaN;
-            out[o + 1] = kNaN;
-            out[o + 2] = kNaN;
-            return;
-        }
         const double mean = c + Sx / W;
         const double raw_var = (Sxx - Sx * Sx / W) / dof;
         // A variance is a sum of squares over dof -- mathematically >= 0, but
@@ -665,10 +609,7 @@ void bollinger_bands_into(
         // exact silent failure the shift-by-reference-point centering above
         // was introduced to prevent, left undetectable if it ever recurred.
         // clamp_near_zero_sumsq clamps genuine noise and throws on anything
-        // larger, so a real regression surfaces instead of hiding. (It
-        // passes NaN/Inf straight through rather than throwing -- but this
-        // lambda has already returned above for any window containing one,
-        // so that path is unreachable from here.)
+        // larger, so a real regression surfaces instead of hiding.
         //
         // The helper returns a non-negative value unchanged whatever its
         // scale, so the scale's division is only paid when raw_var is
@@ -684,37 +625,16 @@ void bollinger_bands_into(
         out[o + 2] = mean - bw;  // lower
     };
 
-    // Seed first window
-    recompute_window(0);
-    write_bands(static_cast<std::size_t>(period) - 1);
-
-    // Slide. size_t throughout (not int): i-period could exceed INT_MAX
-    // for a large series, silently wrapping under int arithmetic.
-    const std::size_t period_sz = static_cast<std::size_t>(period);
-    for (std::size_t i = period_sz; i < n; ++i) {
-        const std::size_t old = i - period_sz;
-        if (!numerics::is_finite(prices[old])) --nan_in_window;
-        if (!numerics::is_finite(prices[i])) { ++nan_in_window; sums_polluted = true; }
-        Sx  += (prices[i] - c) - (prices[old] - c);
-        Sxx += (prices[i] - c) * (prices[i] - c) - (prices[old] - c) * (prices[old] - c);
-        ++since_refresh;
-        // NaN compares false, so a polluted Sxx never becomes the peak or
-        // trips the shrink test; sums_polluted covers that case.
+    auto valid = [&](std::size_t i) { return numerics::is_finite(prices[i]); };
+    auto slide = [&](std::size_t old, std::size_t i) {
+        const double added = prices[i] - c, removed = prices[old] - c;
+        Sx += added - removed;
+        Sxx += added * added - removed * removed;
         if (Sxx > peak_Sxx) peak_Sxx = Sxx;
-
-        // Second condition: the window just became clean but the sums still
-        // carry a NaN/Inf that no subtraction can remove -- rebuild now
-        // instead of reporting NaN until the refresh cadence catches up.
-        // Third: a large finite print has left and taken Sxx's low-order
-        // digits with it (see kShrink above).
-        if (since_refresh >= period_sz ||
-            (nan_in_window == 0 &&
-             (sums_polluted || peak_Sxx > kShrink * Sxx))) {
-            recompute_window(old + 1);
-        }
-
-        write_bands(i);
-    }
+        return peak_Sxx > kShrink * Sxx;
+    };
+    detail::complete_windows(n, static_cast<std::size_t>(period), valid,
+                             recompute_window, slide, write_bands);
 }
 
 std::vector<double> bollinger_bands(
@@ -756,11 +676,8 @@ void stochastic_oscillator_into(
     // from there.
     //
     // ── Missing observations ─────────────────────────────────────────────
-    // `nan_in_window` slides a count of the bars whose high or low is
-    // missing, and a window holding one reports NaN -- matching pandas'
-    // rolling(min_periods=k), where a window containing a missing
-    // observation yields NaN rather than a number computed from whichever
-    // observations happen to be present. A NaN can never be a window
+    // A streak of k finite high/low pairs means every bar in the
+    // current window is usable. A NaN can never be a window
     // extreme: the monotonic deques this kernel used to keep were wrecked by
     // one (every comparison against NaN is false, so it was never popped and
     // blocked the eviction of every stale index behind it), and on a rising
@@ -768,8 +685,7 @@ void stochastic_oscillator_into(
     // construction -- came back as 125, 166.67 and 250. +/-inf counts as
     // missing too: an infinite %K in %D's running sum left every later %D
     // NaN (inf - inf). The library's entry points refuse an infinity before
-    // it gets here, as bollinger_bands_into's note explains for its own
-    // sums; this is what a direct kernel caller sees, and it is the same
+    // it gets here. This is what a direct caller sees and is the same
     // answer a NaN at that bar gives.
     //
     // ── Sliding extremes in blocks of k_period (van Herk / Gil-Werman) ───
@@ -787,60 +703,47 @@ void stochastic_oscillator_into(
     // is finite, and finite doubles that compare equal have equal bits
     // except +0.0 and -0.0, so the extreme's value cannot differ, only a
     // zero's sign. The deques kept the NEWEST of tied extremes at their
-    // front, so a zero low is re-read from the newest zero in the window --
-    // rare, and a select cannot settle it: compilers lower
+    // front. When the minimum is zero, the most recent zero low must
+    // belong to this window. Remember it once to avoid a backwards scan
+    // per window. A select alone cannot settle this because compilers lower
     // `(lo >= x) ? x : lo` to a min instruction that returns the older
     // operand on a tie (MSVC at /fp:precise does). A zero high needs no such
     // look: it reaches %K only through hi - lo with lo <= hi, where its sign
     // either vanishes (lo below zero) or leaves a zero range and a %K of
-    // 0.0. A missing value enters the blocks as -inf for a max and +inf for
-    // a min, the identity of each; only windows the count already reports
-    // as NaN ever span it.
+    // 0.0. Missing values can only affect prefixes and suffixes used by
+    // incomplete windows, whose outputs stay NaN.
     const long long n_ll        = static_cast<long long>(n);
     const long long k_period_ll = k_period;
     const std::size_t k_sz      = static_cast<std::size_t>(k_period);
     constexpr double kInf = std::numeric_limits<double>::infinity();
 
-    auto bar_missing = [&](std::size_t j) {
-        return !numerics::is_finite(high[j]) || !numerics::is_finite(low[j]);
-    };
-    auto newest_zero = [](const double* x, std::size_t first, std::size_t last) {
-        std::size_t j = last;
-        while (j > first && x[j] != 0.0) --j;
-        return x[j];
-    };
+    double newest_zero = 0.0;
+    std::size_t consecutive = 0;
 
     // The previous block's suffix extremes: suffix[2r] is the max of high
     // and suffix[2r + 1] the min of low from its bar r to its end.
     std::vector<double> suffix(numerics::checked_mul(
         k_sz, std::size_t{2}, "stochastic_oscillator: block buffer"));
-    long long nan_in_window = 0;
 
     for (std::size_t b0 = 0; b0 < n; b0 += k_sz) {
         const std::size_t b1 = std::min(n, b0 + k_sz);
         double pre_hi = -kInf, pre_lo = kInf;
         for (std::size_t i = b0; i < b1; ++i) {
-            // long long, not size_t: window_start is negative for the first
-            // k_period - 1 bars.
-            const long long window_start = static_cast<long long>(i) - k_period_ll + 1;
-            if (window_start >= 1 && bar_missing(static_cast<std::size_t>(window_start - 1)))
-                --nan_in_window;
             const double h = high[i], l = low[i];
-            const bool high_ok = numerics::is_finite(h), low_ok = numerics::is_finite(l);
-            if (!high_ok || !low_ok) ++nan_in_window;
-            const double hv = high_ok ? h : -kInf;
-            const double lv = low_ok ? l : kInf;
-            pre_hi = (pre_hi < hv) ? hv : pre_hi;
-            pre_lo = (lv < pre_lo) ? lv : pre_lo;
+            const bool clean = numerics::is_finite(h) && numerics::is_finite(l);
+            consecutive = clean ? consecutive + 1 : 0;
+            if (l == 0.0) newest_zero = l;
+            pre_hi = (pre_hi < h) ? h : pre_hi;
+            pre_lo = (l < pre_lo) ? l : pre_lo;
 
             // A missing CLOSE leaves this bar's %K unevaluable even over a
             // clean window -- including a flat one, which would otherwise
             // report 0.0 for a bar whose close was never observed. The close
             // is read at this bar only, so it does not blank the windows
             // after it.
-            if (window_start < 0 || nan_in_window != 0 || !numerics::is_finite(close[i]))
+            if (consecutive < k_sz || !numerics::is_finite(close[i]))
                 continue;
-            const std::size_t ws = static_cast<std::size_t>(window_start);
+            const std::size_t ws = i + 1 - k_sz;
             double hi = pre_hi, lo = pre_lo;
             if (ws < b0) {  // the window starts in the previous block
                 const std::size_t r = ws - (b0 - k_sz);
@@ -848,19 +751,18 @@ void stochastic_oscillator_into(
                 hi = (hi < sh) ? sh : hi;
                 lo = (sl < lo) ? sl : lo;
             }
-            if (lo == 0.0) lo = newest_zero(low, ws, i);
+            if (lo == 0.0) lo = newest_zero;
             const double rng = hi - lo;
             out[i * 2] = (rng > 0.0) ? 100.0 * (close[i] - lo) / rng : 0.0;
         }
 
         // This block's suffix extremes, for the windows that end in the next.
+        if (b1 == n) break;
         double suf_hi = -kInf, suf_lo = kInf;
         for (std::size_t i = b1; i-- > b0;) {
             const double h = high[i], l = low[i];
-            const double hv = numerics::is_finite(h) ? h : -kInf;
-            const double lv = numerics::is_finite(l) ? l : kInf;
-            suf_hi = (suf_hi < hv) ? hv : suf_hi;
-            suf_lo = (lv < suf_lo) ? lv : suf_lo;
+            suf_hi = (suf_hi < h) ? h : suf_hi;
+            suf_lo = (l < suf_lo) ? l : suf_lo;
             suffix[2 * (i - b0)]     = suf_hi;
             suffix[2 * (i - b0) + 1] = suf_lo;
         }

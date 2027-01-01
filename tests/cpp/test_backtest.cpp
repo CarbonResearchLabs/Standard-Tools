@@ -418,12 +418,22 @@ static void test_trade_log_flip_under_a_two_leg_fill() {
 
 // ── run_strategy_summary() vs run_strategy() ────────────────────────────────
 //
-// run_strategy_summary() is a from-scratch two-pass reimplementation of
-// run_strategy()'s 11 scalar fields with zero equity_curve/strat_ret/
-// trade_rets array allocation. Every field must match run_strategy()'s
-// output exactly (bit-identical, not just close) -- the design guarantees
-// this by construction (see backtest.cpp's comment above the function), and
-// this is the regression test that actually proves it held.
+// The full result retains the curve and reuses consumed price legs for
+// returns. The summary recomputes returns without changing the shared
+// inputs. Their scalar fields must agree bit for bit.
+
+static void test_strategy_rejects_overflowing_workspace() {
+    // Multiplication must fail before allocation or any input reads.
+    const double price = 100.0, signal = 0.0;
+    const std::size_t n = std::numeric_limits<std::size_t>::max() / 2 + 1;
+    bool rejected = false;
+    try {
+        (void)sqt::run_strategy(&price, &signal, n, 10000.0, 0.0, 0.0);
+    } catch (const std::overflow_error&) {
+        rejected = true;
+    }
+    CHECK(rejected);
+}
 
 static double pseudo_random(std::uint64_t& state) {
     state = state * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -554,6 +564,8 @@ static void test_no_trade_ratios_are_undefined_not_inf() {
         auto s = sqt::run_strategy_summary(prices.data(), signals.data(), n,
                                            10000.0, 0.001, 0.0005, 252.0, ref);
         CHECK(r.num_trades == 0);
+        CHECK(std::isnan(r.sharpe_ratio));
+        CHECK(std::isnan(s.sharpe_ratio));
         CHECK(std::isnan(r.sortino_ratio));
         CHECK(std::isnan(r.calmar_ratio));
         CHECK(std::isnan(r.profit_factor));
@@ -1599,6 +1611,30 @@ static void test_portfolio_each_short_pays_its_own_borrow_rate() {
     CHECK_NEAR(eq[n_bars - 1], 1'000'000.0 - fin.borrow_charged, 1e-6);
 }
 
+static void test_portfolio_short_membership_changes_only_at_fills() {
+    // Bar 1 charges both old shorts, bar 2 just one, bar 3 neither.
+    // Check the close-as-fill shortcut against a separate execution matrix.
+    const std::vector<double> prices(8, 100.0), separate(prices);
+    const std::vector<double> weights = {-0.5, -0.5, 0.5, -0.25, 0.5, 0.0};
+    const std::vector<long long> bars = {0, 1, 2};
+    auto c = free_costs();
+    c.initial_capital = 10000.0;
+    c.borrow_fee_bps = 365.0;
+    c.day_basis = 365.0;
+    const auto a = run_portfolio(prices, prices, weights, bars, 4, 2, c);
+    const auto b = run_portfolio(prices, separate, weights, bars, 4, 2, c);
+    CHECK(a.err.status == sqt::kPortfolioOk);
+    CHECK(a.n_executed == 3);
+    CHECK(a.equity == b.equity && a.cash == b.cash);
+    CHECK(a.gross == b.gross && a.net == b.net && a.peak == b.peak);
+    CHECK(a.rebal == b.rebal);
+    CHECK_NEAR(a.equity[1], 9999.0, 1e-10);
+    CHECK_NEAR(a.equity[2], 9999.0 - 9999.0 * 0.25 * 0.0001, 1e-10);
+    CHECK(a.equity[2] == a.equity[3]);
+    CHECK(a.rebal[2] == 2 && a.rebal[5] == 2 && a.rebal[8] == 1);
+    CHECK_NEAR(a.peak, 5000.0, 1e-10);
+}
+
 static void test_portfolio_debit_on_a_levered_book_act_360() {
     // $10m long on $5m of equity, 30 calendar days at 5.30% + 50 bp on
     // ACT/360: $5m borrowed for 30/360 of a year at 5.80%, 24,166.67.
@@ -1664,6 +1700,7 @@ int main() {
     test_strategy_financing_defaults_change_nothing();
     test_strategy_financing_leverage_invariance();
     test_strategy_financing_flat_book_has_no_risk();
+    test_strategy_rejects_overflowing_workspace();
     test_run_strategy_summary_matches_run_strategy_random();
     test_run_strategy_summary_edge_cases();
     test_no_trade_ratios_are_undefined_not_inf();
@@ -1701,6 +1738,7 @@ int main() {
     test_strategy_per_bar_benchmark_moves_the_excess_by_bar();
     test_portfolio_rates_equal_to_the_scalars_are_the_scalars();
     test_portfolio_each_short_pays_its_own_borrow_rate();
+    test_portfolio_short_membership_changes_only_at_fills();
     test_portfolio_debit_on_a_levered_book_act_360();
 
     std::printf("\n%d / %d tests passed.\n",

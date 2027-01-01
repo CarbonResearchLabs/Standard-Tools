@@ -12,6 +12,11 @@ build and compare the medians of the per-process medians, which is what
     python tests/bench/bench_build.py                      # OpenMP default
     SQT_NUM_THREADS=1 python tests/bench/bench_build.py    # serial kernels
     python tests/bench/bench_build.py --json out.json      # machine-readable
+    python tests/bench/bench_build.py --against ../old/src/standard_quant_tools
+
+The optional paired comparison alternates calls with a trusted older build
+using the same extension filename and runtime. It checks exact output before
+timing, discards two warm-up pairs, then reports both medians.
 
 The header prints the build facts (`_sqt_core.__build_info__`), so a result
 file says which build produced it.
@@ -31,10 +36,12 @@ TWO REGIMES, because the runtimes differ in both and a library meets both:
 
 import argparse
 import gc
+import importlib.util
 import json
 import os
 import statistics
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -92,13 +99,15 @@ def cases():
 
     # rolling regression: serial, the AVX2+FMA reduction on a capable CPU
     y, x = prices(200_000, 2), prices(200_000, 3)
-    case("rolling_beta n=200k w=60", False, lambda: c.rolling_beta(y, x, 60))
-    case("rolling_beta n=200k w=252", False, lambda: c.rolling_beta(y, x, 252))
+    case("rolling_beta n=200k w=60", False, lambda core=c: core.rolling_beta(y, x, 60))
+    case(
+        "rolling_beta n=200k w=252", False, lambda core=c: core.rolling_beta(y, x, 252)
+    )
     yf, f = rng.normal(0, 1, 5_000), rng.normal(0, 1, (5_000, 3))
     case(
         "rolling_factor_loadings n=5k w=252 k=3",
         False,
-        lambda: c.rolling_factor_loadings(yf, f, 252),
+        lambda core=c: core.rolling_factor_loadings(yf, f, 252),
     )
 
     # backtest grids: parallel across combinations
@@ -107,21 +116,21 @@ def cases():
     case(
         "batch_run_strategy 2000 bars x 2000",
         True,
-        lambda: c.batch_run_strategy(p2k, s2k),
+        lambda core=c: core.batch_run_strategy(p2k, s2k),
     )
     p500 = prices(500, 4)
     s500 = rng.choice([-1.0, 0.0, 1.0], (5_000, 500))
     case(
         "batch_run_strategy 500 bars x 5000",
         True,
-        lambda: c.batch_run_strategy(p500, s500),
+        lambda core=c: core.batch_run_strategy(p500, s500),
     )
     ind = np.cumsum(rng.normal(0, 1, (50, 2_000)), axis=1)
     pairs = np.array([[a, b] for a in range(50) for b in range(50) if a != b], np.int32)
     case(
         "batch_backtest_crossover 2000 x 2450",
         True,
-        lambda: c.batch_backtest_crossover(p2k, ind, pairs),
+        lambda core=c: core.batch_backtest_crossover(p2k, ind, pairs),
     )
 
     # the indicator panel: parallel across tickers
@@ -130,7 +139,7 @@ def cases():
     case(
         "technical_indicators_panel 500 x 1000",
         True,
-        lambda: c.technical_indicators_panel(
+        lambda core=c: core.technical_indicators_panel(
             high,
             low,
             close,
@@ -152,12 +161,13 @@ def cases():
     w = np.ascontiguousarray(w / np.abs(w).sum(axis=1, keepdims=True))
     gaps = np.ones(n_bars)
 
-    def portfolio():
-        res = c.run_portfolio_simulation(
+    def portfolio(core=c):
+        res = core.run_portfolio_simulation(
             pc, pc, w, rebal, gaps, 1e6, 0.001, 0.001, 0.0005, 1.0, 1.0,
             0.0, 0.0, 0, None, None, 0, 0.0, 0.0, False, 0.0, 0.0,
         )  # fmt: skip
         assert int(res["status"]) == 0, res["status"]
+        return res
 
     case("run_portfolio_simulation 1000 x 2000", False, portfolio)
 
@@ -173,7 +183,7 @@ def cases():
     case(
         "implied_volatility_batch 476",
         True,
-        lambda: c.implied_volatility_batch(
+        lambda core=c: core.implied_volatility_batch(
             quote, spot, strike, expiry, rate, q, is_call
         ),
     )
@@ -181,7 +191,7 @@ def cases():
     case(
         "black_scholes_greeks_batch 61 x 476",
         True,
-        lambda: c.black_scholes_greeks_batch(
+        lambda core=c: core.black_scholes_greeks_batch(
             spots, strike, expiry, vol, rate, q, is_call, grid=True
         ),
     )
@@ -191,19 +201,19 @@ def cases():
     case(
         "rolling_hurst n=5000 w=252",
         True,
-        lambda: c.rolling_hurst(a, 252, 1, "dfa", 10),
+        lambda core=c: core.rolling_hurst(a, 252, 1, "dfa", 10),
     )
     r = rng.normal(0, 0.01, 2_000)
     case(
         "simulate_forward_paths 20k x 252",
         True,
-        lambda: c.simulate_forward_paths(r, 252, 20_000, 20, 1e4, 42),
+        lambda core=c: core.simulate_forward_paths(r, 252, 20_000, 20, 1e4, 42),
     )
 
     # branch-heavy serial code: single backtests, state machines, indicators
     p5k = prices(5_000, 5)
     sig5k = rng.choice([-1.0, 0.0, 1.0], 5_000)
-    case("run_strategy n=5000", False, lambda: c.run_strategy(p5k, sig5k))
+    case("run_strategy n=5000", False, lambda core=c: core.run_strategy(p5k, sig5k))
     big = prices(200_000, 6)
     # a 20-bar entry channel and a 10-bar exit channel, known at the prior bar
     windows = np.lib.stride_tricks.sliding_window_view
@@ -214,19 +224,19 @@ def cases():
     case(
         "donchian_state_machine n=200k",
         False,
-        lambda: c.donchian_state_machine(big, entry, exit_),
+        lambda core=c: core.donchian_state_machine(big, entry, exit_),
     )
     vwap = big * (1.0 + rng.normal(0, 0.01, big.size))
     case(
         "vwap_reversion_state_machine n=200k",
         False,
-        lambda: c.vwap_reversion_state_machine(big, vwap, 0.01),
+        lambda core=c: core.vwap_reversion_state_machine(big, vwap, 0.01),
     )
     h, lo_, cl = ohlc(200_000, 8)
     case(
         "technical_indicators n=200k (all 5)",
         False,
-        lambda: c.technical_indicators(
+        lambda core=c: core.technical_indicators(
             h,
             lo_,
             cl,
@@ -240,12 +250,12 @@ def cases():
     case(
         "parabolic_sar n=200k",
         False,
-        lambda: c.parabolic_sar(h, lo_, 0.02, 0.02, 0.2),
+        lambda core=c: core.parabolic_sar(h, lo_, 0.02, 0.02, 0.2),
     )
     # the CUSUM scan of an AR(1) null: serial, 200 paths of 2,105 steps.
     # Drawn last so the inputs of every case above are unchanged.
     zc = rng.normal(0, 1, (200, 2_105))
-    case("cusum_peaks 200 x 2105", False, lambda: c.cusum_peaks(zc, 631, 0.5))
+    case("cusum_peaks 200 x 2105", False, lambda core=c: core.cusum_peaks(zc, 631, 0.5))
     # pandas' correlation matrix, as hierarchical_risk_parity asks for it: a
     # Fortran-ordered panel of 235 complete columns, parallel over column
     # blocks. Drawn last, like the case above, so no other input moves.
@@ -253,7 +263,7 @@ def cases():
     case(
         "pearson_correlation 2106 x 235",
         True,
-        lambda: c.pearson_correlation(returns, 1),
+        lambda core=c: core.pearson_correlation(returns, 1),
     )
     # The serial kernels of the CHANGELOG entry of 2026-10-04, drawn last so
     # no other input moves: a 2,000-step American put, one regime EM step
@@ -268,7 +278,7 @@ def cases():
     case(
         "binomial_lattice 2000 steps, American",
         False,
-        lambda: c.binomial_lattice(
+        lambda core=c: core.binomial_lattice(
             lattice_up,
             lattice_down,
             100.0,
@@ -285,7 +295,9 @@ def cases():
     case(
         "regime_em 5000 x 4, 10 iterations",
         False,
-        lambda: c.regime_em(regime_returns, means, variances, np.full(4, 0.25), 10),
+        lambda core=c: core.regime_em(
+            regime_returns, means, variances, np.full(4, 0.25), 10
+        ),
     )
     n = 200_000
     actions = rng.choice([0, 0, 0, 1, 1, 2, 4], size=n).astype(np.int64)
@@ -298,15 +310,17 @@ def cases():
     case(
         "order_queue_ahead 200k events",
         False,
-        lambda: c.order_queue_ahead(orders, n, actions, sides, price, size, snapshot),
+        lambda core=c: core.order_queue_ahead(
+            orders, n, actions, sides, price, size, snapshot
+        ),
     )
     case(
         "order_lifetimes 200k events",
         False,
-        lambda: c.order_lifetimes(orders, n, actions, snapshot, stamps),
+        lambda core=c: core.order_lifetimes(orders, n, actions, snapshot, stamps),
     )
     # A first difference removes the first observation for every name.
-    # One additional gap must put the same panel back on the pairwise path.
+    # One extra gap requires pairwise handling for the affected column.
     shared = returns.copy(order="F")
     shared[0] = np.nan
     mixed = shared.copy(order="F")
@@ -314,12 +328,12 @@ def cases():
     case(
         "pearson_correlation shared gap 2106 x 235",
         True,
-        lambda: c.pearson_correlation(shared, 1),
+        lambda core=c: core.pearson_correlation(shared, 1),
     )
     case(
         "pearson_correlation mixed gaps 2106 x 235",
         True,
-        lambda: c.pearson_correlation(mixed, 1),
+        lambda core=c: core.pearson_correlation(mixed, 1),
     )
     # Three forecast columns with ties and different coverage by date.
     codes = np.repeat(np.arange(1000, dtype=np.int64), 300)
@@ -329,21 +343,131 @@ def cases():
     case(
         "rank_by_date 300k x 3",
         True,
-        lambda: c.rank_by_date(forecasts, codes, 1000),
+        lambda core=c: core.rank_by_date(forecasts, codes, 1000),
     )
     if hasattr(c, "_rank_and_counts"):
         case(
             "rank and counts 300k x 3",
             True,
-            lambda: c._rank_and_counts(forecasts, codes, 1000),
+            lambda core=c: core._rank_and_counts(forecasts, codes, 1000),
         )
+
+    # Ordered dates, interleaved dates and ties exercise distinct grouping
+    # and ranking costs. Keep the original cases and random draws unchanged.
+    dense_scores = forecasts[:, 0].copy()
+    other_scores = forecasts[:, 1].copy()
+    other_scores[::17] = 0.0
+    interleaved = np.tile(np.arange(1000, dtype=np.int64), 300)
+    for label, groups in (("grouped", codes), ("interleaved", interleaved)):
+        case(
+            f"standardize_by_date {label} 300k x 3",
+            True,
+            lambda core=c, g=groups: core.standardize_by_date(forecasts, g, 1000, 3.0),
+        )
+        case(
+            f"Pearson IC {label} 300k",
+            True,
+            lambda core=c, g=groups: core.cross_sectional_correlation(
+                dense_scores, other_scores, g, 1000, False
+            ),
+        )
+    ordered = np.asfortranarray(
+        np.sort(forecasts.reshape(1000, 300, 3), axis=1).reshape(-1, 3)
+    )
+    case(
+        "rank_by_date ordered 300k x 3",
+        True,
+        lambda core=c: core.rank_by_date(ordered, codes, 1000),
+    )
+    if hasattr(c, "rolling_equity_liquidity"):
+        closes = close.T.copy(order="F")
+        volumes = np.asfortranarray(rng.integers(0, 100000, closes.shape).astype(float))
+        volumes[::29, ::7] = np.nan
+        case(
+            "equity liquidity 1000 x 500",
+            True,
+            lambda core=c: core.rolling_equity_liquidity(closes, volumes, 21),
+        )
+    if hasattr(c, "option_path_pairs"):
+        shocks = rng.standard_normal((16384, 90))
+        scale = np.full(90, 0.2 / np.sqrt(90.0))
+        drift = np.arange(1, 91) * (-0.02 / 90.0)
+        for kind, averages in (("Asian", True), ("barrier", False)):
+            case(
+                f"option_path_pairs {kind} 16384 x 90",
+                True,
+                lambda core=c, a=averages: core.option_path_pairs(
+                    shocks, drift, scale, a
+                ),
+            )
     return out
+
+
+def _baseline(directory):
+    """Load the same ABI from a trusted, separately built package directory."""
+    current = Path(c.__file__).resolve()
+    path = (directory / current.name).resolve(strict=True)
+    if current.samefile(path):
+        raise SystemExit("the baseline is the current binary")
+    spec = importlib.util.spec_from_file_location("_baseline._sqt_core", path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _same_output(a, b):
+    # Preserve signed zero, NaN payloads and dtype as well as shape.
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_output(a[k], b[k]) for k in a)
+    if isinstance(a, (tuple, list)):
+        return len(a) == len(b) and all(_same_output(x, y) for x, y in zip(a, b))
+    if isinstance(a, (np.ndarray, np.generic)):
+        return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
+    if isinstance(a, float):
+        return np.float64(a).tobytes() == np.float64(b).tobytes()
+    return a == b
+
+
+def _paired(name, fn, baseline):
+    """Check complete outputs, then time paired calls on the same arrays."""
+    expected = fn(baseline)
+    if expected is None or not _same_output(expected, fn(c)):
+        raise SystemExit(f"{name}: missing or unequal output")
+    del expected
+    builds = (baseline, c)
+    runs = ([], [])
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for i in range(REPS + 2):
+            for j in (i % 2, 1 - i % 2):
+                start = time.perf_counter_ns()
+                result = fn(builds[j])
+                elapsed = time.perf_counter_ns() - start
+                del result
+                if i >= 2:
+                    runs[j].append(elapsed / 1e6)
+    finally:
+        if enabled:
+            gc.enable()
+    return runs
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--json", help="write the per-kernel runs here")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--against",
+        type=Path,
+        metavar="PACKAGE_DIR",
+        help="alternate with a trusted, ABI-compatible baseline and require exact outputs",
+    )
+    mode.add_argument(
         "--cold",
         type=int,
         default=0,
@@ -365,14 +489,31 @@ def main():
         f"native_arch={facts.get('native_arch')} digest={facts['source_digest'][:12]}"
     )
     print(f"# SQT_NUM_THREADS={threads}  reps={REPS}")
+    if REPS < 1:
+        parser.error("BENCH_REPS must be positive")
+    baseline = _baseline(args.against) if args.against is not None else None
     results = {}
+    report = {"facts": facts, "threads": threads, "reps": REPS, "results": results}
+    if baseline is not None:
+        info = dict(baseline.__build_info__)
+        report.update(baseline=info, warmup_pairs=2)
+        print(
+            f"# baseline: digest={info['source_digest'][:12]}  exact outputs required"
+        )
     for name, parallel, fn in cases():
-        runs = timed(fn)
+        if baseline is None:
+            runs = timed(fn)
+        else:
+            before, runs = _paired(name, fn, baseline)
         results[name] = {"parallel": parallel, "runs_ms": runs}
         line = (
             f"{name:<42} {statistics.median(runs):10.3f} ms"
             f"   [{min(runs):.3f} .. {max(runs):.3f}]"
         )
+        if baseline is not None:
+            results[name]["baseline_ms"] = before
+            old = statistics.median(before)
+            line += f"   baseline {old:.3f} ms   {old / statistics.median(runs):.2f}x"
         if args.cold and parallel:
             cold_runs = cold(fn, args.cold)
             results[name]["cold_ms"] = cold_runs
@@ -380,11 +521,7 @@ def main():
         print(line)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
-            json.dump(
-                {"facts": facts, "threads": threads, "reps": REPS, "results": results},
-                fh,
-                indent=1,
-            )
+            json.dump(report, fh, indent=1)
 
 
 if __name__ == "__main__":

@@ -130,23 +130,30 @@ void pearson_correlation_into(const double* values,
             complete.push_back(k);
         }
     }
-    // A first return can be missing for every asset. If every row is
-    // entirely finite or entirely absent, all pairs still see one shared
-    // sequence. Keep its original row indices for packing, so no copy of
-    // the input panel is needed. A single mixed row requires the original
-    // pairwise loop. Below one column block the extra packing rarely pays.
+    // Whole-market gaps (e.g. the first return) leave no complete columns.
+    // Intersect the finite columns of the nonempty rows. These columns all
+    // see exactly the same sequence, even if some other ticker misses a
+    // print. Keep indices in input order for pandas' asymmetric recurrence.
+    // A mixed row with data only in a previously dropped column still counts.
     std::vector<std::size_t> retained;
     const auto shared_rows = [&]() {
+        for (std::size_t k = 0; k < n_cols; ++k) complete.push_back(k);
         for (std::size_t i = 0; i < total_rows; ++i) {
-            const bool present = numerics::is_finite(
-                element(values, row_stride, col_stride, i, 0));
-            for (std::size_t k = 1; k < n_cols; ++k) {
-                if (numerics::is_finite(element(values, row_stride, col_stride, i, k))
-                    != present) {
-                    return false;
-                }
+            const auto present = [&](std::size_t k) {
+                return numerics::is_finite(element(values, row_stride, col_stride, i, k));
+            };
+            std::size_t first = 0;
+            while (first < n_cols && !present(first)) ++first;
+            if (first == n_cols) continue;
+            retained.push_back(i);
+            const auto end = std::remove_if(complete.begin(), complete.end(),
+                [&](std::size_t k) { return !present(k); });
+            complete.erase(end, complete.end());
+            if (complete.size() < kColumnBlock) {
+                // No later row can add a column back. Skip packing when
+                // even the first block would be partial.
+                return false;
             }
-            if (present) retained.push_back(i);
         }
         return true;
     };
@@ -157,9 +164,6 @@ void pearson_correlation_into(const double* values,
             std::fill_n(out, numerics::checked_mul(n_cols, n_cols, fn),
                         std::numeric_limits<double>::quiet_NaN());
             return;
-        }
-        if (complete.empty()) {
-            for (std::size_t k = 0; k < n_cols; ++k) complete.push_back(k);
         }
         const std::size_t kc = complete.size();
 
@@ -293,7 +297,9 @@ void pearson_correlation_into(const double* values,
         try {
             if (shared_rows()) {
                 run_blocked(retained.size());
-                return;
+                for (std::size_t k : complete) is_complete[k] = 1;
+            } else {
+                complete.clear();
             }
         } catch (const std::bad_alloc&) {
             // Shared gaps used to need no packing buffers. Keep the same
@@ -303,8 +309,7 @@ void pearson_correlation_into(const double* values,
         std::vector<std::size_t>().swap(retained);
     }
 
-    // Every pair with a missing value in either column: pandas' loop as
-    // written, over that pair's own complete rows.
+    // All remaining pairs use pandas' loop over their own complete rows.
     if (complete.size() < n_cols) {
         const unsigned char* const complete_flag = is_complete.data();
         // The extra call and four sets of state only pay on longer panels.

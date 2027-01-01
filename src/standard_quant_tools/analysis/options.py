@@ -175,6 +175,14 @@ def _require_finite_price(price: float, who: str) -> float:
     return price
 
 
+def _log_moneyness(spot: float, strike: float) -> float:
+    """Keep one-log rounding except when the quotient itself is lost."""
+    ratio = float(spot) / float(strike)
+    if 0.0 < ratio < math.inf:
+        return math.log(ratio)
+    return math.log(spot) - math.log(strike)
+
+
 def _d1_d2(
     spot: float,
     strike: float,
@@ -184,17 +192,22 @@ def _d1_d2(
     dividend_yield: float = 0.0,
 ) -> Tuple[float, float]:
     sqrt_t = math.sqrt(time_to_expiry)
+    total_vol = volatility * sqrt_t
+    if total_vol == 0.0:
+        raise ValidationError(
+            "volatility times the square root of time_to_expiry underflows to zero"
+        )
     # The volatility is squared by multiplying, as `derivatives.option_greeks`
     # and `pricing` do: `v * v` is the correctly rounded square, while
     # `v**2` is the C library's pow(v, 2.0), which on the Windows CRT misses
     # it in the last bit for about 1 volatility in 2,000. The compiled chain
     # kernel and the numpy fallback in `options_batch` square the same way.
     d1 = (
-        math.log(spot / strike)
+        _log_moneyness(spot, strike)
         + (risk_free_rate - dividend_yield + 0.5 * volatility * volatility)
         * time_to_expiry
-    ) / (volatility * sqrt_t)
-    d2 = d1 - volatility * sqrt_t
+    ) / total_vol
+    d2 = d1 - total_vol
     return d1, d2
 
 
@@ -295,26 +308,45 @@ def black_scholes_greeks(
     disc_r = math.exp(-risk_free_rate * time_to_expiry)
     pdf_d1 = _norm_pdf(d1)
 
-    gamma = disc_q * pdf_d1 / (spot * volatility * sqrt_t)
+    gamma_scale = spot * volatility * sqrt_t
+    if gamma_scale == 0.0:
+        raise ValidationError(
+            "spot times volatility times sqrt(time_to_expiry) underflows"
+        )
+    gamma = disc_q * pdf_d1 / gamma_scale
     vega = spot * disc_q * pdf_d1 * sqrt_t
 
     if option_type == "call":
-        delta = disc_q * _norm_cdf(d1)
+        n1, n2 = _norm_cdf(d1), _norm_cdf(d2)
+        delta = disc_q * n1
         theta = (
             -spot * disc_q * pdf_d1 * volatility / (2.0 * sqrt_t)
-            - risk_free_rate * strike * disc_r * _norm_cdf(d2)
-            + dividend_yield * spot * disc_q * _norm_cdf(d1)
+            - risk_free_rate * strike * disc_r * n2
+            + dividend_yield * spot * disc_q * n1
         )
-        rho = strike * time_to_expiry * disc_r * _norm_cdf(d2)
+        rho = strike * time_to_expiry * disc_r * n2
     else:
         delta = disc_q * (_norm_cdf(d1) - 1.0)
+        n2 = _norm_cdf(-d2)
         theta = (
             -spot * disc_q * pdf_d1 * volatility / (2.0 * sqrt_t)
-            + risk_free_rate * strike * disc_r * _norm_cdf(-d2)
+            + risk_free_rate * strike * disc_r * n2
             - dividend_yield * spot * disc_q * _norm_cdf(-d1)
         )
-        rho = -strike * time_to_expiry * disc_r * _norm_cdf(-d2)
+        rho = -strike * time_to_expiry * disc_r * n2
 
+    if not (
+        math.isfinite(delta)
+        and math.isfinite(gamma)
+        and math.isfinite(vega)
+        and math.isfinite(theta)
+        and math.isfinite(rho)
+        and math.isfinite(d1)
+        and math.isfinite(d2)
+    ):
+        raise ValidationError(
+            "black_scholes_greeks: a Greek exceeds floating-point range"
+        )
     return {
         "delta": delta,
         "gamma": gamma,
@@ -467,16 +499,15 @@ def implied_volatility(
             "at_bound": bool(at_bound),
         }
 
+    # The preceding price call already validated the inputs. Newton needs
+    # raw vega alone, even when an unrelated Greek would overflow.
+    sqrt_t = math.sqrt(time_to_expiry)
+
     def _vega(sigma: float) -> float:
-        return black_scholes_greeks(
-            spot,
-            strike,
-            time_to_expiry,
-            risk_free_rate,
-            sigma,
-            option_type,
-            dividend_yield,
-        )["vega"]
+        d1, _ = _d1_d2(
+            spot, strike, time_to_expiry, risk_free_rate, sigma, dividend_yield
+        )
+        return spot * disc_q * _norm_pdf(d1) * sqrt_t
 
     # ── Newton, converged on the step it took ───────────────────────────
     sigma = initial_guess

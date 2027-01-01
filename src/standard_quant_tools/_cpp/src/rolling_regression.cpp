@@ -1,5 +1,6 @@
 #include "sqt/fp_contract.hpp"  // first: no contraction in this unit
 #include "sqt/rolling_regression.hpp"
+#include "sqt/rolling_window.hpp"
 
 #include "sqt/isa_dispatch.hpp"
 #include "sqt/numerics.hpp"
@@ -250,20 +251,6 @@ void rolling_beta_into(
     const std::size_t window_sz = static_cast<std::size_t>(window);
     double cx = 0.0, cy = 0.0;
     double Sx = 0.0, Sy = 0.0, Sxy = 0.0, Sxx = 0.0, Syy = 0.0;
-    std::size_t since_refresh = 0;
-
-    // ── Non-finite bars ───────────────────────────────────────────────────
-    // A NaN or Inf in x or y makes the window it sits in unevaluable, and an
-    // O(1) sliding sum cannot subtract it back out: NaN - NaN is NaN, and
-    // inf - inf is NaN. The sums used to stay poisoned until the refresh
-    // cadence caught up, so the output was NaN for up to `window` - 1 clean
-    // windows after the bad bar had left. `bad_in_window` counts the bad
-    // bars actually in the window (the output is NaN exactly while it is
-    // nonzero), and `sums_polluted` records that one was ever ADDED, so the
-    // sums are rebuilt the moment the window is clean again -- the same pair
-    // of variables bollinger_bands_into uses.
-    std::size_t bad_in_window = 0;
-    bool        sums_polluted = false;
 
     // ── Finite outliers ───────────────────────────────────────────────────
     // A large but finite value does not poison the sums; it destroys their
@@ -292,21 +279,14 @@ void rolling_beta_into(
     // via a tolerance gate, not assumed; see tests/test_cpp_regression.py.
     const bool use_avx2 = detect_isa_features().avx2;
 
-    auto bar_is_bad = [&](std::size_t j) {
-        return !numerics::is_finite(x[j]) || !numerics::is_finite(y[j]);
+    auto valid = [&](std::size_t i) {
+        return numerics::is_finite(x[i]) && numerics::is_finite(y[i]);
     };
 
     auto recompute_window = [&](std::size_t start) {
         const std::size_t end = start + window_sz;
-        bad_in_window = 0;
-        for (std::size_t j = start; j < end; ++j)
-            if (bar_is_bad(j)) ++bad_in_window;
-        // A non-finite reference would poison every shifted value. Falling
-        // back to 0.0 costs nothing: a window whose newest bar is bad
-        // reports NaN until that bar leaves, which is the slide the next
-        // refresh fires on.
-        cx = numerics::is_finite(x[end - 1]) ? x[end - 1] : 0.0;
-        cy = numerics::is_finite(y[end - 1]) ? y[end - 1] : 0.0;
+        cx = x[end - 1];
+        cy = y[end - 1];
         if (use_avx2) {
             rolling_beta_reduce_avx2(x, y, start, window, cx, cy,
                                      Sx, Sy, Sxy, Sxx, Syy);
@@ -340,15 +320,11 @@ void rolling_beta_into(
                 Syy += yd * yd;
             }
         }
-        since_refresh = 0;
-        sums_polluted = (bad_in_window > 0);
         peak_xx = Sxx;
         peak_yy = Syy;
     };
 
     auto write_beta = [&](std::size_t i) {
-        // A window holding a bad bar has no beta; out[i] is already NaN.
-        if (bad_in_window > 0) return;
         const double denom = W * Sxx - Sx * Sx;
         // Relative-epsilon threshold scaled to the denominator's own natural
         // magnitude (W*Sxx), not a fixed absolute 1e-14 -- the same
@@ -363,17 +339,7 @@ void rolling_beta_into(
             out[i] = (W * Sxy - Sx * Sy) / denom;
     };
 
-    // Seed first window
-    recompute_window(0);
-    write_beta(window_sz - 1);
-
-    // Slide. size_t throughout (not int): this loop is inherently serial
-    // (the sums carry state across iterations, never OpenMP-parallelized)
-    // and i/old can exceed INT_MAX for a large series.
-    for (std::size_t i = window_sz; i < n; ++i) {
-        const std::size_t old = i - window_sz;
-        if (bar_is_bad(old)) --bad_in_window;
-        if (bar_is_bad(i)) { ++bad_in_window; sums_polluted = true; }
+    auto slide = [&](std::size_t old, std::size_t i) {
         const double xdi = x[i] - cx, ydi = y[i] - cy;
         const double xdo = x[old] - cx, ydo = y[old] - cy;
         Sx  += xdi - xdo;
@@ -381,21 +347,11 @@ void rolling_beta_into(
         Sxy += xdi * ydi - xdo * ydo;
         Sxx += xdi * xdi - xdo * xdo;
         Syy += ydi * ydi - ydo * ydo;
-        ++since_refresh;
-
-        // A comparison with NaN is false, so a polluted sum never becomes
-        // the peak and never trips the shrink test; sums_polluted covers it.
         if (Sxx > peak_xx) peak_xx = Sxx;
         if (Syy > peak_yy) peak_yy = Syy;
-        const bool shrunk = peak_xx > kShrink * Sxx || peak_yy > kShrink * Syy;
-
-        if (since_refresh >= window_sz ||
-            (bad_in_window == 0 && (sums_polluted || shrunk))) {
-            recompute_window(old + 1);
-        }
-
-        write_beta(i);
-    }
+        return peak_xx > kShrink * Sxx || peak_yy > kShrink * Syy;
+    };
+    detail::complete_windows(n, window_sz, valid, recompute_window, slide, write_beta);
 }
 
 std::vector<double> rolling_beta(

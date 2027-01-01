@@ -1,5 +1,6 @@
 #include "sqt/fp_contract.hpp"
 #include "sqt/option_surface.hpp"
+#include "sqt/numerics.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -14,7 +15,7 @@ constexpr double kTolerance = 1e-12;
 
 void increasing(const double* axis, std::size_t n) {
     for (std::size_t i = 0; i < n; ++i) {
-        if (!std::isfinite(axis[i]) || (i && !(axis[i] > axis[i - 1])))
+        if (!numerics::is_finite(axis[i]) || (i && !(axis[i] > axis[i - 1])))
             throw std::invalid_argument("option_surface_grid: axes must be finite and strictly increasing");
     }
 }
@@ -30,11 +31,6 @@ double at_lower_bound(const double* x, const double* y, std::size_t n,
     return y[i - 1] + weight * (y[i] - y[i - 1]);
 }
 
-double value(const double* x, const double* y, std::size_t n, double point) {
-    const auto* right = std::lower_bound(x, x + n, point);
-    return at_lower_bound(x, y, n, point, static_cast<std::size_t>(right - x));
-}
-
 void check_calendar(const double* x, const double* y, std::size_t a,
                     std::size_t b, std::size_t c, double* result) {
     std::size_t i = a;
@@ -45,11 +41,13 @@ void check_calendar(const double* x, const double* y, std::size_t a,
         // Each cursor already points at the first strike >= point. Evaluate
         // before advancing so exact ties and near-coincident knots use the
         // same snapping policy as a standalone search.
-        const double near = at_lower_bound(x + a, y + a, b - a, point, i - a);
-        const double far = at_lower_bound(x + b, y + b, c - b, point, j - b);
-        if (i < b && point == x[i]) ++i;
-        if (j < c && point == x[j]) ++j;
-        if (!std::isfinite(near) || !std::isfinite(far)) continue;
+        // At least one knot is exact. It wins the snap test even if
+        // the preceding knot also lies within the tolerance.
+        const double near = i < b && point == x[i]
+            ? y[i++] : at_lower_bound(x + a, y + a, b - a, point, i - a);
+        const double far = j < c && point == x[j]
+            ? y[j++] : at_lower_bound(x + b, y + b, c - b, point, j - b);
+        if (!numerics::is_finite(near) || !numerics::is_finite(far)) continue;
         const double change = far - near;
         if (checked == 0.0 || change < minimum) {
             minimum = change;
@@ -79,7 +77,7 @@ void option_surface_grid(
     if (days[0] <= 0 || targets[0] <= 0)
         throw std::invalid_argument("option_surface_grid: maturity must be positive");
     for (std::size_t i = 0; i < n_quotes; ++i) {
-        if (!std::isfinite(variance[i]) || variance[i] <= 0.0)
+        if (!numerics::is_finite(variance[i]) || variance[i] <= 0.0)
             throw std::invalid_argument("option_surface_grid: variance must be positive and finite");
     }
     for (std::size_t i = 0; i < n_expiries; ++i) {
@@ -89,8 +87,15 @@ void option_surface_grid(
         const auto a = static_cast<std::size_t>(offsets[i]);
         const auto b = static_cast<std::size_t>(offsets[i + 1]);
         increasing(log_strikes + a, b - a);
-        for (std::size_t j = 0; j < n_x; ++j)
-            observed[i * n_x + j] = value(log_strikes + a, variance + a, b - a, x[j]);
+        // Both axes increase. The first knot at or above the previous
+        // target is a lower bound on the next search position. Each knot
+        // is passed at most once, including on a densely sampled grid.
+        auto cursor = a;
+        for (std::size_t j = 0; j < n_x; ++j) {
+            while (cursor < b && log_strikes[cursor] < x[j]) ++cursor;
+            observed[i * n_x + j] = at_lower_bound(
+                log_strikes + a, variance + a, b - a, x[j], cursor - a);
+        }
         if (i) check_calendar(log_strikes, variance, static_cast<std::size_t>(offsets[i - 1]),
                               a, b, calendar + (i - 1) * 4);
     }

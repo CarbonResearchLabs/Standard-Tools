@@ -236,10 +236,10 @@ void black_scholes_greeks_batch(const double* spot, std::size_t n_spots,
  * `levels` receives the values of levels 0, 1 and 2 in that order (1 + 2 + 3
  * doubles), which is what the price, delta and gamma read. `steps` must be at
  * least 3, so that level 2 is reached by induction; both power arrays hold
- * steps + 1 values. Nothing is allocated but
- * one buffer of steps + 1 doubles.
+ * steps + 1 values. The reversed spot powers and continuation values use
+ * two buffers of steps + 1 doubles. American exercise takes one more.
  *
- * @return false if that buffer could not be allocated.
+ * @return false if those buffers could not be allocated.
  */
 bool binomial_lattice(const double* up_powers, const double* down_powers,
                       std::size_t steps, double spot, double strike, double sign,

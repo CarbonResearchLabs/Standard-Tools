@@ -55,6 +55,7 @@ struct AdfLagFit {
 // 5,000 bars and 10-14% at 10,000. Below about 3,000 bars the allocation is
 // served from the heap and reuse saves nothing measurable.
 struct AdfScratch {
+    std::vector<double>        spread;     // Engle-Granger residuals, one buffer per lane
     std::vector<double>        dy;         // first differences
     std::vector<double>        design;     // column-major T x k, selection then refit
     std::vector<double>        response;   // length T
@@ -162,23 +163,68 @@ static double mackinnon_pvalue(double adf_stat) {
 }
 
 
-// ── AR(1) half-life ───────────────────────────────────────────────────────────
-// Fits Δy_t = alpha + beta * y_{t-1} and returns -ln(2)/beta.
-// Returns +inf when beta >= 0 (not mean-reverting).
+// The public OLS report, hedge fit and half-life all use the same
+// centered arithmetic. Only the full report needs R-squared, and the
+// half-life needs just the slope. Callers have at least two observations.
+struct ShiftedFit {
+    double slope = kNaN;
+    double intercept = kNaN;
+    double y_mean = kNaN;
+    bool valid = false;
 
-static double ar1_halflife(const double* y, std::size_t n) {
-    if (n < 4) return kInf;
+    double residual(double y, double x) const {
+        const double predicted = intercept + slope * x;
+        return y - predicted;
+    }
+};
 
-    // Build Δy and lagged y using the 2-var OLS helper
-    const std::size_t m = n - 1;
-    std::vector<double> dy(m), lag(m);
-    for (std::size_t t = 0; t < m; ++t) {
-        dy[t]  = y[t + 1] - y[t];
-        lag[t] = y[t];
+inline ShiftedFit shifted_ols(const double* y, const double* x, std::size_t n) {
+    // Raw-moment sums on the *unshifted* x/y suffer catastrophic
+    // cancellation for a large-baseline series -- the same bug class
+    // already fixed in rolling_beta_into (rolling_regression.cpp) and
+    // bollinger_bands_into (indicators.cpp). ols2 is a one-shot fit (no
+    // sliding window), so a single shift by the series' own first values
+    // (x[0]/y[0]) suffices -- no periodic re-centering is needed the way
+    // the rolling kernels require to bound drift over many windows.
+    const double cx = x[0], cy = y[0];
+    // The observation count, not an accumulated one. `s1 += 1.0` in the loop
+    // below produced exactly this value for any n below 2^53 -- so the
+    // arithmetic is bit-identical -- while spending an O(n) floating-point
+    // add per bar to recompute something the caller already passed in.
+    const double s1 = static_cast<double>(n);
+    double sxd = 0, syd = 0, sxxd = 0, sxyd = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double xd = x[i] - cx;
+        const double yd = y[i] - cy;
+        sxd  += xd;
+        syd  += yd;
+        sxxd += xd * xd;
+        sxyd += xd * yd;
     }
 
-    const auto res = ols2(dy.data(), lag.data(), m);
-    const double beta = res.slope;
+    // Normal equations on shifted data:
+    // [n, sxd; sxd, sxxd] [b0'; b1'] = [syd; sxyd], where b1' = slope
+    // (unchanged by a pure shift) and b0' = intercept + slope*cx - cy
+    // (un-shifted below). Relative-epsilon singularity threshold,
+    // scaled to the shifted design matrix's own magnitude -- a pure ratio with
+    // no absolute floor, so the same pair of series rescaled into different
+    // units gives the same answer (see numerics::is_negligible_pivot).
+    // Scale reference is s1*sxxd, not sxxd alone: det = s1*sxxd - sxd^2 grows
+    // with the OBSERVATION COUNT as well as the spread of x, so testing it
+    // against sxxd alone made the singularity check ~n times too lenient --
+    // a genuinely near-singular system passed on any long series.
+    const double det = s1 * sxxd - sxd * sxd;
+    if (numerics::is_negligible_pivot(det, s1 * sxxd)) return {};
+
+    const double intercept_shifted = (syd * sxxd - sxyd * sxd) / det;
+    const double slope = (s1 * sxyd - sxd * syd) / det;
+    return {slope, intercept_shifted + cy - slope * cx, cy + syd / s1, true};
+}
+
+// Reuse the ADF first differences and take the lagged levels directly
+// from the spread. adf_plan fills dy before any early answer for n >= 8.
+static double ar1_halflife(const double* y, const double* dy, std::size_t n) {
+    const double beta = shifted_ols(dy, y, n - 1).slope;
     // beta>=0.0 is false for NaN under IEEE754 (all NaN comparisons are
     // false), so a degenerate zero-variance lag series -- ols2's own
     // relative-epsilon singularity guard (numerics::is_negligible_pivot,
@@ -215,54 +261,15 @@ Ols2Result ols2(const double* y, const double* x, std::size_t n) {
 
     if (n < 2) return r;
 
-    // Raw-moment sums on the *unshifted* x/y suffer catastrophic
-    // cancellation for a large-baseline series -- the same bug class
-    // already fixed in rolling_beta_into (rolling_regression.cpp) and
-    // bollinger_bands_into (indicators.cpp). ols2 is a one-shot fit (no
-    // sliding window), so a single shift by the series' own first values
-    // (x[0]/y[0]) suffices -- no periodic re-centering is needed the way
-    // the rolling kernels require to bound drift over many windows.
-    const double cx = x[0], cy = y[0];
-    // The observation count, not an accumulated one. `s1 += 1.0` in the loop
-    // below produced exactly this value for any n below 2^53 -- so the
-    // arithmetic is bit-identical -- while spending an O(n) floating-point
-    // add per bar to recompute something the caller already passed in.
-    const double s1 = static_cast<double>(n);
-    double sxd = 0, syd = 0, sxxd = 0, sxyd = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        const double xd = x[i] - cx;
-        const double yd = y[i] - cy;
-        sxd  += xd;
-        syd  += yd;
-        sxxd += xd * xd;
-        sxyd += xd * yd;
-    }
-
-    // Normal equations on shifted data:
-    // [n, sxd; sxd, sxxd] [b0'; b1'] = [syd; sxyd], where b1' = slope
-    // (unchanged by a pure shift) and b0' = intercept - slope*cx + cy
-    // (un-shifted below). Relative-epsilon singularity threshold,
-    // scaled to the shifted design matrix's own magnitude -- a pure ratio with
-    // no absolute floor, so the same pair of series rescaled into different
-    // units gives the same answer (see numerics::is_negligible_pivot).
-    // Scale reference is s1*sxxd, not sxxd alone: det = s1*sxxd - sxd^2 grows
-    // with the OBSERVATION COUNT as well as the spread of x, so testing it
-    // against sxxd alone made the singularity check ~n times too lenient --
-    // a genuinely near-singular system passed on any long series.
-    const double det = s1 * sxxd - sxd * sxd;
-    if (numerics::is_negligible_pivot(det, s1 * sxxd)) return r;
-
-    const double intercept_shifted = (syd * sxxd - sxyd * sxd) / det;
-    r.slope     = (s1 * sxyd - sxd * syd) / det;
-    r.intercept = intercept_shifted + cy - r.slope * cx;  // un-shift
-
+    const auto fit = shifted_ols(y, x, n);
+    if (!fit.valid) return r;
+    r.slope = fit.slope;
+    r.intercept = fit.intercept;
     double ss_res = 0, ss_tot = 0;
-    const double y_mean = cy + syd / s1;  // = sy/s1, computed stably
     for (std::size_t i = 0; i < n; ++i) {
-        const double pred = r.intercept + r.slope * x[i];
-        r.residuals[i]    = y[i] - pred;
+        r.residuals[i] = fit.residual(y[i], x[i]);
         ss_res += r.residuals[i] * r.residuals[i];
-        ss_tot += (y[i] - y_mean) * (y[i] - y_mean);
+        ss_tot += (y[i] - fit.y_mean) * (y[i] - fit.y_mean);
     }
     // ss_tot == 0 (a constant response) makes R^2 a 0/0: there is no
     // variance to explain, so the fraction explained is undefined, and NaN
@@ -676,8 +683,24 @@ CointResult coint_blank(std::size_t n) {
     return r;
 }
 
+// A batch worker owns one spread buffer per lane. Every observation
+// must be overwritten even after a singular fit on a previous pair.
+const double* fit_spread(CointResult& r, const double* y, const double* x,
+                         std::size_t n, AdfScratch& scratch) {
+    const auto fit = shifted_ols(y, x, n);
+    r.intercept = fit.intercept;
+    r.hedge_ratio = fit.slope;
+    double* spread = at_least(scratch.spread, n);
+    if (fit.valid) {
+        for (std::size_t i = 0; i < n; ++i) spread[i] = fit.residual(y[i], x[i]);
+    } else {
+        std::fill_n(spread, n, kNaN);
+    }
+    return spread;
+}
+
 // Steps 3 and 4, from the ADF result on the residuals of step 1.
-void coint_finish(CointResult& r, const AdfResult& adf, const double* residuals,
+void coint_finish(CointResult& r, const AdfResult& adf, const AdfScratch& scratch,
                   std::size_t n) {
     r.adf_statistic = adf.statistic;
     r.optimal_lag   = adf.optimal_lag;
@@ -701,7 +724,7 @@ void coint_finish(CointResult& r, const AdfResult& adf, const double* residuals,
     }
 
     // ── Step 4: AR(1) half-life of the spread ────────────────────────────────
-    r.half_life = ar1_halflife(residuals, n);
+    r.half_life = ar1_halflife(scratch.spread.data(), scratch.dy.data(), n);
 }
 
 CointResult engle_granger_with(
@@ -712,9 +735,7 @@ CointResult engle_granger_with(
     if (n < 8) return r;
 
     // ── Step 1: OLS y0 = intercept + hedge_ratio * y1 ────────────────────────
-    const auto ols = ols2(y0, y1, n);
-    r.intercept   = ols.intercept;
-    r.hedge_ratio = ols.slope;
+    const double* spread = fit_spread(r, y0, y1, n, scratch);
 
     // ── Step 2: ADF test on the spread (OLS residuals) ───────────────────────
     // include_constant=false: statsmodels' coint() runs
@@ -723,9 +744,9 @@ CointResult engle_granger_with(
     // here spent a degree of freedom on a coefficient known to be zero and
     // moved the t-statistic, which is why this path and the statsmodels
     // fallback disagreed on essentially every input.
-    const auto adf = adf_test_with(ols.residuals.data(), n, max_lag, use_aic,
+    const auto adf = adf_test_with(spread, n, max_lag, use_aic,
                                    /*include_constant=*/false, scratch);
-    coint_finish(r, adf, ols.residuals.data(), n);
+    coint_finish(r, adf, scratch, n);
     return r;
 }
 
@@ -756,15 +777,13 @@ void engle_granger_quad(const double* const* y0, const double* const* y1, std::s
             out[l] = engle_granger_with(y0[l], y1[l], n, max_lag, use_aic, q.lanes[l]);
         return;
     }
-    Ols2Result ols[4];
+    const double* spread[4];
     AdfPlan    plan[4];
     bool       all_sweep = true;
     for (int l = 0; l < 4; ++l) {
         out[l] = coint_blank(n);
-        ols[l] = ols2(y0[l], y1[l], n);
-        out[l].intercept   = ols[l].intercept;
-        out[l].hedge_ratio = ols[l].slope;
-        plan[l] = adf_plan(ols[l].residuals.data(), n, max_lag, false, q.lanes[l]);
+        spread[l] = fit_spread(out[l], y0[l], y1[l], n, q.lanes[l]);
+        plan[l] = adf_plan(spread[l], n, max_lag, false, q.lanes[l]);
         all_sweep = all_sweep && !plan[l].done;
     }
     AdfResult adf[4];
@@ -780,7 +799,7 @@ void engle_granger_quad(const double* const* y0, const double* const* y1, std::s
         double* const v = at_least(q.reflector, 8 * T_sz);
         for (int l = 0; l < 4; ++l) {
             const std::size_t lane = static_cast<std::size_t>(l);
-            fill_selection_design(ols[l].residuals.data(), q.lanes[l].dy.data(), plan[l], false, T,
+            fill_selection_design(spread[l], q.lanes[l].dy.data(), plan[l], false, T,
                                   A + lane, b + lane, 4);
             size_selection_verdicts(k, q.lanes[l]);
         }
@@ -800,19 +819,19 @@ void engle_granger_quad(const double* const* y0, const double* const* y1, std::s
                     T, kk, rss, full_rank, kNestedRankTol);
             }
             for (int l = 0; l < 4; ++l)
-                adf[l] = adf_finish(ols[l].residuals.data(), n, plan[l], use_aic, false,
+                adf[l] = adf_finish(spread[l], n, plan[l], use_aic, false,
                                     q.lanes[l]);
         } else {
             for (int l = 0; l < 4; ++l)
-                adf[l] = adf_sweep(ols[l].residuals.data(), n, plan[l], use_aic, false, q.lanes[l]);
+                adf[l] = adf_sweep(spread[l], n, plan[l], use_aic, false, q.lanes[l]);
         }
     } else {
         for (int l = 0; l < 4; ++l)
             adf[l] = plan[l].done ? plan[l].result
-                                  : adf_sweep(ols[l].residuals.data(), n, plan[l], use_aic,
+                                  : adf_sweep(spread[l], n, plan[l], use_aic,
                                               false, q.lanes[l]);
     }
-    for (int l = 0; l < 4; ++l) coint_finish(out[l], adf[l], ols[l].residuals.data(), n);
+    for (int l = 0; l < 4; ++l) coint_finish(out[l], adf[l], q.lanes[l], n);
 }
 
 }  // namespace

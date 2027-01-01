@@ -258,6 +258,23 @@ def jobs():
     wide_factors = rng.normal(0, 0.01, (300, 9))
     add("rolling_factor_loadings.wide",
         lambda: c.rolling_factor_loadings(loadings_y[:300], wide_factors, 40))
+    # Date groups are interleaved and large enough for the physical-order
+    # output pass. Neither the block partition nor worker count can alter it.
+    mixed_dates = np.tile(np.arange(120, dtype=np.int64), 300)
+    mixed_values = rng.normal(size=(mixed_dates.size, 3))
+    mixed_values[::71, 1] = np.nan
+    add("standardize_by_date.interleaved",
+        lambda: c.standardize_by_date(mixed_values, mixed_dates, 120, 3.0))
+    levels = np.asfortranarray(rng.uniform(10, 100, (1021, 72)))
+    shares = np.asfortranarray(rng.uniform(1, 10000, levels.shape))
+    shares[::97, ::5] = np.nan
+    add("equity_liquidity", lambda: c.rolling_equity_liquidity(levels, shares, 63))
+    shocks = rng.normal(size=(2048, 60))
+    scales = np.full(60, 0.02)
+    drift = np.arange(1, 61) * -0.0002
+    for averages in (True, False):
+        add(f"option_path_pairs.{averages}",
+            lambda a=averages: c.option_path_pairs(shocks, drift, scales, a))
     return todo
 
 

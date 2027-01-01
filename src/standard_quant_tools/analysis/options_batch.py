@@ -49,7 +49,7 @@ from __future__ import annotations
 import logging
 import math
 import sys
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, NoReturn, Optional, Tuple, Union
 
 import numpy as np
 
@@ -161,6 +161,21 @@ def _from_math(fn: Callable[..., float], nargs: int = 1) -> Callable[..., np.nda
 
 _exp = _from_math(math.exp)
 _log = _from_math(math.log)
+_stable_log_ratio = _from_math(_scalar._log_moneyness, 2)
+
+
+def _log_moneyness(spot: np.ndarray, strike: np.ndarray) -> np.ndarray:
+    with np.errstate(over="ignore", under="ignore"):
+        ratio = spot / strike
+    lost = (ratio == 0.0) | np.isinf(ratio)
+    if not lost.any():
+        return _log(ratio)
+    s, k = np.broadcast_arrays(spot, strike)
+    out = _log(np.where(lost, 1.0, ratio))
+    out[lost] = _stable_log_ratio(s[lost], k[lost])
+    return out
+
+
 # Every formula below squares a volatility as `v * v`, the way both scalar
 # modules do. (analysis.options squared through pow(v, 2.0) until the
 # CHANGELOG entry of 2026-10-02, and this module with it.)
@@ -265,7 +280,7 @@ def _refuse_first(
     fn: str,
     check: Callable[[int], None],
     what: str = "contract",
-) -> None:
+) -> NoReturn:
     """
     Raise the scalar function's own refusal for the first bad contract.
 
@@ -273,7 +288,7 @@ def _refuse_first(
     with it, in the words and with the remedy every single-contract call
     already gives. Nothing here restates a message.
     """
-    i = int(np.flatnonzero(bad)[0])
+    i = int(bad.argmax())
     where = _where(shape, i, what)
     try:
         check(i)
@@ -284,6 +299,13 @@ def _refuse_first(
     )
 
 
+# A fast screen for potential Greek overflow, not additional input limits.
+# Above this floor total volatility is at least 1e-36. With discount
+# exponents within 100 even speed, which divides by spot twice and total
+# volatility up to three times, has magnitude below 1e210.
+_GREEK_SCREEN = 1e-24
+
+
 def _outside_domain(
     spot: np.ndarray,
     strike: np.ndarray,
@@ -291,32 +313,37 @@ def _outside_domain(
     rate: np.ndarray,
     q: np.ndarray,
     vol: Optional[np.ndarray] = None,
+    *,
+    screen: bool = False,
 ) -> np.ndarray:
     """
     Every contract the scalar validators would refuse, as one mask.
+    With screen=True, include inputs needing an output range check.
 
     Each test is written so NaN and both infinities fail it -- a comparison
     with NaN is False and every bound is finite -- so no separate
     finiteness pass is needed.
     """
-    with np.errstate(invalid="ignore", over="ignore"):
+    floor = _GREEK_SCREEN if screen else 0.0
+    exponent = 100.0 if screen else _scalar.MAX_EXPONENT
+    with np.errstate(invalid="ignore", over="ignore", under="ignore"):
         ok = (
-            _positive_up_to(spot, _MAX_PRICE)
+            _positive_up_to(spot, _MAX_PRICE, floor)
             & _positive_up_to(strike, _MAX_PRICE)
-            & _positive_up_to(t, _MAX_TIME)
+            & _positive_up_to(t, _MAX_TIME, floor)
             & (np.abs(rate) <= _scalar.MAX_RATE)
             & (np.abs(q) <= _scalar.MAX_RATE)
-            & (np.abs(rate * t) <= _scalar.MAX_EXPONENT)
-            & (np.abs(q * t) <= _scalar.MAX_EXPONENT)
+            & (np.abs(rate * t) <= exponent)
+            & (np.abs(q * t) <= exponent)
         )
         if vol is not None:
-            ok &= _positive_up_to(vol, _MAX_VOLATILITY)
+            ok &= _positive_up_to(vol, _MAX_VOLATILITY, floor)
     return ~ok
 
 
-def _positive_up_to(x: np.ndarray, high: float) -> np.ndarray:
-    """0 < x <= high, False for NaN and for either infinity."""
-    return (x > 0) & (x <= high)
+def _positive_up_to(x: np.ndarray, high: float, low: float = 0.0) -> np.ndarray:
+    """low < x <= high, False for NaN and for either infinity."""
+    return (x > low) & (x <= high)
 
 
 def _validate_domain(
@@ -328,10 +355,15 @@ def _validate_domain(
     rate: np.ndarray,
     q: np.ndarray,
     vol: Optional[np.ndarray] = None,
-) -> None:
-    bad = _outside_domain(spot, strike, t, rate, q, vol)
+) -> bool:
+    """Validate inputs and flag batches that need a finite-Greek check."""
+    bad = _outside_domain(spot, strike, t, rate, q, vol, screen=vol is not None)
     if not bad.any():
-        return
+        return False
+    if vol is not None:
+        bad = _outside_domain(spot, strike, t, rate, q, vol)
+        if not bad.any():
+            return True
 
     def check(i: int) -> None:
         _scalar._validate_option_inputs(
@@ -559,7 +591,7 @@ class _Chain:
         self.s, self.k, self.t, self.r, self.q = s, k, t, r, q
         self.call, self.price = call, price
         self.sqrt_t = np.sqrt(t)
-        self.log_moneyness = _log(s / k)
+        self.log_moneyness = _log_moneyness(s, k)
         self.disc_q = _exp(-q * t)
         self.disc_r = _exp(-r * t)
 
@@ -809,10 +841,9 @@ def black_scholes_greeks_batch(
     computed and returned: a gamma profile, `greeks=("gamma",)`, takes no
     erf at all and a twelfth of the memory, and a hedge, `greeks=("delta",)`,
     one erf per cell where the full set takes two. Each selected array is
-    the full call's array for that name, bit for bit, and a selection
-    refuses exactly the inputs the full call refuses, with the same words
-    -- including a price that comes out non-finite, which is detected
-    without forming the price.
+    the full call's array for that name, bit for bit. Every selection
+    refuses a non-finite price even when the price is omitted. A requested
+    Greek outside floating-point range also raises a validation error.
 
     Refuses, with the scalar's `ValidationError` naming the contract, any
     input outside the pricing domain (the rules of `black_scholes_price`,
@@ -859,11 +890,13 @@ def black_scholes_greeks_batch(
                 what="spot",
             )
         shape, (k, t, v, r, q, call) = _broadcast(fn, **contract)
-        _validate_domain(fn, shape, np.ones_like(k), k, t, r, q, v)
+        check_greeks = _validate_domain(
+            fn, shape, np.full_like(k, spots.min(initial=1.0)), k, t, r, q, v
+        )
         out_shape = shape + (spots.size,)
     else:
         shape, (spots, k, t, v, r, q, call) = _broadcast(fn, spot=s_in, **contract)
-        _validate_domain(fn, shape, spots, k, t, r, q, v)
+        check_greeks = _validate_domain(fn, shape, spots, k, t, r, q, v)
         out_shape = shape
 
     # A selection without the price gets a flag of where it would be
@@ -876,7 +909,7 @@ def black_scholes_greeks_batch(
     else:
         unpriceable = ~values["price_finite"].reshape(-1)
     if unpriceable.any():
-        first = int(np.flatnonzero(unpriceable)[0])
+        first = int(unpriceable.argmax())
         where = _where(out_shape, first)
         if "price" in values:
             price = float(values["price"].reshape(-1)[first])
@@ -899,6 +932,23 @@ def black_scholes_greeks_batch(
                 )["price"][0]
             )
         _scalar._require_finite_price(price, f"{fn}: {where}")
+    if check_greeks:
+        # An off-strike d1 can be infinite with a finite price despite
+        # division by zero. Match the scalar guard in that case too.
+        with np.errstate(under="ignore"):
+            vanished = v * np.sqrt(t) == 0.0
+        if vanished.any():
+            where = _where(shape, int(vanished.argmax()))
+            raise ValidationError(f"{fn}: {where}: total volatility underflows to zero")
+        for name in names:
+            if name == "price":
+                continue
+            bad = ~np.isfinite(values[name])
+            if bad.any():
+                where = _where(out_shape, int(bad.argmax()))
+                raise ValidationError(
+                    f"{fn}: {where}: {name} exceeds floating-point range"
+                )
     result: Dict[str, Any] = {name: values[name].reshape(out_shape) for name in names}
     result["units"] = {
         name: words for name, words in GREEK_UNITS.items() if name in names
@@ -973,7 +1023,8 @@ def _greeks_arrays(
         k, t, v, r, q, call = (x[column] for x in (k, t, v, r, q, call))
     else:
         spots_b = spots
-    values = _greeks_python(spots_b, k, t, v, r, q, call, names, price_finite)
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        values = _greeks_python(spots_b, k, t, v, r, q, call, names, price_finite)
     shape = np.broadcast(spots_b, k).shape
     wanted = names + (("price_finite",) if price_finite else ())
     out = {name: np.broadcast_to(values[name], shape).reshape(-1) for name in wanted}
@@ -1011,7 +1062,9 @@ def _greeks_python(
     if price_finite or want & _NEEDS_DISCOUNT:
         discount = _exp(-rate * t)
     # `vol * vol`: option_greeks and pricing._black_scholes multiply.
-    d1 = (_log(spot / strike) + (rate - q + 0.5 * vol * vol) * t) / (vol * sqrt_t)
+    d1 = (_log_moneyness(spot, strike) + (rate - q + 0.5 * vol * vol) * t) / (
+        vol * sqrt_t
+    )
     d2 = d1 - vol * sqrt_t
     if want & _NEEDS_PDF:
         pdf_d1 = norm_pdf_array(d1)

@@ -57,6 +57,58 @@ def _path(backend: str) -> str:
 SPOT = 100.0
 
 
+def test_scalar_refuses_unrepresentable_total_volatility_and_gamma():
+    for fn in (black_scholes_price, black_scholes_greeks):
+        with pytest.raises(ValidationError, match="underflows"):
+            fn(1.0, 1.0, 1e-320, 0.0, 1e-200)
+    with pytest.raises(ValidationError, match="underflows"):
+        black_scholes_greeks(5e-324, 1.0, 1.0, 0.0, 0.2)
+    with pytest.raises(ValidationError, match="floating-point range"):
+        black_scholes_greeks(1.0, 1.0, 1.0, 0.0, 1e-320)
+
+
+def test_lost_quotient_retains_finite_log_moneyness(backend):
+    # The two off-diagonal quotients round to zero and infinity.
+    spots = np.array([1e-321, 1e12])
+    names = ("price", "d1", "d2")
+    out = ob.black_scholes_greeks_batch(
+        spots, spots, 1.0, 0.2, 0.0, grid=True, greeks=names
+    )
+    assert out["path"] == _path(backend)
+    for i, strike in enumerate(spots):
+        for j, spot in enumerate(spots):
+            s, k = float(spot), float(strike)
+            d1 = (math.log(s) - math.log(k) + 0.5 * 0.2 * 0.2) / 0.2
+            assert out["d1"][i, j] == pytest.approx(d1, rel=1e-14)
+            assert out["d2"][i, j] == pytest.approx(d1 - 0.2, rel=1e-14)
+            assert out["price"][i, j] == black_scholes_price(s, k, 1.0, 0.0, 0.2)
+            if i != j:
+                assert (
+                    out["d1"][i, j]
+                    == price_option(
+                        spot=s,
+                        strike=k,
+                        time_to_expiry=1.0,
+                        volatility=0.2,
+                        risk_free_rate=0.0,
+                    )["d1"]
+                )
+
+
+def test_nonfinite_selected_greek_names_its_cell(backend):
+    with pytest.raises(ValidationError, match="contract 0: total volatility"):
+        ob.black_scholes_greeks_batch(1.1, 1.0, 1e-320, 1e-200, 0.0, greeks="price")
+    with pytest.raises(ValidationError, match="contract 1: gamma"):
+        ob.black_scholes_greeks_batch(1.0, 1.0, 1.0, [0.2, 1e-320], 0.0)
+    with pytest.raises(ValidationError, match=r"contract \(0, 1\): speed"):
+        ob.black_scholes_greeks_batch(
+            [1.0, 1e-320], [1e-320], 1.0, 0.2, 0.0, grid=True, greeks="speed"
+        )
+    # A vanishing volatility can still yield representable sensitivities.
+    good = ob.black_scholes_greeks_batch(1.0, 1.0, 1.0, 1e-60, 0.0, greeks="gamma")
+    assert good["gamma"] == pytest.approx(1e60 / math.sqrt(2 * math.pi))
+
+
 def _chain(seed: int, n: int = 500):
     """A chain that reaches every branch of the solver.
 

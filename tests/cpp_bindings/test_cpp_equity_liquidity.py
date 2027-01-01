@@ -149,3 +149,23 @@ def test_native_validates_shape_window_and_inputs():
     ]:
         with pytest.raises(ValueError):
             kernel(prices, volumes, 2)
+
+
+@requires_cpp
+def test_large_partial_blocks_preserve_all_seven_totals_and_first_error():
+    # Large enough to cross the parallel policy threshold. Compare with
+    # the independent NumPy implementation, including the short last block.
+    prices, volume = _panel(2051, 53)
+    kernel = module._cpp_core.rolling_equity_liquidity
+    expected = module._numpy_totals(prices, volume, 63)
+    actual = kernel(prices, volume, 63)
+    for x, y in zip(expected, actual):
+        np.testing.assert_array_equal(x.view(np.uint64), y.view(np.uint64))
+    # The lower column fails later in row order. Preserve that error even
+    # when a worker on another column encounters a different failure first.
+    prices[-1, 0] = -1.0
+    prices[0, -1], volume[0, -1] = 1e-300, 1e-300
+    with pytest.raises(ValueError, match="positive closes"):
+        kernel(prices, volume, 63)
+    with pytest.raises(ValueError, match="underflow"):
+        kernel(prices[:, 1:], volume[:, 1:], 63)

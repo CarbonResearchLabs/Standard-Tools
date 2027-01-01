@@ -339,3 +339,36 @@ def test_sequence_must_be_a_nonnegative_integer(sequence):
 def test_vendor_missing_multiplier_cannot_become_a_position_size():
     result = _build([_row(), _row("002", multiplier=2**31 - 1)])
     assert list(result["panel"].status) == ["ok", "invalid_terms"]
+
+
+@pytest.mark.parametrize("dtype", ["Int64", "uint64"])
+def test_global_sequence_proof_keeps_tie_and_replay_checks(dtype):
+    tape = pd.DataFrame([_row(), _row(ask=4.0), _row("002")])
+    tape["quote_sequence"] = pd.Series([1, 2, 3], dtype=dtype)
+    expected = _build(tape)["panel"]
+    assert expected.iloc[0].ask == 4.0
+    pd.testing.assert_frame_equal(_build(tape.iloc[::-1])["panel"], expected)
+    # A repeated sequence is legal on a different key.
+    tape.loc[2, "quote_sequence"] = 1
+    expected.loc[1, "quote_sequence"] = 1
+    pd.testing.assert_frame_equal(_build(tape)["panel"], expected)
+    with pytest.raises(ValidationError, match="Ambiguous quotes"):
+        _build(pd.concat([tape, tape.iloc[[0]]], ignore_index=True))
+
+
+def test_dictionary_ids_and_unrelated_definition_revisions():
+    tape = _quotes(_row("001"), _row("1"))
+    defs = pd.DataFrame(
+        [
+            _terms("1", EVENT),
+            _terms("other", EVENT),
+            _terms("other", EVENT),
+            _terms("001", EVENT),
+        ]
+    )
+    tape["contract_id"] = tape.contract_id.astype("string")
+    defs["contract_id"] = defs.contract_id.astype("category")
+    result = _build(tape, definitions=defs)["panel"]
+    assert result.contract_id.tolist() == ["001", "1"]
+    with pytest.raises(ValidationError, match="Ambiguous definitions"):
+        _build(tape, definitions=pd.concat([defs, defs.iloc[[0]]], ignore_index=True))

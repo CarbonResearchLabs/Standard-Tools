@@ -45,10 +45,30 @@ copying `src/standard_quant_tools/` (extension included) to two directories
 and pointing `PYTHONPATH` at each: the copied C++ sources travel with the
 copy, so the import-time source check still matches.
 
-The current build has 27 cases. For Pearson correlation the same
+To compare two revisions built with the same Python ABI and OpenMP runtime
+in one process, point `--against` at the trusted baseline package directory
+containing the older extension. The current build supplies the inputs.
+The harness compares complete outputs, including array dtype, shape and
+bytes, before each case. It stops on a difference. It then alternates call
+order, discards two warm-up pairs and times `BENCH_REPS` pairs on the same
+arrays. The JSON includes both build records and both sets of timings.
+For different runtimes, use separate processes as above.
+
+    SQT_NUM_THREADS=1 BENCH_REPS=21 python tests/bench/bench_build.py --against ../old/src/standard_quant_tools --json serial.json
+    SQT_NUM_THREADS=4 BENCH_REPS=15 python tests/bench/bench_build.py --against ../old/src/standard_quant_tools --json parallel.json
+
+The current build has 35 cases. Grouped and interleaved date codes
+measure standardization and cross-sectional Pearson correlation on the
+same observations. The ranking cases include previously ordered values.
+The equity liquidity case uses 500 symbols over 1,000 sessions, with
+gaps in volume. Two option path cases time the reductions on a shared
+array of 16,384 antithetic draws over 90 observations. They exclude
+random number generation and payoff evaluation.
+
+For Pearson correlation the same
 2,106 × 235 Fortran-ordered panel runs dense, with its first row missing,
 and with one extra missing value in a single column. The last case checks
-the pairwise path. Two more cases use 300,000 rows of three forecasts
+the pairwise path for one affected column. Two more cases use 300,000 rows of three forecasts
 with ties and different missing values. One returns ranks alone and the
 other also returns counts. The combined case runs only on builds that
 provide it. The workflow comparison in the guide includes the cost of

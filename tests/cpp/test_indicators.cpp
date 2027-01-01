@@ -943,6 +943,16 @@ static void test_bollinger_nan_bar_does_not_throw_and_stays_local() {
     CHECK_NOT_NAN(result[40 * 3 + 1]);
 }
 
+static void test_bollinger_multiple_gaps_across_rebuilds() {
+    auto prices = pseudo_random(350);
+    for (double& v : prices) v += 1e6;
+    prices[0] = prices[20] = prices[42] = std::numeric_limits<double>::quiet_NaN();
+    prices[21] = prices[43] = -std::numeric_limits<double>::infinity();
+    // Clean runs of 19, 20 and 306 bars produce zero, one and many
+    // defined windows respectively. Compare with a direct recomputation.
+    check_matches_brute_force_bollinger(prices, 20, 2.0, 1e-7);
+}
+
 static void test_bollinger_inf_bar_does_not_throw_and_stays_local() {
     // Inf is folded in with NaN here (unlike the stochastic kernel) because
     // an Inf entering the sliding sums is equally unrecoverable: the update
@@ -1331,6 +1341,13 @@ static void test_stochastic_zero_extreme_takes_the_newest_zeros_sign() {
                 const std::vector<double> neg_high{a, b, c}, neg_low{-1.0, -1.0, -1.0};
                 check_stochastic_bits(neg_high, neg_low, close, 2, 1);
             }
+    // The latest zero can be hundreds of bars behind the close and can
+    // straddle a block boundary. A gap in high invalidates whole windows.
+    std::vector<double> high(3001, 2.0), low(3001, 1.0), close(3001, -0.0);
+    for (std::size_t i = 0; i < low.size(); i += 251)
+        low[i] = (i % 2) ? -0.0 : 0.0;
+    high[1100] = std::numeric_limits<double>::infinity();
+    check_stochastic_bits(high, low, close, 255, 3);
 }
 
 // ── Fused technical_indicators() tests ────────────────────────────────────────
@@ -1579,6 +1596,7 @@ int main() {
     test_bollinger_short_series_and_bad_period();
     test_bollinger_nan_bar_does_not_throw_and_stays_local();
     test_bollinger_inf_bar_does_not_throw_and_stays_local();
+    test_bollinger_multiple_gaps_across_rebuilds();
     test_bollinger_leading_nan_does_not_poison_the_series();
     test_bollinger_nan_reference_point_does_not_poison_the_series();
     test_bollinger_finite_outlier_leaving_the_window();

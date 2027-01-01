@@ -65,6 +65,29 @@ def require_sorted_unique_index(
         )
 
 
+def split_screen_candidates(closes: np.ndarray, held: np.ndarray) -> np.ndarray:
+    """Conservative prefilter over the validated positive close matrix.
+
+    The exact screen handles all candidate tickers, including the edges of
+    the ratio band. Bound temporary storage independently of history length.
+    """
+    if len(closes) < 2:
+        return np.zeros_like(held)
+    if held.sum() < max(8, len(held) // 8):
+        return held
+    threshold = SPLIT_SCREEN_THRESHOLD
+    lower = 1.0 - min(threshold, below_threshold_band(threshold)[0]) + 1e-9
+    upper = 1.0 + threshold - 1e-9
+    possible = np.zeros_like(held)
+    step = max(1, 131072 // len(held))
+    with np.errstate(over="ignore", under="ignore"):
+        for start in range(0, len(closes) - 1, step):
+            block = closes[start : start + step + 1]
+            change = block[1:] / block[:-1]
+            possible |= (change.min(axis=0) <= lower) | (change.max(axis=0) >= upper)
+    return possible & held
+
+
 def split_screen_warnings(prices: pd.Series, adjusted: Optional[bool]) -> List[str]:
     """
     One warning naming every bar whose |return| exceeds the split

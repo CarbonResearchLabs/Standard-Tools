@@ -42,6 +42,7 @@ from standard_quant_tools._special import (
 )
 from standard_quant_tools.analysis.options import (
     MAX_EXPONENT,
+    _log_moneyness,
     _require_finite_price,
     _validate_rates,
 )
@@ -295,11 +296,7 @@ def _black_scholes(
     growth = 1.0 if forward else math.exp(-dividend_yield * t)
 
     sqrt_t = math.sqrt(t)
-    # The ratio can underflow or overflow even when its log is representable.
-    ratio = spot / strike
-    log_ratio = (
-        math.log(ratio) if 0 < ratio < math.inf else math.log(spot) - math.log(strike)
-    )
+    log_ratio = _log_moneyness(spot, strike)
     d1 = (log_ratio + (drift + 0.5 * vol * vol) * t) / (vol * sqrt_t)
     d2 = d1 - vol * sqrt_t
 

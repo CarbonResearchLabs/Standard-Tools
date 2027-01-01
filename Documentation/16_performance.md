@@ -14,6 +14,115 @@ The [benchmark guide](../tests/bench/README.md)
 lists the runnable harnesses and the [changelog](../CHANGELOG.md) records
 the implementation changes.
 
+## Native kernels and Python callers
+
+These measurements compare the Release extension with `6fa43a1` on
+Windows, CPython 3.12, MSVC 19.44, AVX2 and OpenMP. The
+[build harness](../tests/bench/bench_build.py) supplies 35 workloads.
+Each pair of calls used the same input arrays. We alternated build order,
+discarded two warm-up pairs and took the median of 21 runs with one
+thread or 15 runs with four. The table reports milliseconds at the
+binding boundary, including output allocation.
+
+| Workload | Before, 1 thread | After, 1 thread | Before, 4 threads | After, 4 threads |
+|---|---:|---:|---:|---:|
+| Pearson, shared gap plus one missing observation, 2,106 × 235 | 48.625 | 8.479 | 17.046 | 5.945 |
+| Pearson, dense, 2,106 × 235 | 7.772 | 7.540 | 4.511 | 4.357 |
+| Pearson IC, grouped dates, 300,000 rows | 2.919 | 0.967 | 2.163 | 0.589 |
+| Standardization, grouped dates, 300,000 × 3 | 6.533 | 4.498 | 3.486 | 1.754 |
+| Standardization, interleaved dates, 300,000 × 3 | 9.255 | 8.225 | 4.835 | 3.998 |
+| Rank and count, 300,000 × 3 | 34.498 | 30.255 | 11.357 | 9.705 |
+| Rank ordered features, 300,000 × 3 | 25.218 | 11.518 | 9.573 | 3.962 |
+| Equity liquidity, 1,000 sessions × 500 symbols | 18.483 | 9.200 | 19.657 | 3.576 |
+| American put, 2,000 steps | 0.846 | 0.644 | 1.021 | 0.714 |
+| Portfolio simulation, 1,000 × 2,000 | 2.846 | 1.622 | 2.730 | 1.742 |
+| Single strategy, 5,000 bars | 0.081 | 0.058 | 0.078 | 0.055 |
+| Strategy grid, 2,000 bars and 2,000 signals | 61.014 | 61.197 | 22.779 | 24.407 |
+
+All 35 workloads produced byte-identical outputs between builds at both
+settings. Thread settings are process controls. Some kernels, including
+the lattice and the portfolio time loop, remain serial. Small timing
+differences vary with load. The dense correlation case shows how much
+the missing-data pattern matters.
+
+The 2,000-signal grid was 7% slower at four threads in this run. Two
+additional four-thread runs of 31 pairs each moved in opposite directions
+(20.02 to 19.16 ms and 16.94 to 17.33 ms). The single-strategy gain
+did not translate into a consistent improvement for this grid.
+
+### Where the time went
+
+- Pearson keeps a shared sequence for columns that are complete after
+  removing wholly absent rows. Only pairs involving the remaining
+  columns need the slower pairwise recurrence.
+- Date-major panels can skip allocating and filling an identity permutation.
+  Each worker reuses its buffers across dates. Ranking recognizes ordered
+  values in either direction and still assigns ties their average rank.
+  Large interleaved panels use at most 1 MiB of date moments to let the
+  final write follow memory order. This avoids repeated scattered writes.
+- The liquidity kernel distributes independent symbols and preserves
+  the addition order within each one. Floating-point classification uses
+  the existing inlined helpers. MSVC assembly listings for this translation
+  unit went from 20 static calls to `_dclass` to zero. This count describes
+  compiled call sites. Timings measure the entire operation.
+- Rolling beta and Bollinger bands share the complete-window scan.
+  The stochastic oscillator uses bounded window work even when an
+  extreme is repeated. Cointegration reuses the first differences of the
+  spread for half-life estimation.
+- The strategy engine shares the full and summary account logic.
+  Portfolio marks and short financing reuse previously computed values.
+  Option surfaces advance cursors through sorted strikes. Binomial trees
+  skip regions that cannot contribute a positive exercise or terminal
+  payoff, with the original traversal available for nonmonotone inputs.
+
+Separate one-thread microbenchmarks timed compiled functions directly
+with MSVC optimizations and precise floating-point arithmetic. On 600,000
+observations with 1% gaps, the 63-bar beta median fell from 6.22 to
+4.35 ms and the 20-bar Bollinger median from 7.07 to 6.28 ms over nine
+runs. In a seven-run test of 1,128 pairs of 252-day random walks, the
+cointegration scan fell from 2.91 to 2.23 ms at lag zero and from 19.05
+to 17.47 ms with automatic lag selection.
+
+### Python workflow measurements
+
+We compared the two Python wrappers on the same native build. The
+medians cover nine alternating warm runs. All returned fields matched,
+including trade logs and account curves.
+
+| Call | Before | After |
+|---|---:|---:|
+| Pair backtest, 5,000 bars and 203 round trips, close fills | 35.65 ms | 10.13 ms |
+| Same pair with next-open fills | 48.77 ms | 10.68 ms |
+| Portfolio, 1,000 tickers × 2,000 bars, rebalance every 20 bars | 122.47 ms | 56.14 ms |
+| Same portfolio with daily rebalancing | 205.36 ms | 93.65 ms |
+
+Pair sizing now looks up transition prices in arrays. The portfolio
+screen checks batches for possible split ratios and runs the full
+diagnostic on candidates. The public chain tool validates distinct
+contract IDs in bulk and uses the snapshot index to select definitions.
+A strictly increasing feed sequence proves uniqueness of the composite
+quote key. Other sequences still get the full ambiguity check.
+
+### Option-chain replay
+
+A Databento SPY sample from December 31, 2026 contained 249,299 quote
+updates and 13,356 definitions. We assigned a sequence in arrival order,
+used a 70-second freshness limit and enabled the American approximation.
+Both revisions returned identical panels of 10,537 contracts, including
+8,479 usable quotes across 36 expiries, 1,507 unavailable implied
+volatilities and 551 invalid quotes. This checks compatibility on a
+recorded sample. It does not establish the accuracy of the approximation.
+
+Each row reports the median of seven timed calls after warm-up in a
+separate process for each revision, with one native thread. The rows
+overlap. Dispatch includes Parquet reads and publication of the result.
+
+| Entry point | Before | After |
+|---|---:|---:|
+| Snapshot and definition lookup | 202.26 ms | 79.86 ms |
+| `build_option_chain` with in-memory inputs | 282.57 ms | 128.37 ms |
+| Derivatives runtime dispatch | 365.34 ms | 217.86 ms |
+
 ## Derivatives pricing and book stress
 
 Measured on Windows with CPython 3.12 and the Release extension.

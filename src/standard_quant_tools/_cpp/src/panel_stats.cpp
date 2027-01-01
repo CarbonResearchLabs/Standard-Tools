@@ -322,23 +322,29 @@ bool bucket_by_date(const long long* date_codes,
     try {
         offsets.assign(n_dates + 1, 0);
         counts.assign(n_dates, 0);
-        order.resize(n_rows);
     } catch (const std::bad_alloc&) {
         return false;
     }
 
-    for (std::size_t i = 0; i < n_rows; ++i) {
+    // Date-major input with no exclusions already has the required
+    // stable order. Count runs up to the first inversion or missing pair.
+    // In the interleaved case resume the usual counting pass immediately.
+    std::size_t i = 0;
+    std::size_t previous = 0;
+    while (i < n_rows) {
         const long long code = date_codes[i];
-        // A code outside range would corrupt neighbouring buckets, so it is
-        // dropped rather than trusted. Callers CAN produce one: pd.factorize
-        // codes a NaT date or a NaN key as -1. The bindings refuse such a
-        // code before any kernel runs, and a kernel that writes per-row
-        // output must still define the rows dropped here (see
-        // fill_rows_outside_dates below) -- a dropped row that is never
-        // written hands the caller whatever the allocator left behind.
-        if (code < 0 || static_cast<std::size_t>(code) >= n_dates) continue;
-        if (!keep(i)) continue;
-        ++counts[static_cast<std::size_t>(code)];
+        const auto d = static_cast<std::size_t>(code);
+        if (code < 0 || d >= n_dates || d < previous || !keep(i)) break;
+        const std::size_t start = i++;
+        while (i < n_rows && date_codes[i] == code && keep(i)) ++i;
+        counts[d] = i - start;
+        previous = d;
+    }
+    const bool identity = i == n_rows;
+    for (; i < n_rows; ++i) {
+        const long long code = date_codes[i];
+        if (code >= 0 && static_cast<std::size_t>(code) < n_dates && keep(i))
+            ++counts[static_cast<std::size_t>(code)];
     }
     std::size_t running = 0;
     for (std::size_t d = 0; d < n_dates; ++d) {
@@ -347,15 +353,27 @@ bool bucket_by_date(const long long* date_codes,
     }
     offsets[n_dates] = running;
 
-    std::vector<std::size_t> cursor(offsets.begin(), offsets.begin() +
-                                                         static_cast<std::ptrdiff_t>(n_dates));
-    for (std::size_t i = 0; i < n_rows; ++i) {
-        const long long code = date_codes[i];
-        if (code < 0 || static_cast<std::size_t>(code) >= n_dates) continue;
-        if (!keep(i)) continue;
-        order[cursor[static_cast<std::size_t>(code)]++] = i;
+    order.clear();
+    if (identity) return true;
+    try {
+        order.resize(running);
+    } catch (const std::bad_alloc&) {
+        return false;
     }
+    // Reuse counts as scatter cursors, then recover lengths from offsets.
+    std::copy_n(offsets.begin(), n_dates, counts.begin());
+    for (std::size_t row = 0; row < n_rows; ++row) {
+        const long long code = date_codes[row];
+        if (code >= 0 && static_cast<std::size_t>(code) < n_dates && keep(row))
+            order[counts[static_cast<std::size_t>(code)]++] = row;
+    }
+    for (std::size_t d = 0; d < n_dates; ++d)
+        counts[d] = offsets[d + 1] - offsets[d];
     return true;
+}
+
+inline std::size_t row_at(const std::vector<std::size_t>& order, std::size_t i) {
+    return order.empty() ? i : order[i];
 }
 
 /**
@@ -479,6 +497,20 @@ void sort_by_value(const double* values, std::size_t* idx, std::size_t count,
     for (std::size_t i = 0; i < count; ++i) idx[i] = src[i].index;
 }
 
+template <typename Index>
+void write_ranks(const double* values, std::size_t n, double* out, Index index) {
+    std::size_t i = 0;
+    while (i < n) {
+        std::size_t j = i + 1;
+        while (j < n && values[index(j)] == values[index(i)]) ++j;
+        // Ordinals are 1-based; the mean of i+1 .. j is (i + j + 1) / 2.
+        const double mean_rank =
+            (static_cast<double>(i) + static_cast<double>(j) + 1.0) * 0.5;
+        for (std::size_t k = i; k < j; ++k) out[index(k)] = mean_rank;
+        i = j;
+    }
+}
+
 /**
  * Average ranks over one contiguous block, matching Series.rank()'s default.
  *
@@ -495,6 +527,17 @@ void average_ranks(const double* values,
                    RankScratch& rank_scratch,
                    double* out,
                    bool allow_parallel_sort = false) {
+    // Constant indicators, already-ranked features and ordered labels
+    // need no sort. Random data generally exits the check in a few steps.
+    if (n == 0) return;
+    if (std::is_sorted(values, values + n)) {
+        write_ranks(values, n, out, [](std::size_t i) { return i; });
+        return;
+    }
+    if (std::is_sorted(values, values + n, [](double a, double b) { return a > b; })) {
+        write_ranks(values, n, out, [n](std::size_t i) { return n - 1 - i; });
+        return;
+    }
     std::vector<std::size_t>& scratch = rank_scratch.order;
     scratch.resize(n);
     for (std::size_t i = 0; i < n; ++i) scratch[i] = i;
@@ -562,16 +605,7 @@ void average_ranks(const double* values,
     (void)allow_parallel_sort;
     sort_by_value(values, scratch.data(), n, rank_scratch.keyed, rank_scratch.spare);
 #endif
-    std::size_t i = 0;
-    while (i < n) {
-        std::size_t j = i + 1;
-        while (j < n && values[scratch[j]] == values[scratch[i]]) ++j;
-        // Ordinals are 1-based; the mean of i+1 .. j is (i + j + 1) / 2.
-        const double mean_rank =
-            (static_cast<double>(i) + static_cast<double>(j) + 1.0) * 0.5;
-        for (std::size_t k = i; k < j; ++k) out[scratch[k]] = mean_rank;
-        i = j;
-    }
+    write_ranks(values, n, out, [&](std::size_t i) { return scratch[i]; });
 }
 
 /** Whether any value in the block differs from the first. */
@@ -676,7 +710,11 @@ bool cross_sectional_correlation(const double* y_true,
     const bool parallel_within_segment = (n_dates == 1);
 
     const sqt::omp_policy::parallel_call omp_call(parallel_over_dates);
-    #pragma omp parallel for schedule(guided) reduction(|| : alloc_error) \
+    // One scratch set per worker, reused across dates. The ordered
+    // Pearson case reads directly from its inputs without a gather.
+    std::vector<double> xs, ys, rx, ry;
+    RankScratch rank_scratch;
+    #pragma omp parallel for schedule(guided) private(xs, ys, rx, ry, rank_scratch) reduction(|| : alloc_error) \
         if (parallel_over_dates) \
         num_threads(sqt::omp_policy::max_threads() > 0 \
                         ? sqt::omp_policy::max_threads() : omp_get_max_threads())
@@ -685,46 +723,53 @@ bool cross_sectional_correlation(const double* y_true,
         const std::size_t n = counts[d];
         if (n < 2) continue;  // undefined; already 0.0
 
-        // Thread-local buffers, declared inside the loop body so each thread
-        // owns its own, and reused across the dates that thread handles.
-        std::vector<double> xs, ys;
-        RankScratch rank_scratch;
-        try {
-            xs.resize(n);
-            ys.resize(n);
-        } catch (const std::bad_alloc&) {
-            alloc_error = true;
-            continue;
-        }
-
         const std::size_t base = offsets[d];
-        for (std::size_t i = 0; i < n; ++i) {
-            const std::size_t row = order[base + i];
-            xs[i] = y_true[row];
-            ys[i] = y_pred[row];
-        }
-
-        if (spearman) {
-            std::vector<double> rx, ry;
-            try {
+        const double* x = y_true + base;
+        const double* y = y_pred + base;
+        try {
+            if (!order.empty()) {
+                xs.resize(n);
+                ys.resize(n);
+                for (std::size_t i = 0; i < n; ++i) {
+                    const std::size_t row = order[base + i];
+                    xs[i] = y_true[row];
+                    ys[i] = y_pred[row];
+                }
+                x = xs.data();
+                y = ys.data();
+            }
+            if (spearman) {
                 rx.resize(n);
                 ry.resize(n);
-            } catch (const std::bad_alloc&) {
-                alloc_error = true;
-                continue;
+                average_ranks(x, n, rank_scratch, rx.data(), parallel_within_segment);
+                average_ranks(y, n, rank_scratch, ry.data(), parallel_within_segment);
+                x = rx.data();
+                y = ry.data();
             }
-            average_ranks(xs.data(), n, rank_scratch, rx.data(),
-                          parallel_within_segment);
-            average_ranks(ys.data(), n, rank_scratch, ry.data(),
-                          parallel_within_segment);
-            out_ic[d] = centered_correlation(rx.data(), ry.data(), n);
-        } else {
-            out_ic[d] = centered_correlation(xs.data(), ys.data(), n);
+            out_ic[d] = centered_correlation(x, y, n);
+        } catch (const std::bad_alloc&) {
+            alloc_error = true;
         }
     }
 
     return !alloc_error;
 }
+
+namespace {
+
+struct DateMoments {
+    double mean;
+    double stdev;  // Zero denotes no usable dispersion.
+
+    double score(double raw, double clip_sigma) const noexcept {
+        double z = stdev ? (raw - mean) / stdev : 0.0;
+        if (!numerics::is_finite(z)) return 0.0;
+        if (clip_sigma > 0.0) z = std::min(std::max(z, -clip_sigma), clip_sigma);
+        return z;
+    }
+};
+
+}  // namespace
 
 bool standardize_by_date(const double* values,
                          std::size_t n_rows,
@@ -750,12 +795,28 @@ bool standardize_by_date(const double* values,
     fill_rows_outside_dates(date_codes, n_rows, n_cols, n_dates,
                             offsets[n_dates], out, out_layout);
 
+    // On large interleaved panels a scatter at the end of each date
+    // repeatedly evicts the same output cache lines. Keep up to 1 MiB
+    // of moments and write in physical order instead. Small, grouped
+    // and very wide panels finish each group directly in its scratch.
+    const bool stream = !order.empty() && n_rows >= 32768 &&
+                        offsets[n_dates] == n_rows && n_dates <= 65536 / n_cols;
+    std::vector<DateMoments> moments;
+    if (stream) {
+        try {
+            moments.resize(n_dates * n_cols);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
     bool alloc_error = false;
 
     const sqt::omp_policy::parallel_call omp_call(
         n_dates, (n_rows / (n_dates ? n_dates : 1)) * n_cols,
         sqt::omp_policy::cost::standardize_by_date);
-    #pragma omp parallel for schedule(guided) reduction(|| : alloc_error) \
+    std::vector<double> column;
+    std::vector<std::ptrdiff_t> targets;
+    #pragma omp parallel for schedule(guided) private(column, targets) reduction(|| : alloc_error) \
         if (omp_call.parallel()) \
         num_threads(sqt::omp_policy::max_threads() > 0 \
                         ? sqt::omp_policy::max_threads() : omp_get_max_threads())
@@ -765,9 +826,9 @@ bool standardize_by_date(const double* values,
         if (n == 0) continue;
         const std::size_t base = offsets[d];
 
-        std::vector<double> column;
         try {
             column.resize(n);
+            if (!stream) targets.resize(n);
         } catch (const std::bad_alloc&) {
             alloc_error = true;
             continue;
@@ -794,8 +855,14 @@ bool standardize_by_date(const double* values,
             // with pandas in the last bits.
             std::size_t n_valid = 0;
             for (std::size_t i = 0; i < n; ++i) {
-                const double v = values[layout.at(order[base + i], c)];
-                if (!numerics::is_nan(v)) column[n_valid++] = v;
+                const std::size_t row = row_at(order, base + i);
+                const double v = values[layout.at(row, c)];
+                if (numerics::is_nan(v)) {
+                    if (!stream) out[out_layout.at(row, c)] = v;
+                } else {
+                    if (!stream) targets[n_valid] = out_layout.at(row, c);
+                    column[n_valid++] = v;
+                }
             }
             const double* buffer = column.data();
 
@@ -818,27 +885,41 @@ bool standardize_by_date(const double* values,
             // No dispersion means every PRESENT entity sits exactly at the
             // mean, so its standardized value is 0.0 by definition -- not
             // NaN, which would drop the whole date downstream.
-            const bool usable = (stdev > 0.0) && std::isfinite(stdev);
-
-            for (std::size_t i = 0; i < n; ++i) {
-                const std::size_t row = order[base + i];
-                const double raw = values[layout.at(row, c)];
-                double* const target = out + out_layout.at(row, c);
-                if (numerics::is_nan(raw)) {
-                    // Absent stays absent.
-                    *target = raw;
-                    continue;
-                }
-                double z = usable ? (raw - mean) / stdev : 0.0;
-                if (!numerics::is_finite(z)) z = 0.0;
-                if (clip_sigma > 0.0) {
-                    z = std::min(std::max(z, -clip_sigma), clip_sigma);
-                }
-                *target = z;
+            const DateMoments fit{
+                mean, (stdev > 0.0 && numerics::is_finite(stdev)) ? stdev : 0.0};
+            if (stream) {
+                moments[d * n_cols + c] = fit;
+            } else {
+                for (std::size_t i = 0; i < n_valid; ++i)
+                    out[targets[i]] = fit.score(buffer[i], clip_sigma);
             }
         }
     }
 
+    if (stream && !alloc_error) {
+        constexpr std::size_t block = 4096;
+        const auto blocks = static_cast<std::ptrdiff_t>((n_rows - 1) / block + 1);
+        #pragma omp parallel for schedule(static) if (omp_call.parallel()) \
+            num_threads(sqt::omp_policy::max_threads() > 0 \
+                            ? sqt::omp_policy::max_threads() : omp_get_max_threads())
+        for (std::ptrdiff_t b = 0; b < blocks; ++b) {
+            const std::size_t start = static_cast<std::size_t>(b) * block;
+            const std::size_t stop = std::min(start + block, n_rows);
+            const auto apply = [&](std::size_t row, std::size_t c) {
+                const auto d = static_cast<std::size_t>(date_codes[row]);
+                const double x = values[layout.at(row, c)];
+                out[out_layout.at(row, c)] = numerics::is_nan(x)
+                    ? x : moments[d * n_cols + c].score(x, clip_sigma);
+            };
+            if (out_layout.row == 1) {
+                for (std::size_t c = 0; c < n_cols; ++c)
+                    for (std::size_t row = start; row < stop; ++row) apply(row, c);
+            } else {
+                for (std::size_t row = start; row < stop; ++row)
+                    for (std::size_t c = 0; c < n_cols; ++c) apply(row, c);
+            }
+        }
+    }
     return !alloc_error;
 }
 
@@ -874,7 +955,10 @@ bool rank_by_date(const double* values,
     const sqt::omp_policy::parallel_call omp_call(
         n_dates, (n_rows / (n_dates ? n_dates : 1)) * n_cols,
         sqt::omp_policy::cost::rank_by_date);
-    #pragma omp parallel for schedule(guided) reduction(|| : alloc_error) \
+    std::vector<double> column, ranks;
+    std::vector<std::size_t> rows;
+    RankScratch scratch;
+    #pragma omp parallel for schedule(guided) private(column, ranks, rows, scratch) reduction(|| : alloc_error) \
         if (omp_call.parallel()) \
         num_threads(sqt::omp_policy::max_threads() > 0 \
                         ? sqt::omp_policy::max_threads() : omp_get_max_threads())
@@ -884,9 +968,6 @@ bool rank_by_date(const double* values,
         if (n == 0) continue;
         const std::size_t base = offsets[d];
 
-        std::vector<double> column, ranks;
-        std::vector<std::size_t> rows;
-        RankScratch scratch;
         try {
             column.resize(n);
             ranks.resize(n);
@@ -902,25 +983,31 @@ bool rank_by_date(const double* values,
             // be written back as NaN.
             std::size_t n_valid = 0;
             for (std::size_t i = 0; i < n; ++i) {
-                const std::size_t row = order[base + i];
+                const std::size_t row = row_at(order, base + i);
                 const double v = values[layout.at(row, c)];
                 if (!numerics::is_nan(v)) {
                     column[n_valid] = v;
                     rows[n_valid] = row;
                     ++n_valid;
+                } else {
+                    out[out_layout.at(row, c)] = std::numeric_limits<double>::quiet_NaN();
                 }
-                out[out_layout.at(row, c)] = std::numeric_limits<double>::quiet_NaN();
             }
             if (valid_counts) {
                 for (std::size_t i = 0; i < n; ++i)
-                    valid_counts[out_layout.at(order[base + i], c)] =
+                    valid_counts[out_layout.at(row_at(order, base + i), c)] =
                         static_cast<double>(n_valid);
             }
             if (n_valid == 0) continue;
             // The per-date segments are small, so the parallel sort inside
             // average_ranks is not wanted here -- this loop is already the
             // parallel region.
-            average_ranks(column.data(), n_valid, scratch, ranks.data(), false);
+            try {
+                average_ranks(column.data(), n_valid, scratch, ranks.data(), false);
+            } catch (const std::bad_alloc&) {
+                alloc_error = true;
+                break;
+            }
             for (std::size_t i = 0; i < n_valid; ++i) {
                 out[out_layout.at(rows[i], c)] = ranks[i];
             }
@@ -1013,7 +1100,7 @@ bool permutation_null_ic(const double* target,
         return false;
     }
 
-    std::vector<double> xs, ys, rx, ry;
+    std::vector<double> rx, ry;
     RankScratch scratch;
     for (std::size_t d = 0; d < n_dates; ++d) {
         const std::size_t n = counts[d];
@@ -1030,22 +1117,26 @@ bool permutation_null_ic(const double* target,
                 return false;
             }
             for (std::size_t i = 0; i < n; ++i) {
-                const std::size_t row = order[base + i];
+                const std::size_t row = row_at(order, base + i);
                 const double a = target[row];
                 const double b = values[row];
-                if (std::isfinite(a) && std::isfinite(b)) {
+                if (numerics::is_finite(a) && numerics::is_finite(b)) {
                     tgt.push_back(a);
                     val.push_back(b);
                 }
             }
             const std::size_t m = tgt.size();
             if (spearman && m >= 2) {
-                rx.assign(m, 0.0);
-                ry.assign(m, 0.0);
-                average_ranks(tgt.data(), m, scratch, rx.data(), false);
-                average_ranks(val.data(), m, scratch, ry.data(), false);
-                tgt.assign(rx.begin(), rx.end());
-                val.assign(ry.begin(), ry.end());
+                try {
+                    rx.resize(m);
+                    ry.resize(m);
+                    average_ranks(tgt.data(), m, scratch, rx.data(), false);
+                    average_ranks(val.data(), m, scratch, ry.data(), false);
+                    tgt.swap(rx);
+                    val.swap(ry);
+                } catch (const std::bad_alloc&) {
+                    return false;
+                }
             }
             if (m >= 2 && block_varies(tgt.data(), m) && block_varies(val.data(), m)) {
                 date_varies[d] = 1;
@@ -1073,7 +1164,8 @@ bool permutation_null_ic(const double* target,
     // threads, measured, and even at 6).
     const sqt::omp_policy::parallel_call omp_call(n_permutations, n_rows,
                                                   sqt::omp_policy::cost::permutation_null);
-    #pragma omp parallel for schedule(guided) reduction(|| : alloc_error) \
+    std::vector<double> shuffled;
+    #pragma omp parallel for schedule(guided) private(shuffled) reduction(|| : alloc_error) \
         if (omp_call.parallel()) \
         num_threads(sqt::omp_policy::max_threads() > 0 \
                         ? sqt::omp_policy::max_threads() : omp_get_max_threads())
@@ -1083,7 +1175,6 @@ bool permutation_null_ic(const double* target,
         // does not depend on how the draws were scheduled across threads.
         std::uint64_t state = seed ^ (0x9E3779B97F4A7C15ULL *
                                       (static_cast<std::uint64_t>(perm) + 1));
-        std::vector<double> shuffled;
         double total = 0.0;
         std::size_t emitted = 0;
         for (std::size_t d = 0; d < n_dates; ++d) {
@@ -1163,8 +1254,9 @@ bool label_uniqueness(const long long* dates,
         std::vector<std::size_t> end_positions;
         std::vector<double> delta, cumulative;
         try {
-            rows.assign(order.begin() + static_cast<std::ptrdiff_t>(base),
-                        order.begin() + static_cast<std::ptrdiff_t>(base + n));
+            rows.resize(n);
+            for (std::size_t i = 0; i < n; ++i)
+                rows[i] = row_at(order, base + i);
             axis.resize(n);
             end_positions.resize(n);
             keyed.resize(n);

@@ -113,3 +113,46 @@ class TestTheSplitScreenRunsInThePortfolioEngine:
             )
         )
         assert portfolio == f"A: {single[0]}"
+
+
+def test_wide_book_split_screen_matches_individual_columns_across_blocks():
+    from standard_quant_tools.backtest.screens import (
+        split_screen_candidates,
+        split_screen_warnings,
+    )
+
+    # The move at bar 8192 straddles two 131072-value chunks.
+    dates = pd.date_range("2001-01-01", periods=8200, freq="B")
+    prices = np.full((len(dates), 16), 100.0)
+    prices[8192:, 0:6] = [65.0, 66.66666666666667, 135.0, 135.0000001, 50.0, 200.0]
+    prices[1:, 6] = 10.0
+    held = np.ones(16, dtype=bool)
+    held[6] = False
+    possible = split_screen_candidates(prices, held)
+    assert not possible[6] and not possible[7:].any()
+    for i in np.flatnonzero(held):
+        if split_screen_warnings(pd.Series(prices[:, i], index=dates), False):
+            assert possible[i]
+    data = {
+        str(i): pd.DataFrame(dict(Close=prices[:, i]), index=dates) for i in range(16)
+    }
+    w = pd.DataFrame([held * 0.025], columns=list(data), index=dates[:1])
+    r = run_portfolio_simulation(data, w, adjusted=False)
+    expected = [
+        f"{i}: {message}"
+        for i in np.flatnonzero(held)
+        for message in split_screen_warnings(data[str(i)]["Close"], False)
+    ]
+    assert [x for x in r["warnings"] if "SPLIT SCREEN" in x] == expected
+
+
+def test_ambiguous_ticker_columns_are_refused_before_matrix_allocation():
+    from standard_quant_tools.error import ValidationError
+
+    data = {"A": _bars(5)}
+    weights = pd.DataFrame([[0.1, 0.2]], index=DATES[:1], columns=["A", "A"])
+    with pytest.raises(ValidationError, match="duplicate ticker columns"):
+        run_portfolio_simulation(data, weights)
+    data["A"] = pd.concat([data["A"]["Close"]] * 2, axis=1)
+    with pytest.raises(ValidationError, match="duplicate columns"):
+        run_portfolio_simulation(data, weights.iloc[:, :1])

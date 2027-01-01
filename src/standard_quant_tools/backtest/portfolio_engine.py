@@ -23,9 +23,6 @@ from standard_quant_tools.backtest.costs import (
     DEFAULT_DAY_COUNT,
     _cost_rate,
     day_count_basis,
-    impact_cost,
-    per_share_commission,
-    percentage_commission,
     require_annual_rate,
 )
 from standard_quant_tools.backtest.financing import (
@@ -38,7 +35,10 @@ from standard_quant_tools.backtest.financing import (
     scalar_schedule,
     schedule_summary,
 )
-from standard_quant_tools.backtest.screens import split_screen_warnings
+from standard_quant_tools.backtest.screens import (
+    split_screen_candidates,
+    split_screen_warnings,
+)
 from standard_quant_tools.data.adjustment import (
     combine_return_bases,
     return_basis_of,
@@ -161,7 +161,7 @@ def _native_portfolio_sim(
     # Bar index each weights row triggers at. The upfront validation already
     # rejected a rebalance date that is not on the master calendar, so
     # get_indexer cannot return -1 here.
-    rebal_bars = master_index.get_indexer(rebalance_index).astype(np.int64)
+    rebal_bars = master_index.get_indexer(rebalance_index).astype(np.int64, copy=False)
     if (rebal_bars < 0).any():
         return None
 
@@ -230,18 +230,10 @@ def _native_portfolio_sim(
 
     n_exec = int(res["n_executed"])
     reb = res["rebalances"]
-    # Which weight rows actually executed, in order. Under next_open a row
-    # triggering on the final bar never executes -- there is no following
-    # Open to fill at -- which is exactly what the Python loop does.
-    executed_rows = [
-        row
-        for row, bar in enumerate(rebal_bars)
-        if fill_price != "next_open" or bar + 1 < n_bars
-    ][:n_exec]
-
+    # Rebalance rows are strictly increasing. Only a suffix can remain
+    # unexecuted, so iterate the prefix without scalar index lookups.
     rebalance_log: List[Dict[str, Any]] = []
-    for i, row in enumerate(executed_rows):
-        trigger_date = rebalance_index[row]
+    for i, trigger_date in enumerate(rebalance_index[:n_exec]):
         rebalance_log.append(
             {
                 "date": (
@@ -685,6 +677,8 @@ def run_portfolio_simulation(
     tickers = list(target_weights.columns)
     if not tickers:
         raise ValidationError("target_weights has no ticker columns — empty universe")
+    if target_weights.columns.has_duplicates:
+        raise ValidationError("target_weights has duplicate ticker columns.")
     if target_weights.empty:
         raise ValidationError(
             "target_weights has no rebalance dates — nothing to simulate"
@@ -699,7 +693,8 @@ def run_portfolio_simulation(
         )
     if not target_weights.index.is_monotonic_increasing:
         raise ValidationError("target_weights.index must be sorted in increasing order")
-    if np.isinf(target_weights.to_numpy(dtype=float)).any():
+    weights_mat = target_weights.to_numpy(dtype=np.float64)
+    if np.isinf(weights_mat).any():
         raise ValidationError(
             "target_weights contains an infinite value — every weight must be finite"
         )
@@ -713,6 +708,8 @@ def run_portfolio_simulation(
     # instead of a scalar, so float() raises a bare TypeError from deep inside
     # the per-bar loop with no indication of which ticker or date caused it.
     for t in tickers:
+        if price_data[t].columns.has_duplicates:
+            raise ValidationError(f"price_data[{t!r}] has duplicate columns.")
         if price_data[t].index.has_duplicates:
             dupes = (
                 price_data[t].index[price_data[t].index.duplicated()].unique().tolist()
@@ -773,8 +770,11 @@ def run_portfolio_simulation(
     # no silent stale-price trading on a day one ticker didn't trade.
     master_index = price_data[tickers[0]].index
     for t in tickers[1:]:
-        master_index = master_index.intersection(price_data[t].index)
-    master_index = master_index.sort_values()
+        other = price_data[t].index
+        if other is not master_index:
+            master_index = master_index.intersection(other)
+    if not master_index.is_monotonic_increasing:
+        master_index = master_index.sort_values()
     if master_index.empty:
         raise ValidationError(
             "price_data tickers share no common trading dates — empty master "
@@ -871,7 +871,14 @@ def run_portfolio_simulation(
                         f"{[str(d) for d in master_index[bad][:5]]}"
                     )
 
-    missing_dates = [d for d in target_weights.index if d not in master_index]
+    if isinstance(master_index, pd.DatetimeIndex) and isinstance(
+        target_weights.index, pd.DatetimeIndex
+    ):
+        missing_dates = target_weights.index[
+            master_index.get_indexer(target_weights.index) < 0
+        ].tolist()
+    else:
+        missing_dates = [d for d in target_weights.index if d not in master_index]
     if missing_dates:
         raise ValidationError(
             "target_weights has rebalance date(s) with no price data for "
@@ -899,7 +906,6 @@ def run_portfolio_simulation(
     # it positionally, which removes the per-rebalance-date pandas row
     # extraction and Series construction (2,000 of each, and the single
     # largest remaining cost, on a daily-rebalanced backtest).
-    weights_mat = target_weights.to_numpy(dtype=np.float64)
     abs_weights = np.abs(weights_mat)
     gross_by_date = abs_weights.sum(axis=1)
 
@@ -936,16 +942,21 @@ def run_portfolio_simulation(
     # "cash went negative". Only tickers that ever carry a weight are
     # screened: a split in a name never held cannot move the equity.
     split_warnings: List[str] = []
-    held = np.abs(weights_mat).max(axis=0) > 1e-12
+    held = abs_weights.max(axis=0) > 1e-12
+    del abs_weights
+    candidates = split_screen_candidates(price_matrices["Close"], held)
     held_bases: Dict[str, str] = {}
     for t, i in ticker_pos.items():
         if not held[i]:
             continue
-        closes = pd.Series(price_matrices["Close"][:, i], index=master_index)
-        flag = adjusted if adjusted is not None else split_adjusted_of(price_data[t])
-        split_warnings.extend(
-            f"{t}: {message}" for message in split_screen_warnings(closes, flag)
-        )
+        if candidates[i]:
+            closes = pd.Series(price_matrices["Close"][:, i], index=master_index)
+            flag = (
+                adjusted if adjusted is not None else split_adjusted_of(price_data[t])
+            )
+            split_warnings.extend(
+                f"{t}: {message}" for message in split_screen_warnings(closes, flag)
+            )
         held_bases[t] = return_basis_of(price_data[t])
     # Whether each held ticker's returns include its dividends, as its
     # provider stamped the frame. Two feeds in one book -- a total-return
@@ -963,9 +974,7 @@ def run_portfolio_simulation(
     # the arithmetic is what it was. A short only ever comes from a
     # negative target weight -- share counts keep their sign between
     # rebalances -- so the shorted tickers are read off the weights.
-    shorted = [
-        t for t, i in ticker_pos.items() if bool((weights_mat[:, i] < 0.0).any())
-    ]
+    shorted = [tickers[i] for i in np.flatnonzero((weights_mat < 0.0).any(axis=0))]
     if spec is not None:
         schedule = spec.schedule(master_index, tickers, shorted)
         financing_active = schedule.active
@@ -992,13 +1001,8 @@ def run_portfolio_simulation(
     # scalar argument's.
     segregated = schedule.segregated
 
-    rebalance_dates = set(target_weights.index)
-    # Rebalance date -> row of weights_mat, so the per-bar loop resolves a
-    # rebalance with a dict lookup instead of target_weights.loc[date].
-    rebalance_rows = {date: i for i, date in enumerate(target_weights.index)}
-
-    if fill_price == "next_open" and rebalance_dates:
-        last_rebalance = max(rebalance_dates)
+    if fill_price == "next_open":
+        last_rebalance = target_weights.index[-1]
         last_idx = master_index.get_loc(last_rebalance)
         if last_idx == len(master_index) - 1:
             raise ValidationError(
@@ -1504,6 +1508,8 @@ def run_portfolio_simulation(
         # (trigger_date, trigger_bar, weights_arr) awaiting execution at the
         # *next* bar's Open
         # — only used when fill_price == "next_open".
+        # Label lookups are only needed in the Python account loop.
+        rebalance_rows = {date: i for i, date in enumerate(target_weights.index)}
         pending_rebalance: Any = None
         loop_day_gaps = calendar_day_gaps(master_index) if financing_active else None
         # The schedule, read the way the kernel reads it: each bar's rates
@@ -1689,7 +1695,7 @@ def run_portfolio_simulation(
     )
 
     warnings: List[str] = list(split_warnings)
-    if fill_price == "close" and rebalance_dates:
+    if fill_price == "close":
         warnings.append(
             "fill_price='close': each rebalance executes at the same bar's own Close, "
             "the same price its target weight is dated on. If target_weights was derived "
@@ -1699,7 +1705,7 @@ def run_portfolio_simulation(
             "target_weights was already known before this bar's Close (e.g. computed from "
             "the prior bar's data)."
         )
-    if fill_price == "hl2_exploratory" and rebalance_dates:
+    if fill_price == "hl2_exploratory":
         warnings.append(
             "fill_price='hl2_exploratory': each rebalance executes at the same bar's "
             "own (High + Low) / 2 ('HL2') — not a real bid/ask midpoint quote, and not "
@@ -1722,8 +1728,8 @@ def run_portfolio_simulation(
     # this warning says which.
     # Under a spec every short has a borrow rate the caller stated (one with
     # none was refused above), so there is nothing to warn about.
-    short_weights = np.where(weights_mat < 0.0, weights_mat, 0.0)
-    if spec is None and borrow_fee_bps <= 0.0 and short_weights.any():
+    if spec is None and borrow_fee_bps <= 0.0 and shorted:
+        short_weights = np.where(weights_mat < 0.0, weights_mat, 0.0)
         mean_short = float(np.abs(short_weights).sum(axis=1).mean())
         warnings.append(
             f"borrow_fee_bps=0 with a short book: the target weights are short "

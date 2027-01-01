@@ -65,6 +65,15 @@ const double kSqrt2Pi = std::sqrt(2.0 * 3.141592653589793);
 inline double norm_cdf(double x) { return 0.5 * (1.0 + std::erf(x / kSqrt2)); }
 inline double norm_pdf(double x) { return std::exp(-0.5 * x * x) / kSqrt2Pi; }
 
+// Preserve the scalar's one-log rounding until division loses the ratio
+// entirely. A zero or infinite quotient can still have a finite logarithm.
+inline double log_moneyness(double spot, double strike) {
+    const double ratio = spot / strike;
+    if (ratio > 0.0 && ratio < std::numeric_limits<double>::infinity())
+        return std::log(ratio);
+    return std::log(spot) - std::log(strike);
+}
+
 inline bool finite_in(double v, double low_exclusive, double high) {
     return numerics::is_finite(v) && v > low_exclusive && v <= high;
 }
@@ -175,7 +184,7 @@ SQT_NOINLINE ImpliedVolResult implied_volatility_one(double price, double spot,
     c.q = dividend_yield;
     c.call = is_call;
     c.sqrt_t = std::sqrt(time_to_expiry);
-    c.log_moneyness = std::log(spot / strike);
+    c.log_moneyness = log_moneyness(spot, strike);
     c.disc_q = std::exp(-dividend_yield * time_to_expiry);
     c.disc_r = std::exp(-rate * time_to_expiry);
     // A discounted strike or spot past a double is a rate-unit error the
@@ -328,7 +337,7 @@ SQT_NOINLINE BlackScholesGreeks black_scholes_greeks_one(double spot, double str
     const double growth = std::exp(-q * t);
     const double discount = std::exp(-rate * t);
     const double d1 =
-        (std::log(spot / strike) + (rate - q + 0.5 * vol * vol) * t) / (vol * sqrt_t);
+        (log_moneyness(spot, strike) + (rate - q + 0.5 * vol * vol) * t) / (vol * sqrt_t);
     const double d2 = d1 - vol * sqrt_t;
     const double pdf_d1 = norm_pdf(d1);
 
@@ -447,6 +456,9 @@ constexpr std::uint32_t kNeedGrowth = kNeedPdf | kGreekPrice | kGreekDelta |
                                       kGreekPriceFinite;
 constexpr std::uint32_t kNeedDiscount = kGreekPrice | kGreekRho | kGreekTheta |
                                         kGreekPriceFinite;
+// aggregate_option_book and plan_option_hedge request exactly these six.
+constexpr std::uint32_t kBookGreeks = kGreekPrice | kGreekDelta | kGreekGamma |
+                                     kGreekVega | kGreekTheta | kGreekRho;
 
 /// The outputs one call writes. `kFixed` is a selection known at compile
 /// time -- the ones callers ask for: everything, gamma, delta, the price --
@@ -558,7 +570,7 @@ SQT_INLINE_ALWAYS void greek_side(Wanted<kFixed> want, const GreekContract& c,
             nan_cell(want, out, cell);
             continue;
         }
-        const double d1 = (std::log(s / c.strike) + c.drift) / c.vol_sqrt_t;
+        const double d1 = (log_moneyness(s, c.strike) + c.drift) / c.vol_sqrt_t;
         const double d2 = d1 - c.vol_sqrt_t;
         const double spot_growth = s * c.growth;  // the head of the price and of vega
         const double pdf_d1 = want(kNeedPdf) ? norm_pdf(d1) : 0.0;
@@ -687,6 +699,10 @@ void black_scholes_greeks_batch(const double* spot, std::size_t n_spots,
     // The selections callers make, compiled for that selection alone; any
     // other is read at run time. Each writes the same doubles.
     switch (mask) {
+        case kBookGreeks:
+            greeks_batch(Wanted<kBookGreeks>{mask}, spot, n_spots, strike, time_to_expiry,
+                         volatility, rate, dividend_yield, is_call, n_contracts, grid, out);
+            break;
         case kGreeksAll:
             greeks_batch(Wanted<kGreeksAll>{mask}, spot, n_spots, strike, time_to_expiry,
                          volatility, rate, dividend_yield, is_call, n_contracts, grid, out);
@@ -776,21 +792,48 @@ bool binomial_lattice(const double* up_powers, const double* down_powers,
         values[i] = np_maximum_tie_second(sign * (price - strike), 0.0);
     }
 
+    // Outside the backward cone of the terminal payoffs, both children
+    // are +0. An American exercise there is strictly unprofitable too:
+    // follow up moves for a call or down moves for a put. Check monotonicity
+    // first because the native interface also accepts arbitrary powers.
+    // Leave ties in the cone to preserve numpy's signed-zero choice.
+    std::size_t first = 0, end = steps + 1;
+    if (steps >= 64 && probability >= 0.0 && probability <= 1.0 &&
+        discount > 0.0 && finite_double(discount) && (sign == 1.0 || sign == -1.0)) {
+        const auto& up = spot_up_rev;
+        if (up[steps] >= 0.0 && down_powers[steps] >= 0.0 &&
+            finite_double(up[0]) && finite_double(down_powers[0])) {
+            std::size_t k = 0;
+            while (k < steps && up[k] >= up[k + 1] && down_powers[k] >= down_powers[k + 1])
+                ++k;
+            if (k == steps) {
+                if (sign > 0.0) {
+                    while (end && up[end - 1] * down_powers[end - 1] < strike) --end;
+                } else {
+                    while (first < end && up[first] * down_powers[first] > strike) ++first;
+                }
+            }
+        }
+    }
+
     // (1.0 - probability) is a Python float the expression forms once.
     const double stay = 1.0 - probability;
     double* v = values.data();
     double* next = american ? spare.data() : v;
     for (std::size_t level = steps; level-- > 0;) {
+        if (first) --first;
+        end = std::min(end, level + 1);
         if (american) {
-            american_level(v, next, spot_up_rev.data() + (steps - level), down_powers,
-                           level + 1, probability, stay, discount, strike, sign);
+            american_level(v + first, next + first,
+                           spot_up_rev.data() + (steps - level) + first, down_powers + first,
+                           end - first, probability, stay, discount, strike, sign);
             std::swap(v, next);
         } else {
             // In place, front to back: value[i + 1] is read before it is
             // overwritten on the next iteration, so every read is the level
             // below's value, as numpy's two slices are. Two buffers measured
             // slower here.
-            for (std::size_t i = 0; i <= level; ++i)
+            for (std::size_t i = first; i < end; ++i)
                 v[i] = discount * (probability * v[i] + stay * v[i + 1]);
         }
         if (level <= 2) {

@@ -151,6 +151,9 @@ _BUSY_AFTER_A_REGION = """
     import json, time
     import numpy as np, pandas as pd
     import standard_quant_tools as sqt
+    if not sqt.native_build_status().used:
+        print(json.dumps({"native": False}))
+        raise SystemExit(0)
     from standard_quant_tools.analysis.hurst import rolling_hurst
 
     series = pd.Series(np.random.default_rng(1).normal(0, 0.01, 5000))

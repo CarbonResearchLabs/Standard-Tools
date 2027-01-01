@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 static int g_tests_run = 0;
@@ -329,6 +330,8 @@ static void test_a_selection_writes_the_full_calls_doubles() {
     for (std::uint32_t f = 0; f < 12; ++f) masks.push_back(1u << f);
     masks.push_back(sqt::kGreekGamma | sqt::kGreekPriceFinite);
     masks.push_back(sqt::kGreekDelta | sqt::kGreekPriceFinite);
+    masks.push_back(sqt::kGreekPrice | sqt::kGreekDelta | sqt::kGreekGamma |
+                    sqt::kGreekVega | sqt::kGreekTheta | sqt::kGreekRho);
     masks.push_back(sqt::kGreekVanna | sqt::kGreekD1 | sqt::kGreekCharm);
     masks.push_back(sqt::kGreekSpeed | sqt::kGreekVolga | sqt::kGreekPriceFinite);
     masks.push_back(sqt::kGreekPriceFinite);
@@ -496,6 +499,12 @@ static void test_a_price_at_intrinsic_is_a_ceiling() {
     CHECK(r.method == sqt::kIvMethodBisection);
     CHECK(r.iterations == 29);
     CHECK_NEAR(r.vol, 0.41653287996749033, 1e-15);
+    CHECK(same(r.price_error, std::abs(price_of(150, 50, 0.25, r.vol, 0.05, 0.0, true) - p)));
+    // If no midpoint reprices a near-zero quote, the initial lower
+    // endpoint is returned. The error must be evaluated at that endpoint.
+    const auto low = solve(1e-10, 100, 100, 1, 0, 0, true);
+    CHECK(low.at_bound && low.vol == 1e-6);
+    CHECK(same(low.price_error, std::abs(price_of(100, 100, 1, low.vol, 0, 0, true) - 1e-10)));
 }
 
 static void test_every_refusal_has_its_own_code() {
@@ -632,7 +641,7 @@ static void test_the_lattice_is_the_level_by_level_loop() {
 // A NaN anywhere in the inputs comes back through every node as the numpy
 // loop carries it: maximum returns the NaN, whichever argument holds it.
 static void test_the_lattice_carries_a_nan_as_the_loop_does() {
-    for (std::size_t steps : {3u, 8u, 61u}) {
+    for (std::size_t steps : {3u, 8u, 61u, 129u}) {
         for (bool american : {false, true}) {
             for (double sign : {1.0, -1.0}) {
                 Crr c = crr(0.75, 0.35, 0.04, 0.03, steps);
@@ -671,6 +680,30 @@ static void test_the_lattice_converges_and_prices_early_exercise() {
     CHECK(amer_put > euro_put + 0.1);
 }
 
+static void test_zero_wings_preserve_exercise_ties_and_nonmonotone_powers() {
+    for (std::size_t n : {63u, 64u, 65u, 200u}) {
+        Crr c = crr(1.0, .2, 0.0, 0.0, n);
+        for (bool irregular : {false, true}) {
+            if (irregular) {
+                // A profitable earlier exercise can have two worthless
+                // children if the supplied factors reverse direction.
+                c.up[n / 2] = 150.;
+                c.down[n / 2] = 0.0001;
+            }
+            for (double strike : {0.01, 100., 5000., 100. * c.up[n], 100. * c.down[n]}) {
+                for (double sign : {1., -1.}) {
+                    for (bool american : {false, true}) {
+                        auto got = lattice(c, 100., strike, sign, american);
+                        auto ref = lattice_reference(c.up, c.down, 100., strike, sign,
+                                                     c.p, c.disc, american);
+                        for (std::size_t k = 0; k < 6; ++k) CHECK(same(got[k], ref[k]));
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void test_antithetic_fixings() {
     // The paths in spot units are [2, 1/2] and [1/2, 2].
     const double z[] = {1., -2.}, drift[] = {0., 0.};
@@ -688,6 +721,21 @@ static void test_antithetic_fixings() {
     CHECK_NEAR(result[2], 2., 1e-14);
     CHECK_NEAR(result[4], 0.5, 1e-14);
     CHECK_NEAR(result[5], 1., 1e-14);
+    // An extreme intermediate log price must be refused even if the walk
+    // has returned to zero by expiry. A NaN can be hidden by min/max.
+    const double unit[] = {1., 1.};
+    for (bool average : {false, true}) {
+        for (double shock : {601., -601., kNaN}) {
+            const double jumps[] = {shock, -shock};
+            bool rejected = false;
+            try {
+                sqt::option_path_pairs(jumps, drift, unit, 1, 2, average, result);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            CHECK(rejected);
+        }
+    }
 }
 
 int main() {
@@ -711,6 +759,7 @@ int main() {
     test_an_empty_batch_is_a_no_op();
     test_the_lattice_is_the_level_by_level_loop();
     test_the_lattice_carries_a_nan_as_the_loop_does();
+    test_zero_wings_preserve_exercise_ties_and_nonmonotone_powers();
     test_the_lattice_converges_and_prices_early_exercise();
 
     std::printf("%d/%d checks passed\n", g_tests_run - g_tests_failed, g_tests_run);

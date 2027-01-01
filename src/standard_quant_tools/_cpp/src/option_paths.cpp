@@ -1,6 +1,7 @@
 #include "sqt/fp_contract.hpp"
 #include "sqt/option_paths.hpp"
 #include "sqt/omp_policy.hpp"
+#include "sqt/numerics.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,15 +19,18 @@ bool path_pair(const double* z, const double* drift, const double* scale,
                std::size_t steps, double* out) noexcept {
     double walk = 0., a = 0., b = 0.;
     double u = 0., v = 0., w = 0., x = 0.;
+    double forward = 0., reverse = 0.;
     for (std::size_t j = 0; j < steps; ++j) {
         walk += scale[j] * z[j];
         a = drift[j] + walk;
         b = drift[j] - walk;
-        if (!(std::abs(a) <= 600. && std::abs(b) <= 600.)) return false;
         if constexpr (Average) {
-            u += std::exp(a);
+            if (!(std::abs(a) <= 600. && std::abs(b) <= 600.)) return false;
+            forward = std::exp(a);
+            reverse = std::exp(b);
+            u += forward;
             v += a;
-            w += std::exp(b);
+            w += reverse;
             x += b;
         } else {
             // Monotonicity lets us take extrema in log space and exponentiate once.
@@ -36,15 +40,21 @@ bool path_pair(const double* z, const double* drift, const double* scale,
             x = std::max(x, b);
         }
     }
-    out[0] = std::exp(a);
-    out[3] = std::exp(b);
     if constexpr (Average) {
         const double n = static_cast<double>(steps);
+        out[0] = forward;
+        out[3] = reverse;
         out[1] = u / n;
         out[2] = std::exp(v / n);
         out[4] = w / n;
         out[5] = std::exp(x / n);
     } else {
+        // Extrema cover every finite log price. A NaN in the walk can
+        // evade min/max, but propagates to the terminal prices.
+        if (!(u >= -600. && v <= 600. && w >= -600. && x <= 600. &&
+              a == a && b == b)) return false;
+        out[0] = std::exp(a);
+        out[3] = std::exp(b);
         out[1] = std::exp(u);
         out[2] = std::exp(v);
         out[4] = std::exp(w);
@@ -60,7 +70,7 @@ void option_path_pairs(const double* shocks, const double* drift, const double* 
         steps > 4096 || pairs > 1000000 || pairs > 16000000 / steps)
         throw std::invalid_argument("option_path_pairs: unsupported dimensions");
     for (std::size_t j = 0; j < steps; ++j) {
-        if (!std::isfinite(drift[j]) || !std::isfinite(scale[j]) || scale[j] < 0.)
+        if (!numerics::is_finite(drift[j]) || !numerics::is_finite(scale[j]) || scale[j] < 0.)
             throw std::invalid_argument("option_path_pairs: invalid drift or diffusion");
     }
     // No RNG or floating-point reduction across threads. Report failures

@@ -150,14 +150,18 @@ compared with 6:54 for the compiled run. The suite has grown since then.
 ### December 2026 verification
 
 On Windows with Python 3.12 and the native extension, pytest collected
-**22,568 tests**. The standard selection includes 20,503 tests and excludes
+**22,596 tests**. The standard selection includes 20,531 tests and excludes
 2,065 cases marked integration, slow or benchmark.
 
-The focused compatibility selection passed 457 tests and skipped 68 with
-`SQT_DISABLE_NATIVE=1` on pandas 3.1.2. All 525 passed with the extension
-on pandas 2.3.3. These checks overlap the standard selection. Both the
-Python 3.11 and 3.12 native builds matched the source digest. All 20
-CTest targets passed, reporting 128,512 checks including 50,663 in the
+The standard selection ran in nine groups with 20,459 passes, 72 skips
+and no failures. A separate 715-test selection covered pricing, option
+paths, surfaces, chains, liquidity, pairs and portfolio backtests. All 715
+passed with the extension on Python 3.11 (pandas 3.0.5) and Python 3.12
+(pandas 3.1.2). With `SQT_DISABLE_NATIVE=1` on Python 3.12, 583 passed and
+132 skipped. These checks overlap the standard selection.
+
+Both native builds matched the source digest. All 20 CTest targets
+passed on each build, reporting 130,874 checks including 50,663 in the
 cointegration fuzz harness.
 
 ### Why this is a testing concern and not a packaging one

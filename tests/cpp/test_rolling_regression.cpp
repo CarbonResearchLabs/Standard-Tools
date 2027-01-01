@@ -552,6 +552,27 @@ static bool same_doubles(const double* a, const double* b, std::size_t n) {
     return n == 0 || std::memcmp(a, b, n * sizeof(double)) == 0;
 }
 
+static void test_rolling_beta_restarts_at_each_clean_run() {
+    // Overlapping gaps in different legs must restart the refresh cycle
+    // on the first clean window, even if only one result fits before a gap.
+    constexpr int width = 13;
+    std::vector<double> x(255), y(255);
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        x[i] = 1e8 + std::cos(0.13 * i);
+        y[i] = 1e9 + std::sin(0.31 * i);
+    }
+    x[0] = x[28] = x[30] = std::numeric_limits<double>::infinity();
+    y[14] = y[29] = y[130] = std::numeric_limits<double>::quiet_NaN();
+    const auto got = sqt::rolling_beta(y.data(), x.data(), x.size(), width);
+    for (std::size_t i : {0, 14, 28, 29, 30, 130}) CHECK(std::isnan(got[i]));
+    for (std::size_t start : {1, 15, 31, 131}) {
+        const std::size_t len = start < 31 ? width : (start == 31 ? 99 : 124);
+        const auto expected = sqt::rolling_beta(y.data() + start, x.data() + start, len, width);
+        CHECK(std::isfinite(expected[width - 1]));
+        CHECK(same_doubles(got.data() + start, expected.data(), len));
+    }
+}
+
 // Designs that reach every branch of the factorization: well conditioned,
 // a duplicated column (rank-deficient), an all-zero column (normx == 0 and an
 // unscaled column), a column at 1e-9 scale beside unit ones, signed zeros,
@@ -665,6 +686,7 @@ int main() {
     test_lstsq_small_matches_lstsq_bit_for_bit();
     test_rolling_factor_loadings_matches_per_window_lstsq();
     test_rolling_beta_recovers_known_slope();
+    test_rolling_beta_restarts_at_each_clean_run();
     test_rolling_beta_nan_prefix();
     test_rolling_beta_avx2_matches_scalar_tolerance();
     test_rolling_beta_forced_scalar_path_correct();

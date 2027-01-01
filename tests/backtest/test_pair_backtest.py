@@ -379,3 +379,61 @@ class TestRunPairBacktest:
             "warnings",
         ):
             assert key in result
+
+
+@pytest.mark.parametrize("fill", ["next_open", "hl2_exploratory", "close"])
+@pytest.mark.parametrize("hedge", [1.0, -1.0])
+def test_pair_sizing_matches_explicit_prices_on_shared_calendar(
+    monkeypatch, fill, hedge
+):
+    import standard_quant_tools.backtest.pairs as pairs
+
+    data, dates = _pair_price_data()
+    data["B"] = data["B"].drop(dates[6])
+    data["A"].loc[dates[6], "Open"] = 900.0
+    data["A"].loc[dates[7], "Open"] = 61.0
+    data["B"].loc[dates[7], "Open"] = 98.0
+    data["A"].loc[dates[5], "High"] = 71.0
+
+    # Force transitions independently of the hedge ratio to check signed sizing.
+    def signals(z, entry_z, exit_z):
+        return pd.Series(
+            [1.0 if dates[5] <= d < dates[10] else 0.0 for d in z.index], index=z.index
+        )
+
+    monkeypatch.setattr(pairs, "_spread_state", signals)
+    captured = {}
+
+    def inspect_weights(data, weights, **kwargs):
+        captured["weights"] = weights
+        return {"final_equity": 10000.0}
+
+    monkeypatch.setattr(pairs, "run_portfolio_simulation", inspect_weights)
+    result = run_pair_backtest(data, "A", "B", hedge, fill_price=fill)
+    price_a, price_b = {
+        "next_open": (61.0, 98.0),
+        "hl2_exploratory": (65.5, 100.0),
+        "close": (60.0, 100.0),
+    }[fill]
+    entry = captured["weights"].iloc[0]
+    assert entry["A"] == price_a / (price_a + price_b)
+    assert entry["B"] == -hedge * price_b / (price_a + price_b)
+    assert (
+        result["n_round_trips"] == 1 and result["entry_spread"] == 60.0 - hedge * 100.0
+    )
+    assert (captured["weights"].iloc[1] == 0).all()
+
+
+def test_pair_invalid_calendars_and_missing_fill_inputs_raise_validation_errors():
+    data, dates = _pair_price_data()
+    with pytest.raises(ValidationError, match="distinct"):
+        run_pair_backtest(data, "A", "A", 1.0)
+    data["B"].index = dates + pd.Timedelta(days=300)
+    with pytest.raises(ValidationError, match="no common"):
+        run_pair_backtest(data, "A", "B", 1.0)
+    data["B"].index = dates
+    del data["B"]["Open"]
+    with pytest.raises(ValidationError, match="Open"):
+        run_pair_backtest(
+            data, "A", "B", 1.0, entry_z=1.0, exit_z=0.3, zscore_window=None
+        )

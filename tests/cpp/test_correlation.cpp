@@ -292,6 +292,37 @@ static void test_shared_missing_rows() {
     CHECK(all_same(kernel(sparse, rows, cols), reference(sparse, rows, cols, 1)));
 }
 
+static void test_shared_gaps_and_intermittent_columns() {
+    // Whole-market gaps alongside isolated missing observations leave
+    // 17 columns sharing the same 257-row history. Both tile axes have
+    // tails, and the mixed pairs have smaller, distinct sample sizes.
+    constexpr std::size_t rows = 260, cols = 21;
+    auto m = noise(rows, cols, 401);
+    for (double& v : m) v += 1e7;
+    for (std::size_t k = 0; k < cols; ++k) {
+        m[k] = kNaN;
+        m[7 * cols + k] = kInf;
+        m[259 * cols + k] = -kInf;
+    }
+    m[1 * cols + 0] = kNaN;
+    m[31 * cols + 5] = kInf;
+    m[53 * cols + 12] = -kInf;
+    m[258 * cols + 20] = kNaN;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass) sqt::force_isa_features_for_testing({false, false});
+        for (long long minp : {1, 255, 256, 257, 258}) {
+            const auto expected = reference(m, rows, cols, minp);
+            CHECK(all_same(kernel(m, rows, cols, minp), expected));
+            CHECK(all_same(kernel_fortran(m, rows, cols, minp), expected));
+        }
+    }
+    sqt::reset_isa_features_override_for_testing();
+    // This row is observable only on a previously excluded column.
+    // It must prevent the other columns from claiming another observation.
+    m[259 * cols] = 1.0;
+    CHECK(all_same(kernel(m, rows, cols), reference(m, rows, cols, 1)));
+}
+
 static void test_the_result_is_exactly_symmetric() {
     std::vector<double> m = noise(120, 21, 7);
     for (std::size_t i = 0; i < 120; i += 9) m[i * 21 + 4] = kNaN;
@@ -379,6 +410,7 @@ int main() {
     test_min_periods_counts_the_pairs_complete_rows();
     test_matches_the_reference_loop_bit_for_bit();
     test_shared_missing_rows();
+    test_shared_gaps_and_intermittent_columns();
     test_the_result_is_exactly_symmetric();
     test_one_thread_and_many_give_the_same_bits();
     test_gapped_pairs_keep_independent_counts();

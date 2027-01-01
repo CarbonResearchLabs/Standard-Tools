@@ -1130,6 +1130,37 @@ static void test_lstsq_four_pivot_sums_match_one_at_a_time() {
     }
 }
 
+static void test_half_life_reuses_the_full_spread_differences() {
+    // The ADF selection and refit can use different, shorter samples.
+    // The half-life must always fit every adjacent residual pair, even
+    // when an excessive lag cap leaves no sample for the ADF regression.
+    for (const int bars : {8, 63, 252}) {
+        const std::size_t n = static_cast<std::size_t>(bars);
+        auto x = random_walk(bars, 731);
+        auto y = random_walk(bars, 817);
+        for (std::size_t i = 0; i < n; ++i) {
+            x[i] += 1e8;
+            y[i] += 1.35 * x[i];
+        }
+        const auto fit = sqt::ols2(y.data(), x.data(), n);
+        std::vector<double> changes(n - 1), lagged(n - 1);
+        for (std::size_t i = 0; i < n - 1; ++i) {
+            changes[i] = fit.residuals[i + 1] - fit.residuals[i];
+            lagged[i] = fit.residuals[i];
+        }
+        const double b = sqt::ols2(changes.data(), lagged.data(), n - 1).slope;
+        const double phi = std::abs(1.0 + b);
+        const double expected = phi == 0.0 ? 0.0 : (phi < 1.0
+            ? std::log(0.5) / std::log(phi) : std::numeric_limits<double>::infinity());
+        for (const int max_lag : {-1, 0, 2, bars}) {
+            const auto r = sqt::engle_granger(y.data(), x.data(), n, max_lag, true);
+            CHECK(same_bits(&fit.intercept, &r.intercept, 1));
+            CHECK(same_bits(&fit.slope, &r.hedge_ratio, 1));
+            CHECK(same_bits(&expected, &r.half_life, 1));
+        }
+    }
+}
+
 static void test_batch_coint_reused_buffers_match_fresh_calls() {
     // batch_engle_granger keeps one set of ADF buffers per thread for every
     // pair it takes. A pair that leaves early (a constant spread, a NaN bar)
@@ -1263,6 +1294,7 @@ int main() {
     test_batch_coint_respects_pair_order();
     test_batch_coint_rejects_out_of_range_pair();
     test_batch_coint_empty_is_a_noop();
+    test_half_life_reuses_the_full_spread_differences();
     test_batch_coint_reused_buffers_match_fresh_calls();
     test_batch_coint_lane_groups_match_fresh_calls();
 

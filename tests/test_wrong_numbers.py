@@ -2180,7 +2180,10 @@ class TestBothBackendsAgreeOnAnUndefinedSharpe:
             / "src/standard_quant_tools/_cpp/src/backtest.cpp"
         ).read_text(encoding="utf-8")
         assert "periods_per_year) : 0.0;" not in source
-        assert source.count("periods_per_year) : kNaN;") == 2
+        # Both entry points now share one calculation of dispersion and Sharpe.
+        assert "return single_strategy<true>(" in source
+        assert "return single_strategy<false>(" in source
+        assert source.count("periods_per_year) : kNaN;") == 1
 
 
 class TestTheOnlyWritingToolIsContained:

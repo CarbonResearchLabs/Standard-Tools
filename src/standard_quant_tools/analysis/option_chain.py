@@ -40,7 +40,7 @@ def _number(value: Any, name: str, low: float, high: float) -> float:
 
 
 def _identifier(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and value.strip() == value
+    return isinstance(value, str) and bool(value) and value.strip() == value
 
 
 def _numeric(series: pd.Series) -> np.ndarray:
@@ -84,7 +84,13 @@ def _visible(
     ids = frame["contract_id"]
     # A large tape repeats the same identifiers many thousands of times.
     # Native string columns are homogeneous. Validate their dictionary once.
-    distinct = ids.unique() if isinstance(ids.dtype, pd.StringDtype) else ids
+    # Materialize distinct extension strings in bulk. Iterating an Arrow
+    # array one scalar at a time dominates validation for large chains.
+    distinct = (
+        ids.unique().to_numpy(dtype=object)
+        if isinstance(ids.dtype, pd.StringDtype)
+        else ids
+    )
     if not all(map(_identifier, distinct)):
         raise ValidationError(
             f"{name}.contract_id must contain nonempty strings without surrounding whitespace."
@@ -113,6 +119,7 @@ def _snapshot(
     if (tape["available_time"] < tape["quote_time"]).any():
         raise ValidationError("quotes.available_time cannot precede quote_time.")
     key = ["contract_id", "quote_time", "available_time"]
+    unique_sequence = False
     if sequence:
         ordering = tape["quote_sequence"]
         if (
@@ -122,7 +129,12 @@ def _snapshot(
         ):
             raise ValidationError("quote_sequence must contain nonnegative integers.")
         key.append("quote_sequence")
-    if tape.duplicated(key).any():
+        # Strictly increasing sequence numbers prove full-key uniqueness.
+        # Compare adjacent values directly to avoid unsigned diff wrapping.
+        # Replayed or per-channel sequences still need the composite check.
+        seq = ordering.to_numpy()
+        unique_sequence = bool(np.all(seq[1:] > seq[:-1]))
+    if not unique_sequence and tape.duplicated(key).any():
         raise ValidationError(
             "Ambiguous quotes with the same contract_id, quote_time and available_time. "
             "Preserve the feed's original order with a distinct integer quote_sequence for each tie."
@@ -164,7 +176,10 @@ def _snapshot(
             cutoff,
             "definitions",
         )
-        terms = terms[terms["contract_id"].isin(panel["contract_id"])]
+        # The snapshot has one row per contract. Probe that index in bulk
+        # instead of constructing an Arrow scalar per identifier for isin.
+        included = pd.Index(panel["contract_id"]).get_indexer(terms["contract_id"])
+        terms = terms.loc[included >= 0]
         if terms.duplicated(["contract_id", "available_time"]).any():
             raise ValidationError(
                 "Ambiguous definitions with the same contract_id and available_time."

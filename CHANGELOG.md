@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-31 — Native kernels and Python backtests
+
+- Reduced repeated calculations in strategy and portfolio simulation.
+  Batched pair sizing and split screening and rejected duplicate price columns.
+- Reused group order, rank buffers and date moments in panel analytics.
+  Preserved pairwise handling of missing prices in the Pearson fast path.
+- Accelerated rolling indicators, cointegration, liquidity, option surfaces
+  and lattice pricing. Added guards for unrepresentable option Greeks.
+- Reduced quote validation and definition lookup costs on large chains.
+  Expanded native benchmark coverage to 35 cases and added concurrent
+  checks for liquidity, interleaved panels and option paths.
+
 ## 2026-12-31 — Derivatives pricing, financing and risk
 
 - Added American implied volatility and exercise diagnostics, discrete

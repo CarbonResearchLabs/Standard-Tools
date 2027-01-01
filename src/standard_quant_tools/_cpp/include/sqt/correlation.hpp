@@ -47,8 +47,8 @@ namespace sqt {
  * column on a row, is divided once per row. The pair sums run many pairs
  * side by side -- tiles of 4 x 8 pairs whose sums stay in registers over a
  * chunk of rows, on AVX2 when the CPU has it -- which reorders nothing
- * within a pair. When the whole panel shares a missing-row pattern, the
- * same tiles can use just the jointly finite rows, in their original order.
+ * within a pair. After excluding entirely absent rows, columns with no
+ * further gaps can use the same tiles on the retained rows in input order.
  * Other gapped pairs run pandas' pairwise loop. On AVX2 four adjacent
  * pairs can advance at once, maintaining each pair's own count, means
  * and sums and skipping just the rows missing for that pair.

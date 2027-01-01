@@ -98,3 +98,58 @@ def test_pooled_spearman_is_pearson_of_pandas_ranks():
         pd.Series(x).rank().to_numpy(), pd.Series(y).rank().to_numpy(), codes, 1, False
     )
     assert got.tobytes() == want.tobytes()
+
+
+@pytest.mark.parametrize("interleave", [True, False])
+def test_sorted_descending_constant_and_tied_runs(interleave):
+    # Alternate tiny and large runs, absent dates and both signs of zero.
+    n = [1, 64, 0, 601, 3, 512, 2]
+    codes = np.repeat(np.arange(len(n), dtype=np.int64), n)
+    x = np.concatenate([np.floor(np.arange(k) / 4) for k in n])
+    y = -x
+    values = np.column_stack([x, y, y * 0, np.ones_like(x)])
+    values[4::53, 0] = np.nan
+    values[codes == 1, 2] = np.nan
+    if interleave:
+        # A late inversion after a long ordered prefix forces stable scatter.
+        ix = np.arange(len(codes))
+        ix[-3:] = ix[-3:][::-1]
+        codes, values = codes[ix], values[ix]
+    grouped = pd.DataFrame(values).groupby(codes)
+    ranks, counts = _cpp._rank_and_counts(values, codes, len(n))
+    np.testing.assert_array_equal(ranks, grouped.rank().to_numpy())
+    np.testing.assert_array_equal(counts, grouped.transform("count").to_numpy())
+
+
+@pytest.mark.parametrize("spearman", [False, True])
+def test_ordered_ic_switches_to_scatter_after_a_late_missing_pair(spearman):
+    rng = np.random.default_rng(8128)
+    codes = np.repeat(np.array([1, 2, 5, 6], dtype=np.int64), [3, 508, 1, 601])
+    x, y = rng.normal(size=(2, len(codes)))
+    x[-5] = y[-3] = np.nan
+    valid = np.isfinite(x) & np.isfinite(y)
+    result = _cpp.cross_sectional_correlation(x, y, codes, 8, spearman)
+    expected = _cpp.cross_sectional_correlation(
+        x[valid], y[valid], codes[valid], 8, spearman
+    )
+    assert result.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("layout", ["C", "F", "reversed"])
+@pytest.mark.parametrize("clip", [0.0, 1.5])
+def test_interleaved_standardization_matches_stable_date_order_including_nan_bits(
+    layout, clip
+):
+    rng = np.random.default_rng(19)
+    codes = np.tile(np.arange(120, dtype=np.int64), 300)
+    a = rng.normal(size=(len(codes), 4))
+    a[codes == 5, 0] = np.nan
+    a[codes == 8, 1] = -0.0
+    a[::31, 2] = np.array([0x7FF8000000000007], dtype=np.uint64).view(float)[0]
+    a[::399, 3] = np.inf
+    a = a[::-1, ::-1] if layout == "reversed" else np.asarray(a, order=layout)
+    a.flags.writeable = False
+    take = np.argsort(codes, kind="stable")
+    reference = _cpp.standardize_by_date(a[take], codes[take], 121, clip)
+    actual = _cpp.standardize_by_date(a, codes, 121, clip)
+    assert actual[take].tobytes() == reference.tobytes()

@@ -9,6 +9,7 @@ at each transition, not a new state machine or execution engine.
 import logging
 from typing import Any, Dict, Optional
 
+import numpy as np
 import pandas as pd
 
 from standard_quant_tools.analysis.cointegration import compute_spread, spread_zscore
@@ -20,56 +21,37 @@ logger = logging.getLogger(__name__)
 
 
 def _execution_prices_for_weights(
-    d: Any,
-    common_idx: pd.Index,
-    close_a: pd.Series,
-    close_b: pd.Series,
-    price_data: Dict[str, pd.DataFrame],
-    symbol_a: str,
-    symbol_b: str,
+    frame: pd.DataFrame,
+    close: pd.Series,
+    positions: np.ndarray,
     fill_price: str,
-) -> tuple:
-    """
-    hedge_ratio -> dollar-weight conversion must use whatever price
-    run_portfolio_simulation will ACTUALLY execute this transition at, not
-    always that date's own Close: with fill_price="next_open" (the
-    default), the trade fills at the FOLLOWING bar's Open, so sizing off
-    today's Close and then executing at tomorrow's Open silently breaks the
-    hedge share ratio (shares_b/shares_a stops equaling hedge_ratio) unless
-    A and B happen to have identical overnight gaps -- exactly the case
-    the pre-existing hedge_ratio=1.0/near-equal-price test fixture could
-    never expose.
-    """
+) -> np.ndarray:
+    """Gather only transition prices, using the shared calendar for next-open."""
+    dates = close.index
     if fill_price == "next_open":
-        pos = int(common_idx.get_loc(d))
-        if pos + 1 < len(common_idx):
-            exec_date = common_idx[pos + 1]
-            return (
-                float(price_data[symbol_a]["Open"].loc[exec_date]),
-                float(price_data[symbol_b]["Open"].loc[exec_date]),
+        # The last trigger is invalid. Keep a placeholder close there so the
+        # portfolio engine can issue its normal missing-fill diagnostic.
+        valid = positions + 1 < len(dates)
+        result = close.to_numpy(dtype=float)[positions]
+        if valid.any():
+            if "Open" not in frame:
+                raise ValidationError("next_open pair sizing requires Open prices.")
+            result[valid] = (
+                frame["Open"]
+                .loc[dates.take(positions[valid] + 1)]
+                .to_numpy(dtype=float)
             )
-        # Last bar with no following bar to execute at -- run_portfolio_simulation
-        # raises a clear ValidationError for this case; fall back to Close here
-        # so weight construction doesn't crash before that error surfaces.
-        return float(close_a.loc[d]), float(close_b.loc[d])
+        return result
     if fill_price == "hl2_exploratory":
-        return (
-            float(
-                (
-                    price_data[symbol_a]["High"].loc[d]
-                    + price_data[symbol_a]["Low"].loc[d]
-                )
-                / 2.0
-            ),
-            float(
-                (
-                    price_data[symbol_b]["High"].loc[d]
-                    + price_data[symbol_b]["Low"].loc[d]
-                )
-                / 2.0
-            ),
-        )
-    return float(close_a.loc[d]), float(close_b.loc[d])
+        if "High" not in frame or "Low" not in frame:
+            raise ValidationError(
+                "hl2_exploratory pair sizing requires High and Low prices."
+            )
+        selected = dates.take(positions)
+        high = frame["High"].loc[selected].to_numpy(dtype=float)
+        low = frame["Low"].loc[selected].to_numpy(dtype=float)
+        return (high + low) / 2.0
+    return close.to_numpy(dtype=float)[positions]
 
 
 def _spread_state(z: pd.Series, entry_z: float, exit_z: float) -> pd.Series:
@@ -85,7 +67,7 @@ def _spread_state(z: pd.Series, entry_z: float, exit_z: float) -> pd.Series:
     values = []
     state = 0.0
     for zi in z.to_numpy(dtype=float):
-        if pd.isna(zi):
+        if zi != zi:  # NaN holds the last position.
             values.append(state)
             continue
         if state == 0.0:
@@ -206,11 +188,23 @@ def run_pair_backtest(
     if missing:
         raise ValidationError(f"price_data is missing OHLCV for: {missing}")
 
+    if symbol_a == symbol_b:
+        raise ValidationError("A pair needs two distinct symbols.")
+    for symbol in (symbol_a, symbol_b):
+        frame = price_data[symbol]
+        if frame.index.has_duplicates or frame.columns.has_duplicates:
+            raise ValidationError(
+                f"price_data[{symbol!r}] has duplicate dates or columns."
+            )
+        if "Close" not in frame:
+            raise ValidationError(f"price_data[{symbol!r}] needs Close prices.")
     common_idx = (
         price_data[symbol_a]
         .index.intersection(price_data[symbol_b].index)
         .sort_values()
     )
+    if common_idx.empty:
+        raise ValidationError("Pair legs have no common trading dates.")
     close_a = price_data[symbol_a]["Close"].loc[common_idx]
     close_b = price_data[symbol_b]["Close"].loc[common_idx]
 
@@ -218,9 +212,10 @@ def run_pair_backtest(
     z = spread_zscore(spread, window=zscore_window)
     state = _spread_state(z, entry_z=entry_z, exit_z=exit_z)
 
-    pos_diff = state.diff()
-    pos_diff.iloc[0] = state.iloc[0]
-    transition_dates = pos_diff[pos_diff != 0].index
+    values = state.to_numpy(dtype=float)
+    positions = np.flatnonzero(np.diff(values, prepend=0.0))
+    transition_dates = state.index.take(positions)
+    sides = values[positions]
 
     if len(transition_dates) == 0:
         raise ValidationError(
@@ -237,30 +232,26 @@ def run_pair_backtest(
     # silently size the hedge leg wrong as soon as prices move).
     sign_hedge = 1.0 if hedge_ratio >= 0 else -1.0
     abs_hedge = abs(hedge_ratio)
-    weight_a_vals = []
-    weight_b_vals = []
-    for d in transition_dates:
-        price_a, price_b = _execution_prices_for_weights(
-            d,
-            common_idx,
-            close_a,
-            close_b,
-            price_data,
-            symbol_a,
-            symbol_b,
-            fill_price,
+    price_a = _execution_prices_for_weights(
+        price_data[symbol_a], close_a, positions, fill_price
+    )
+    price_b = _execution_prices_for_weights(
+        price_data[symbol_b], close_b, positions, fill_price
+    )
+    denom = price_a + abs_hedge * price_b
+    with np.errstate(invalid="ignore", divide="ignore"):
+        weight_a_vals = sides * (gross_leverage * price_a / denom)
+        weight_b_vals = -sides * (
+            sign_hedge * gross_leverage * abs_hedge * price_b / denom
         )
-        denom = price_a + abs_hedge * price_b
-        weight_a_d = gross_leverage * price_a / denom
-        weight_b_d = sign_hedge * gross_leverage * abs_hedge * price_b / denom
-        weight_a_vals.append(float(state.loc[d]) * weight_a_d)
-        weight_b_vals.append(-float(state.loc[d]) * weight_b_d)
 
     # A large |hedge_ratio| (or gross_leverage > 1) can put one leg's own
     # weight above run_portfolio_simulation's default max_position_pct=1.0,
     # which would reject an otherwise-valid gross_leverage. Derive the bound
     # from the actual largest realized leg weight instead of hardcoding 1.0.
-    max_leg_weight = max((abs(w) for w in weight_a_vals + weight_b_vals), default=0.0)
+    max_leg_weight = float(
+        max(np.abs(weight_a_vals).max(), np.abs(weight_b_vals).max())
+    )
 
     target_weights = pd.DataFrame(
         {symbol_a: weight_a_vals, symbol_b: weight_b_vals},
@@ -285,9 +276,9 @@ def run_pair_backtest(
         financing=financing,
     )
 
-    n_round_trips = int(sum(1 for d in transition_dates if state.loc[d] == 0.0))
-    entries = [d for d in transition_dates if state.loc[d] != 0.0]
-    entry_spread = float(spread.loc[entries[-1]]) if entries else None
+    entries = positions[sides != 0.0]
+    n_round_trips = len(positions) - len(entries)
+    entry_spread = float(spread.iloc[entries[-1]]) if len(entries) else None
 
     logger.debug(
         "[pair_backtest] %s/%s  hedge_ratio=%.4f  transitions=%d  round_trips=%d  final_equity=%.2f",
