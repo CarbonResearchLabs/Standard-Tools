@@ -43,14 +43,7 @@ def _finite(value: Any, field: str) -> float:
     return out
 
 
-def _sum(values) -> float:
-    try:
-        result = option_book._fsum(values)
-    except (ValueError, OverflowError) as exc:
-        raise ValidationError(
-            "Position values exceed the supported numeric range."
-        ) from exc
-    return _finite(result, "position total")
+_sum = option_book._fsum
 
 
 def _checked_map(values: _Map | None, field: str) -> dict[str, float]:
@@ -100,7 +93,7 @@ def _vector(values, field: str, *, size: int | None = None) -> np.ndarray:
 
 
 class _Book:
-    """One parsed set of aligned arrays for all three calculations."""
+    """One parsed set of aligned arrays for repricing, attribution and hedging."""
 
     def __init__(
         self,
@@ -184,10 +177,6 @@ class _Book:
             market_map(dividend_yields, "dividend_yields"),
         )
         self.qty = np.array([x["quantity"] for x in lines])
-        if not np.all(np.isfinite(self.size) & (self.size != 0)):
-            raise ValidationError(
-                "Signed quantity times multiplier must be finite and nonzero."
-            )
 
     def opening(self, greeks=("price",)):
         return options_batch.black_scholes_greeks_batch(
@@ -292,6 +281,8 @@ def stress_option_book(
         )
     if (axes[0] <= -1).any() or (axes[0] > 10).any():
         raise ValidationError("spot_shocks must be fractional changes in (-1, 10].")
+    if max(book.spots.values()) * (1 + axes[0].max()) > option_book._MAX_PRICE:
+        raise ValidationError("Shocked spots must be positive and at most 1e12.")
     fee = _finite(cost_per_contract, "cost_per_contract")
     bps = _finite(stock_cost_bps, "stock_cost_bps")
     if fee < 0 or not 0 <= bps <= 10_000:
@@ -306,21 +297,26 @@ def stress_option_book(
     )
     stock = _sum(units * book.spots[u] for u, units in book.hedges.items())
     gross = _sum(abs(units) * book.spots[u] for u, units in book.hedges.items())
+    # Expiration and contract fees depend only on the time axis, the last
+    # coordinate of the Cartesian product. Compute them once per horizon.
+    expiries = remaining[: len(axes[2])] == 0
+    expired_counts = expiries.sum(axis=1)
+    close_fees = [
+        fee * _sum(abs(book.qty[~expired])) if fee else 0.0 for expired in expiries
+    ]
     rows = []
     for i, delta in enumerate(shock):
-        expired = remaining[i] == 0
+        horizon = i % len(axes[2])
         option_pnl = _sum((prices[i] - opening) * book.size)
         stock_pnl = _finite(stock * delta, "stock_pnl")
-        close_cost = _sum(
-            [fee * _sum(abs(book.qty[~expired])), gross * (1 + delta) * (bps / 10_000)]
-        )
+        close_cost = _sum([close_fees[horizon], gross * (1 + delta) * (bps / 10_000)])
         pnl = _sum([stock_pnl, option_pnl])
         rows.append(
             dict(
                 spot_shock=float(delta),
                 volatility_shift=float(shift[i]),
                 elapsed_days=float(days[i]),
-                expired_lines=int(expired.sum()),
+                expired_lines=int(expired_counts[horizon]),
                 option_pnl=option_pnl,
                 stock_pnl=stock_pnl,
                 full_pnl=pnl,
@@ -328,7 +324,7 @@ def stress_option_book(
                 net_pnl=_sum([pnl, -close_cost]),
             )
         )
-    if (remaining == 0).any():
+    if expiries.any():
         book.warnings.append(
             "Expiry uses cash intrinsic value. Only live contracts incur closing fees."
         )

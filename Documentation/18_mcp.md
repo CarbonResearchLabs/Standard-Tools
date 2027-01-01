@@ -170,8 +170,8 @@ that most often causes the disconnect.
 
 ## Choosing what to serve
 
-The catalog contains 298 tools. Their input schemas and descriptions
-use 841,722 bytes, about 210,430 tokens at four bytes per token.
+The catalog contains 304 tools. Their input schemas and descriptions
+use 861,170 bytes, about 215,292 tokens at four bytes per token.
 At full detail, MCP tool objects average 3,024 bytes with annotations.
 
 Two flags control the scope.
@@ -189,29 +189,29 @@ runtime              tools    bytes   ~tokens
 modeling                41  252,519    63,129
 backtest                35  105,039    26,259
 research                46   76,386    19,096
+derivatives             27   64,568    16,142
 portfolio               23   58,108    14,527
 allocation              11   57,056    14,264
 feature_lab             11   54,028    13,507
 delta_one               18   46,746    11,686
-derivatives             21   45,120    11,280
 data                    21   37,336     9,334
 microstructure          17   31,693     7,923
 equity                  20   27,953     6,988
 meta                    25   25,966     6,491
 finance                  9   23,772     5,943
-all                    298  841,722   210,430
+all                    304  861,170   215,292
 
-  a client is served ONE runtime: modeling is the most expensive at 252,519 bytes (30% of the total).
+  a client is served ONE runtime: modeling is the most expensive at 252,519 bytes (29% of the total).
 
 category             tools    bytes   ~tokens
 modeling                41  252,519    63,129
+derivatives             27   64,568    16,142
 portfolio_risk          23   58,108    14,527
 allocation              11   57,056    14,264
 feature_lab             11   54,028    13,507
 backtest_execution      12   49,737    12,434
 delta_one               18   46,746    11,686
 backtest_validation     21   46,601    11,650
-derivatives             21   45,120    11,280
 quant_research          30   44,450    11,112
 data                    21   37,336     9,334
 microstructure          17   31,693     7,923
@@ -261,7 +261,7 @@ Serve a runtime, or narrow inside one:
 ```bash
 sqt-mcp --runtime research                    # 46 tools, 44 KiB served
 sqt-mcp --runtime backtest                    # 35 tools, 41 KiB served
-sqt-mcp --runtime derivatives                 # 21 owned tools plus describe_tool, 37 KiB served
+sqt-mcp --runtime derivatives                 # 27 owned tools plus describe_tool, 39 KiB served
 sqt-mcp --runtime microstructure              # 17 tools, 34 KiB served
 sqt-mcp --runtime allocation                  # 11 owned tools plus describe_tool, 29 KiB served
 sqt-mcp --runtime finance                     # 9 tools, 25 KiB served
@@ -269,7 +269,7 @@ sqt-mcp --runtime equity                      # 20 tools, 31 KiB served
 sqt-mcp --runtime research+meta               # research plus discovery/provenance
 sqt-mcp --runtime research --categories screener
 sqt-mcp --runtime all                         # long-running tools remain hidden
-sqt-mcp --runtime all --enable-long-running   # all 298 tools
+sqt-mcp --runtime all --enable-long-running   # all 304 tools
 ```
 
 `+` joins runtimes because that is how `combine()` names a joined runtime in
@@ -287,7 +287,7 @@ as a broken install rather than as two flags disagreeing.
 one is sent at connect.
 
 ```bash
-sqt-mcp --runtime backtest --tool-detail full     # 106 KiB, every schema
+sqt-mcp --runtime backtest --tool-detail full     # 105 KiB, every schema
 sqt-mcp --runtime backtest                       # 41 KiB, 16 tools thinned (the default)
 sqt-mcp --runtime backtest --tool-detail thin    # 18 KiB, all thinned
 ```
@@ -296,11 +296,11 @@ A **thinned** tool is still listed and still callable. What it loses is its
 argument schema: the listing carries the name, the first sentence of the
 description, and an instruction to call `describe_tool` for the rest. Every
 tool's first sentence is written to stand alone in 180 characters or fewer,
-and a test holds all 298 to it. The cut used to fall at the first ". " or
+and a test holds all 304 to it. The cut used to fall at the first ". " or
 the 180th character: the first split "vs." and the second stopped 43 longer
 first sentences mid-clause, 46 tools in all — `run_portfolio_optimization`
 and `estimate_trade_cost` among them, both thinned by `auto` in
-`portfolio`. Measured across the whole surface, that is 516 bytes a tool against 3,024 at full detail.
+`portfolio`. Measured across the whole surface, that is 516 bytes a tool against 3,032 at full detail.
 
 The table sums the compact JSON bytes of each listed MCP tool using protocol field
 names and omitting null fields. The counts include long-running
@@ -316,7 +316,7 @@ tools and the extra `describe_tool` entry when needed.
 | `allocation` | 58 KiB | 29 KiB | 2 | 7 KiB |
 | `feature_lab` | 55 KiB | 29 KiB | 1 | 6 KiB |
 | `delta_one` | 49 KiB | 35 KiB | 4 | 10 KiB |
-| `derivatives` | 48 KiB | 37 KiB | 4 | 11 KiB |
+| `derivatives` | 68 KiB | 39 KiB | 9 | 14 KiB |
 | `data` | 41 KiB | 37 KiB | 1 | 12 KiB |
 | `microstructure` | 34 KiB | 34 KiB | 0 | 10 KiB |
 | `equity` | 31 KiB | 31 KiB | 0 | 11 KiB |
@@ -478,7 +478,7 @@ the record of its own decisions is not audited by it.
 
 ### Why `--output-schemas` is off
 
-Every one of the 298 tools has a typed Pydantic return, so the server can
+Every one of the 304 tools has a typed Pydantic return, so the server can
 declare an output schema for all of them — and does return
 `structuredContent` on every call regardless. Declaring the schemas as well
 roughly doubles the surface. That was assumed to be free before it was
@@ -631,7 +631,7 @@ establish. Set `SQT_AUDIT_ENABLED=0` to turn record writing off.
 
 ## Safety
 
-Every one of the 298 tools declares `readOnlyHint: true` and
+Every one of the 304 tools declares `readOnlyHint: true` and
 `destructiveHint: false`, and a test asserts it. This library does not place
 orders, hold positions, or mutate anything outside its own artifact store.
 
@@ -655,7 +655,7 @@ rate limit whether or not anything is mutated. See
 ## Architecture notes
 
 **Thirteen runtimes, one server.** Seventeen of the nineteen categories come
-from the 246-tool analysis surface, spread across eleven runtimes; the other two
+from the 252-tool analysis surface, spread across eleven runtimes; the other two
 are the separate 41-tool `modeling` and 11-tool `feature_lab` runtimes. They
 stay apart inside — `dispatch_for(entry)` returns that tool's own RUNTIME's
 dispatcher (`modeling_dispatch` for modeling, the Runtime's `dispatch` for

@@ -89,11 +89,11 @@ UNITS = {
 
 def _number(value: Any, field: str) -> float:
     try:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError
         number = float(value)
-    except (TypeError, ValueError):
-        raise ValidationError(
-            f"{_WHO}: {field} must be a number, got {value!r:.80}."
-        ) from None
+    except (TypeError, ValueError, OverflowError):
+        raise ValidationError(f"{_WHO}: {field} must be a finite number.") from None
     if not math.isfinite(number):
         raise ValidationError(f"{_WHO}: {field} must be finite, got {value!r}.")
     return number
@@ -157,6 +157,8 @@ def _option_lines(
                 "is a map of underlying, option_type, strike, volatility, "
                 "quantity, multiplier and time_to_expiry or expiry."
             )
+        if line.get("exercise_style", "european") != "european":
+            raise ValidationError(f"{_WHO}: options[{i}] must be a European option.")
         underlying = line.get("underlying")
         if not isinstance(underlying, str) or not underlying:
             raise ValidationError(
@@ -235,6 +237,11 @@ def _leg_arrays(
     yields: Mapping[str, float],
 ) -> tuple[np.ndarray, ...]:
     """Aligned batch-pricer arguments in kernel order, then signed exposure units."""
+    size = np.array([x["quantity"] * x["multiplier"] for x in lines], dtype=float)
+    if not np.all(np.isfinite(size) & (size != 0)):
+        raise ValidationError(
+            "Signed quantity times multiplier must be finite and nonzero."
+        )
     return (
         np.array([spots[x["underlying"]] for x in lines], dtype=float),
         np.array([x["strike"] for x in lines], dtype=float),
@@ -243,8 +250,29 @@ def _leg_arrays(
         np.array([rates.get(x["underlying"], 0.0) for x in lines], dtype=float),
         np.array([yields.get(x["underlying"], 0.0) for x in lines], dtype=float),
         np.array([x["option_type"] == "call" for x in lines], dtype=bool),
-        np.array([x["quantity"] * x["multiplier"] for x in lines], dtype=float),
+        size,
     )
+
+
+def _position_columns(
+    g: Mapping[str, np.ndarray], spot: np.ndarray, size: np.ndarray
+) -> dict[str, np.ndarray]:
+    """Signed line exposures shared by the book and hedge planner."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        out = {
+            "delta_units": g["delta"] * size,
+            "dollar_delta": g["delta"] * spot * size,
+            "dollar_gamma": g["gamma"] * spot * spot / 100.0 * size,
+            "dollar_vega": g["vega"] * size,
+            "dollar_theta": g["theta"] * size,
+            "dollar_rho": g["rho"] * size,
+            "market_value": g["price"] * size,
+        }
+    if any(not np.isfinite(values).all() for values in out.values()):
+        raise ValidationError(
+            "Position exposure is not finite. Check quantity, multiplier and units."
+        )
+    return out
 
 
 def _shocks(spot_shocks: Optional[Sequence[float]]) -> List[float]:
@@ -284,7 +312,19 @@ def _batch(fn_args: Dict[str, np.ndarray], greeks: Sequence[str]) -> Dict[str, A
 
 
 def _fsum(values: Any) -> float:
-    return math.fsum(float(v) for v in values)
+    # ndarray.tolist converts doubles in C. Iterating the array boxes every
+    # scalar as a numpy.float64 first, especially costly for scenario grids.
+    try:
+        total = math.fsum(values.tolist() if isinstance(values, np.ndarray) else values)
+    except (OverflowError, ValueError) as exc:
+        raise ValidationError(
+            "Position totals exceed the supported numeric range."
+        ) from exc
+    if not math.isfinite(total):
+        raise ValidationError(
+            "Position totals must be finite. Check positions and multipliers."
+        )
+    return total
 
 
 def aggregate_option_book(
@@ -415,6 +455,7 @@ def aggregate_option_book(
             ),
             ("price", "delta", "gamma", "vega", "theta", "rho"),
         )
+        exposures = _position_columns(g, S, size)
         shocked = S[:, None] * (1.0 + shock_array[None, :])
         revalued = _batch(
             dict(
@@ -443,13 +484,7 @@ def aggregate_option_book(
             "vega": g["vega"],
             "theta": g["theta"],
             "rho": g["rho"],
-            "delta_units": g["delta"] * size,
-            "dollar_delta": g["delta"] * S * size,
-            "dollar_gamma": g["gamma"] * S * S / 100.0 * size,
-            "dollar_vega": g["vega"] * size,
-            "dollar_theta": g["theta"] * size,
-            "dollar_rho": g["rho"] * size,
-            "market_value": g["price"] * size,
+            **exposures,
         }
         names = list(columns)
         for x, values in zip(
@@ -483,13 +518,13 @@ def aggregate_option_book(
         stock = stock_pnl.tolist()
         full = np.array(
             [
-                math.fsum(column + [stock[j]])
+                _fsum(column + [stock[j]])
                 for j, column in enumerate(full_by_line[idx].T.tolist())
             ]
         )
         approx = np.array(
             [
-                math.fsum(column + [stock[j]])
+                _fsum(column + [stock[j]])
                 for j, column in enumerate(approx_by_line[idx].T.tolist())
             ]
         )

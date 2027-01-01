@@ -384,6 +384,16 @@ from .runtimes.derivatives.chain_tools import (
     BuildOptionChainInput,
     BuildOptionChainResult,
 )
+from .runtimes.derivatives.exercise_tools import (
+    AmericanImpliedVolatilityInput,
+    AmericanImpliedVolatilityResult,
+    AnalyzeAmericanExerciseInput,
+    AnalyzeAmericanExerciseResult,
+)
+from .runtimes.derivatives.hedge_tools import (
+    PlanOptionHedgeInput,
+    PlanOptionHedgeResult,
+)
 from .runtimes.derivatives.models import (
     DeltaHedgeInput,
     ExpectedMoveInput,
@@ -396,6 +406,14 @@ from .runtimes.derivatives.models import (
     VolatilityConeInput,
     VolatilitySmileInput,
     VolTermStructureInput,
+)
+from .runtimes.derivatives.path_tools import (
+    PricePathDependentOptionInput,
+    PricePathDependentOptionResult,
+)
+from .runtimes.derivatives.rates_tools import (
+    PriceInterestRateSwapInput,
+    PriceInterestRateSwapResult,
 )
 from .runtimes.derivatives.results import (
     DeltaHedgeResult,
@@ -413,6 +431,8 @@ from .runtimes.derivatives.results import (
 from .runtimes.derivatives.strip_tools import (
     AnalyzeImpliedDistributionInput,
     AnalyzeImpliedDistributionResult,
+    AnalyzeOptionFinancingInput,
+    AnalyzeOptionFinancingResult,
     EstimateImpliedVarianceInput,
     EstimateImpliedVarianceResult,
     ScreenOptionContractsInput,
@@ -647,6 +667,8 @@ from .tools import (
     TOOL_CATEGORY,
     aggregate_option_book,
     allocate_across_sleeves,
+    american_implied_volatility,
+    analyze_american_exercise,
     analyze_basis_history,
     analyze_book_carry,
     analyze_cash_flows,
@@ -663,6 +685,7 @@ from .tools import (
     analyze_index_rebalance,
     analyze_margin_runway,
     analyze_market_breadth,
+    analyze_option_financing,
     analyze_option_strategy,
     analyze_option_surface,
     analyze_parameter_decay,
@@ -828,10 +851,13 @@ from .tools import (
     optimize_rebalance,
     optimize_replication_basket,
     optimize_risk_parity,
+    plan_option_hedge,
     plan_rebalance,
     preflight_vendor_request,
     prepare_vendor_extract,
     price_fx_forward_hedge,
+    price_interest_rate_swap,
+    price_path_dependent_option,
     price_total_return_swap,
     rank_relative_strength,
     read_reference,
@@ -904,6 +930,18 @@ __all__ = [
     "StressOptionBookResult",
     "EstimateImpliedVarianceInput",
     "EstimateImpliedVarianceResult",
+    "AmericanImpliedVolatilityInput",
+    "AmericanImpliedVolatilityResult",
+    "AnalyzeAmericanExerciseInput",
+    "AnalyzeAmericanExerciseResult",
+    "PlanOptionHedgeInput",
+    "PlanOptionHedgeResult",
+    "AnalyzeOptionFinancingInput",
+    "AnalyzeOptionFinancingResult",
+    "PricePathDependentOptionInput",
+    "PricePathDependentOptionResult",
+    "PriceInterestRateSwapInput",
+    "PriceInterestRateSwapResult",
     "AnalyzeImpliedDistributionInput",
     "AnalyzeImpliedDistributionResult",
     "ScreenOptionContractsInput",
@@ -1163,6 +1201,12 @@ __all__ = [
     "find_gamma_crossings",
     "stress_option_book",
     "estimate_implied_variance",
+    "american_implied_volatility",
+    "analyze_american_exercise",
+    "plan_option_hedge",
+    "analyze_option_financing",
+    "price_path_dependent_option",
+    "price_interest_rate_swap",
     "analyze_implied_distribution",
     "screen_option_contracts",
     "analyze_option_surface",

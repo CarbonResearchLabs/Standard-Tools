@@ -14,6 +14,7 @@
  */
 
 #include "sqt/options.hpp"
+#include "sqt/option_paths.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -670,7 +671,27 @@ static void test_the_lattice_converges_and_prices_early_exercise() {
     CHECK(amer_put > euro_put + 0.1);
 }
 
+static void test_antithetic_fixings() {
+    // The paths in spot units are [2, 1/2] and [1/2, 2].
+    const double z[] = {1., -2.}, drift[] = {0., 0.};
+    const double scale[] = {std::log(2.), std::log(2.)};
+    double result[6]{};
+    sqt::option_path_pairs(z, drift, scale, 1, 2, true, result);
+    CHECK_NEAR(result[0], 0.5, 1e-14);
+    CHECK_NEAR(result[3], 2., 1e-14);
+    for (int i : {0, 3}) {
+        CHECK_NEAR(result[i + 1], 1.25, 1e-14);
+        CHECK_NEAR(result[i + 2], 1.0, 1e-14);
+    }
+    sqt::option_path_pairs(z, drift, scale, 1, 1, false, result);
+    CHECK_NEAR(result[1], 1., 1e-14);
+    CHECK_NEAR(result[2], 2., 1e-14);
+    CHECK_NEAR(result[4], 0.5, 1e-14);
+    CHECK_NEAR(result[5], 1., 1e-14);
+}
+
 int main() {
+    test_antithetic_fixings();
     test_hull_textbook_prices();
     test_greeks_match_the_library_units();
     test_greeks_are_the_derivatives_of_the_price();

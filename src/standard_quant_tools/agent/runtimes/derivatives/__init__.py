@@ -1,4 +1,4 @@
-"""Price, compare and stress option contracts, books and chain snapshots.
+"""Price path-dependent contracts, options, books and interest rate swaps.
 
 A shared declaration builds the runtime listing and dispatch table.
 """
@@ -20,6 +20,15 @@ from .chain_tools import (
     BuildOptionChainInput,
     build_option_chain,
 )
+from .exercise_tools import (
+    EXERCISE_TOOL_DEFS,
+    american_implied_volatility,
+    analyze_american_exercise,
+)
+from .hedge_tools import (
+    HEDGE_TOOL_DEFS,
+    plan_option_hedge,
+)
 from .models import (
     DeltaHedgeInput,
     ExpectedMoveInput,
@@ -33,9 +42,18 @@ from .models import (
     VolatilitySmileInput,
     VolTermStructureInput,
 )
+from .path_tools import (
+    PATH_TOOL_DEFS,
+    price_path_dependent_option,
+)
+from .rates_tools import (
+    RATES_TOOL_DEFS,
+    price_interest_rate_swap,
+)
 from .strip_tools import (
     STRIP_TOOL_DEFS,
     analyze_implied_distribution,
+    analyze_option_financing,
     estimate_implied_variance,
     screen_option_contracts,
 )
@@ -66,8 +84,9 @@ TOOL_DEFS, TOOL_DISPATCH = tool_registry(
     [
         (
             get_option_pricing,
-            "Price a European option and return its first-order greeks, under "
-            "Black-Scholes, Black-76, Bachelier or a binomial tree. `volatility` "
+            "Price an option and return Greeks under Black-Scholes, Black-76, "
+            "Bachelier or a binomial tree. Only the tree supports American "
+            "exercise. `volatility` "
             "means different things to different models and no type system "
             "catches it: the lognormal models take a RELATIVE vol (a fraction of "
             "the underlying per year), Bachelier takes an ABSOLUTE one in the "
@@ -235,6 +254,10 @@ TOOL_DEFS, TOOL_DISPATCH = tool_registry(
             ANALYZE_OPTION_SURFACE_DESCRIPTION,
             OptionSurfaceInput,
         ),
+        *EXERCISE_TOOL_DEFS,
+        *HEDGE_TOOL_DEFS,
+        *PATH_TOOL_DEFS,
+        *RATES_TOOL_DEFS,
         *STRIP_TOOL_DEFS,
         *BOOK_TOOL_DEFS,
     ]
@@ -248,6 +271,12 @@ __all__ = [
     "TOOL_DEFS",
     "TOOL_DISPATCH",
     "aggregate_option_book",
+    "american_implied_volatility",
+    "analyze_american_exercise",
+    "plan_option_hedge",
+    "analyze_option_financing",
+    "price_path_dependent_option",
+    "price_interest_rate_swap",
     "analyze_implied_distribution",
     "analyze_option_strategy",
     "analyze_option_surface",

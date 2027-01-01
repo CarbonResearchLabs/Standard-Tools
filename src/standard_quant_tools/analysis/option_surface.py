@@ -89,6 +89,9 @@ def _usable_snapshot(
             stamp = _clock(data[field])
             if (stamp > as_of).any():
                 raise ValidationError(f"{field} is later than as_of.")
+            if field == "quote_time":
+                # Keep the validated UTC instants for downstream age checks.
+                data[field] = stamp
             if field == "available_time":
                 published = stamp
             elif (

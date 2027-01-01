@@ -150,8 +150,8 @@ compared with 6:54 for the compiled run. The suite has grown since then.
 ### December 2026 verification
 
 On Windows with Python 3.12 and the native extension, pytest collected
-**22,231 tests**. The standard selection includes 20,210 tests and excludes
-2,021 cases marked integration, slow or benchmark.
+**22,568 tests**. The standard selection includes 20,503 tests and excludes
+2,065 cases marked integration, slow or benchmark.
 
 The focused compatibility selection passed 457 tests and skipped 68 with
 `SQT_DISABLE_NATIVE=1` on pandas 3.1.2. All 525 passed with the extension
@@ -259,7 +259,7 @@ models, predictions with outcomes and two decision records. `published_baseline`
 each synthesized input by field name. A synthesized input used to refuse at
 the baseline for about two tools in five — no reference, dataset or model
 existed — so every mutation of them re-tested the argument lookup.
-Of the 298 tools, 288 return a result on local fixtures, including survival
+Of the 304 tools, 294 return a result on local fixtures, including survival
 prediction, interval evaluation and model monitoring.
 The ten entries in `EXPECTED_BASELINE_REFUSAL` cover vendor data and remote
 stores. An exemption fails if the tool starts returning a result.
@@ -296,7 +296,7 @@ fixtures, with the unchanged baselines as the null case.
 **Inputs are synthesized from the schema**, not hand-written. A hand-written
 fixture list covers the tools that existed when it was written — which makes
 the newest tools, where the bugs are, precisely the ones never fuzzed. All
-298 tools get a valid baseline and ten mutation families per numeric
+304 tools get a valid baseline and ten mutation families per numeric
 argument: empty, single-element, all-identical, all-zero, NaN, infinity,
 1e300, 1e-300, negated, truncated.
 
@@ -311,7 +311,7 @@ six modeling tools. The floor guard that was supposed to notice asked for
 tools of headroom for the gap to grow in.
 
 `EXPECTED_UNSYNTHESIZABLE` declares every absence with its reason, and is at
-present EMPTY -- every one of the 298 tools is synthesizable, so every
+present EMPTY -- every one of the 304 tools is synthesizable, so every
 one is fuzzed. Two guards hold it that way: an undeclared gap fails, and a declared gap
 that has since been fixed also fails, so the list cannot become a place
 exemptions accumulate. The floor is expressed against the live surface

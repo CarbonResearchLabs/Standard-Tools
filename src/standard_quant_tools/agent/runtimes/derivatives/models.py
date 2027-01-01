@@ -9,13 +9,9 @@ expensive -- `volatility` means a RELATIVE vol to Black-Scholes and an
 ABSOLUTE one to Bachelier, and a dropped `model` field would price the wrong
 one without a word.
 
-INPUTS ARE INLINE, not fetched. Nothing here takes a ticker: an option chain
-is passed as parallel lists of strikes and implied vols, a term structure as
-a mapping of expiry to vol. That is deliberate. The library has no options
-data provider, and a tool that pretended to have one would fetch equity
-prices and compute a "chain" that does not exist. Passing the quotes in
-means the caller can also feed the same tool a hypothetical surface, which
-is most of what these are used for.
+These single-contract and scenario inputs are supplied inline. The
+chain tools also accept published snapshots with explicit observation
+and publication times.
 """
 
 from __future__ import annotations
@@ -26,6 +22,29 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from standard_quant_tools.agent.models import Seed
+from standard_quant_tools.analysis.options import MAX_RATE
+
+
+class _OptionTerms(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    spot: float = Field(gt=0, le=1e12, description="Current underlying price per unit.")
+    strike: float = Field(gt=0, le=1e12, description="Exercise price per unit.")
+    time_to_expiry: float = Field(
+        gt=0, le=100, description="Time left to expiry in years. Must be positive."
+    )
+    risk_free_rate: float = Field(
+        ge=-MAX_RATE,
+        le=MAX_RATE,
+        description="Annual continuously compounded decimal rate. Use 0.05 for 5%.",
+    )
+    option_type: Literal["call", "put"] = "call"
+    dividend_yield: float = Field(
+        0.0,
+        ge=-MAX_RATE,
+        le=MAX_RATE,
+        description="Continuous annual decimal yield. Discrete cash dividends are unsupported.",
+    )
 
 
 class OptionGreeksInput(BaseModel):

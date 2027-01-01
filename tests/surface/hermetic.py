@@ -1442,6 +1442,40 @@ def _hand_written(
             "dividend_yield": 0.01,
             "borrow_rate": 0.0,
         }
+    if tool in {
+        "american_implied_volatility",
+        "analyze_american_exercise",
+        "price_path_dependent_option",
+    }:
+        return {
+            "spot": 100.0,
+            "strike": 105.0,
+            "option_type": "put",
+            "time_to_expiry": 0.5,
+            "risk_free_rate": 0.05,
+            "dividend_yield": 0.0,
+            "volatility": 0.2,
+            "option_price": 8.0,
+            "steps": 100,
+            "payoff": "asian_arithmetic",
+            "pairs": 500,
+            "observations": 12,
+            "barrier": _DELETE,
+        }
+    if tool == "price_interest_rate_swap":
+        period = {"start_date": "2027-01-01", "end_date": "2028-01-01"}
+        return {
+            "valuation_date": "2026-12-31",
+            "notional": 1e6,
+            "fixed_rate": 0.04,
+            "direction": "pay_fixed",
+            "fixed_day_count": "30/360",
+            "floating_day_count": "ACT/360",
+            "fixed_periods": [period],
+            "floating_periods": [period],
+            "discount_curve": {"2028-01-01": 0.045},
+            "projection_curve": _DELETE,
+        }
     if tool == "build_option_chain":
         return {
             **fx.get("chain_inputs", {}),
@@ -1452,17 +1486,34 @@ def _hand_written(
         }
     if tool in {
         "screen_option_contracts",
+        "analyze_option_financing",
         "analyze_implied_distribution",
         "estimate_implied_variance",
     }:
         return {
             "chain_ref": refs.get("option_chain"),
             "expiry_days": 20,
+            "forward_quote": _DELETE,
             "tenor_days": 30,
         }
-    if tool in {"stress_option_book", "find_gamma_crossings", "attribute_option_pnl"}:
+    if tool in {
+        "stress_option_book",
+        "find_gamma_crossings",
+        "attribute_option_pnl",
+        "plan_option_hedge",
+    }:
         return {
             "spots": {"ABC": 100.0},
+            "hedges": [
+                {
+                    "name": "shares",
+                    "underlying": "ABC",
+                    "max_buy_lots": 100,
+                    "max_sell_lots": 100,
+                }
+            ],
+            "weights": {"delta_units": 1.0},
+            "targets": _DELETE,
             "options": [
                 {
                     "underlying": "ABC",

@@ -22,20 +22,17 @@ THE MODELS, AND WHEN EACH IS THE RIGHT ONE:
   AMERICAN option. Early exercise has no closed form, so a caller who needs
   it needs a lattice.
 
-WHAT IS DELIBERATELY NOT HERE. Local vol, SVI, SABR and Heston are in the
-plan and are not implemented. Each of them is CALIBRATED to a surface rather
-than evaluated from parameters, so they need an option chain -- and no
-provider in this library serves one. Adding them now would mean shipping a
-calibration routine with nothing to calibrate against, which is the same
-empty box the point-in-time module already warns about. The `model` field is
-the extension point; they are entries it does not have yet.
+The exercise module reuses the binomial engine for American implied
+volatility, continuation values and grid checks. Chain and surface analytics
+live in option_chain and option_surface.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Dict, Optional
+from numbers import Integral
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -44,6 +41,7 @@ from standard_quant_tools._special import (
     norm_pdf,
 )
 from standard_quant_tools.analysis.options import (
+    MAX_EXPONENT,
     _require_finite_price,
     _validate_rates,
 )
@@ -107,6 +105,10 @@ def _validate(spot, strike, time_to_expiry, volatility, option_type, model):
         )
     if volatility <= 0:
         raise ValidationError("volatility must be positive")
+    if volatility * math.sqrt(time_to_expiry) == 0:
+        raise ValidationError(
+            "volatility times the square root of time_to_expiry underflows to zero"
+        )
     if model != "bachelier" and strike <= 0:
         # Bachelier is exempt for the same reason it is exempt on spot: a
         # negative strike is not a typo under a normal model. WTI options
@@ -137,7 +139,7 @@ def price_option(
     dividend_yield: float = 0.0,
     american: bool = False,
     steps: int = DEFAULT_BINOMIAL_STEPS,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     One option price, and the greeks that come with it.
 
@@ -248,6 +250,11 @@ def price_option(
             forward=(model == "black_76"),
         )
     _require_finite_price(result["price"], f"price_option(model={model!r})")
+    for field in ("delta", "gamma", "vega", "theta", "rho", "d1", "d2"):
+        if result[field] is not None and not math.isfinite(result[field]):
+            raise ValidationError(
+                f"price_option(model={model!r}): {field} exceeds floating-point range"
+            )
     return result
 
 
@@ -278,7 +285,7 @@ def _rho(price, strike, t, discount, signed_nd2, forward: bool) -> float:
 
 def _black_scholes(
     spot, strike, t, vol, rate, option_type, dividend_yield, forward=False
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     discount = math.exp(-rate * t)
     # For Black-76 the "spot" IS the forward, so it is not grown by carry --
     # it is discounted. Getting this backwards double-counts the carry, and
@@ -288,7 +295,12 @@ def _black_scholes(
     growth = 1.0 if forward else math.exp(-dividend_yield * t)
 
     sqrt_t = math.sqrt(t)
-    d1 = (math.log(spot / strike) + (drift + 0.5 * vol * vol) * t) / (vol * sqrt_t)
+    # The ratio can underflow or overflow even when its log is representable.
+    ratio = spot / strike
+    log_ratio = (
+        math.log(ratio) if 0 < ratio < math.inf else math.log(spot) - math.log(strike)
+    )
+    d1 = (log_ratio + (drift + 0.5 * vol * vol) * t) / (vol * sqrt_t)
     d2 = d1 - vol * sqrt_t
 
     # The time-decay term every closed form shares: the discounted density
@@ -327,9 +339,12 @@ def _black_scholes(
             - dividend_yield * spot * growth * _norm_cdf(-d1)
         )
 
-    gamma = (
-        (growth if not forward else discount) * _norm_pdf(d1) / (spot * vol * sqrt_t)
-    )
+    gamma_scale = spot * vol * sqrt_t
+    if gamma_scale == 0:
+        raise ValidationError(
+            "spot times volatility times sqrt(time_to_expiry) underflows"
+        )
+    gamma = (growth if not forward else discount) * _norm_pdf(d1) / gamma_scale
     vega = spot * (growth if not forward else discount) * _norm_pdf(d1) * sqrt_t
     return {
         "price": float(price),
@@ -348,7 +363,7 @@ def _black_scholes(
     }
 
 
-def _bachelier(spot, strike, t, vol, rate, option_type) -> Dict[str, Any]:
+def _bachelier(spot, strike, t, vol, rate, option_type) -> dict[str, Any]:
     """
     Normal (arithmetic) model. The underlying may be negative.
 
@@ -388,9 +403,21 @@ def _bachelier(spot, strike, t, vol, rate, option_type) -> Dict[str, Any]:
     }
 
 
-def _binomial(
+class _LatticeQuote(NamedTuple):
+    price: float
+    continuation: float
+    delta: float
+    gamma: float
+
+
+def _max_lattice_volatility(spot: float, t: float, steps: int) -> float:
+    """Keep S * up ** steps representable on both induction paths."""
+    return (MAX_EXPONENT - max(0.0, math.log(spot))) / (math.sqrt(t) * math.sqrt(steps))
+
+
+def _lattice_quote(
     spot, strike, t, vol, rate, option_type, dividend_yield, american, steps
-) -> Dict[str, Any]:
+) -> _LatticeQuote:
     """
     Cox-Ross-Rubinstein lattice. The only model here that prices early
     exercise.
@@ -415,8 +442,14 @@ def _binomial(
     time on subnormal node values (2.6% of nodes fall below 2.2e-308 far
     out of the money) and the gain is 1.5x.
     """
-    if steps < 10:
-        raise ValidationError("binomial: steps must be at least 10")
+    if not isinstance(steps, Integral) or steps < 10:
+        raise ValidationError("binomial: steps must be at least 10 and an integer")
+    steps = int(steps)
+    if vol > _max_lattice_volatility(spot, t, steps):
+        raise ValidationError(
+            "binomial: volatility, time_to_expiry and steps would overflow "
+            "the highest spot node. Check units or reduce the step count."
+        )
     dt = t / steps
     up = math.exp(vol * math.sqrt(dt))
     down = 1.0 / up
@@ -437,10 +470,17 @@ def _binomial(
     up_powers = np.power(up, exponents)
     down_powers = np.power(down, exponents)
 
-    def _node_prices(level: int) -> np.ndarray:
-        return spot * up_powers[level::-1] * down_powers[: level + 1]
+    # The extension precomputes S * u^i internally. Do the same on the
+    # fallback, where American exercise needs node prices at every step.
+    native = HAS_CPP
+    spot_up = None if native else spot * up_powers[::-1]
 
-    if HAS_CPP:
+    def _node_prices(level: int) -> np.ndarray:
+        if spot_up is None:
+            return spot * up_powers[level::-1] * down_powers[: level + 1]
+        return spot_up[steps - level :] * down_powers[: level + 1]
+
+    if native:
         levels = _cpp_core.binomial_lattice(
             up_powers,
             down_powers,
@@ -458,15 +498,31 @@ def _binomial(
         price, (p1, v1), (p2, v2) = _binomial_levels(
             _node_prices, steps, strike, sign, probability, discount, american
         )
+    if not (p1[0] > p1[1] and p2[0] > p2[1] > p2[2]):
+        raise ValidationError("binomial: adjacent spot nodes are indistinguishable")
     delta = (v1[0] - v1[1]) / (p1[0] - p1[1])
     upper = (v2[0] - v2[1]) / (p2[0] - p2[1])
     lower = (v2[1] - v2[2]) / (p2[1] - p2[2])
     gamma = (upper - lower) / ((p2[0] - p2[2]) / 2.0)
+    # Values at level one include all later exercise opportunities. Their
+    # discounted expectation is the root value before today's exercise test.
+    continuation = discount * (probability * v1[0] + (1.0 - probability) * v1[1])
+    quote = _LatticeQuote(float(price), float(continuation), float(delta), float(gamma))
+    if not all(map(math.isfinite, quote)):
+        raise ValidationError("binomial: non-finite lattice price or sensitivity")
+    return quote
 
+
+def _binomial(
+    spot, strike, t, vol, rate, option_type, dividend_yield, american, steps
+) -> dict[str, Any]:
+    quote = _lattice_quote(
+        spot, strike, t, vol, rate, option_type, dividend_yield, american, steps
+    )
     return {
-        "price": float(price),
-        "delta": float(delta),
-        "gamma": float(gamma),
+        "price": quote.price,
+        "delta": quote.delta,
+        "gamma": quote.gamma,
         "vega": None,
         "theta": None,
         "rho": None,
@@ -476,10 +532,12 @@ def _binomial(
         "american": bool(american),
         "steps": int(steps),
         "notes": [
-            "vega, theta and rho are not returned: the lattice has no closed "
-            "form for them, and a bumped reprice would be a different number "
-            "from the analytic ones the other models report. Price with "
-            "black_scholes for a European vega and theta."
+            (
+                "vega, theta and rho are not returned: the lattice has no closed "
+                "form for them, and a bumped reprice would be a different number "
+                "from the analytic ones the other models report. Price with "
+                "black_scholes for a European vega and theta."
+            )
         ],
     }
 
@@ -493,7 +551,7 @@ def _binomial_levels(node_prices, steps, strike, sign, probability, discount, am
     """
     values = np.maximum(sign * (node_prices(steps) - strike), 0.0)
 
-    node_cache: Dict[int, Any] = {}
+    node_cache: dict[int, Any] = {}
     for step in range(steps - 1, -1, -1):
         values = discount * (
             probability * values[:-1] + (1.0 - probability) * values[1:]

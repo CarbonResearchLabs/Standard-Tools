@@ -31,6 +31,8 @@ set(SQT_SOURCES
     src/price_factors.cpp
     src/equity_liquidity.cpp
     src/option_surface.cpp
+    src/option_paths.cpp
+    bindings/option_paths_bindings.cpp
     bindings/option_surface_bindings.cpp
     src/build_info.cpp
     bindings/bindings.cpp

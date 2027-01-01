@@ -14,6 +14,32 @@ The [benchmark guide](../tests/bench/README.md)
 lists the runnable harnesses and the [changelog](../CHANGELOG.md) records
 the implementation changes.
 
+## Derivatives pricing and book stress
+
+Measured on Windows with CPython 3.12 and the Release extension.
+The path tests alternated Python and C++ with the same NumPy draws.
+The table reports median wall time after one warm-up and seven timed
+runs per backend. Both paths include random draws, price, delta and
+sampling error.
+
+| Workload | NumPy | Native | Speedup |
+|---|---:|---:|---:|
+| Arithmetic Asian with geometric control | 42.12 ms | 20.92 ms | 2.01× |
+| Upper knock-out | 29.75 ms | 14.66 ms | 2.03× |
+
+Both calls used 16,384 antithetic pairs, 90 equally spaced observations,
+a call at spot 49,457.5 and strike 49,500, maturity 30/365, volatility
+0.55, rate and yield 0.04, and seed 20. The upper barrier was 55,000.
+The two paths agreed at relative and absolute tolerances of `1e-10`.
+For this Asian example the control reduced the estimated standard error
+from 12.06 to 0.42 price units.
+
+In a separate book stress comparison, 2,000 positions across 256 scenarios
+took 71.34 ms at the warm median, down from 126.04 ms at `c9d82e9`.
+The stress calculation now reuses expiration counts and closing fees
+for each horizon and converts arrays in bulk for accurate summation.
+Wall time fell 43% with identical scenario results on this workload.
+
 ## December 31 market data replay
 
 Median elapsed time in milliseconds for five warm runs on Windows with
@@ -139,7 +165,7 @@ The pass above timed a few workflows end to end. This one profiled every
 runtime the same way and removed work that one call repeated: a covariance
 re-estimated for each candidate rule on the same window, a quoted spread
 computed three times in one summary, a column list rebuilt once per asset,
-output schemas built for all 298 tools to describe one. Most of the changes
+output schemas built for the entire catalog to describe one. Most of the changes
 are in Python. One is native: Engle–Granger lag selection now runs four
 pairs at a time, one per AVX2 lane, each lane in the scalar order.
 

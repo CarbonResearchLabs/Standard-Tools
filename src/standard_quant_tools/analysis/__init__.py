@@ -9,6 +9,8 @@ from .cointegration import half_life as half_life
 from .cointegration import spread_zscore as spread_zscore
 from .correlation import diversification_ratio as diversification_ratio
 from .correlation import pairwise_correlation_summary as pairwise_correlation_summary
+from .exercise import american_implied_volatility as american_implied_volatility
+from .exercise import analyze_american_exercise as analyze_american_exercise
 from .factor_model import estimate_factor_model as estimate_factor_model
 from .factor_screen import screen_factor_candidates as screen_factor_candidates
 from .garch import garch_volatility_forecast as garch_volatility_forecast
@@ -18,6 +20,9 @@ from .multi_factor import multi_factor_regression as multi_factor_regression
 from .multi_factor import rolling_factor_loadings as rolling_factor_loadings
 from .option_book import aggregate_option_book as aggregate_option_book
 from .option_chain import build_option_chain as build_option_chain
+from .option_financing import analyze_option_financing as analyze_option_financing
+from .option_hedging import plan_option_hedge as plan_option_hedge
+from .option_paths import price_path_dependent_option as price_path_dependent_option
 from .option_strip import analyze_implied_distribution as analyze_implied_distribution
 from .option_strip import estimate_implied_variance as estimate_implied_variance
 from .option_strip import screen_option_contracts as screen_option_contracts
@@ -31,5 +36,6 @@ from .options_batch import zero_gamma_spot as zero_gamma_spot
 from .pca import factor_contributions as factor_contributions
 from .pca import pca_returns as pca_returns
 from .rally import detect_rally as detect_rally
+from .rates_derivatives import price_interest_rate_swap as price_interest_rate_swap
 from .regression import calculate_beta as calculate_beta
 from .regression import rolling_beta as rolling_beta

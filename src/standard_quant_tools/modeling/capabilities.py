@@ -376,8 +376,8 @@ def modeling_capabilities() -> Dict[str, Any]:
 #: rolling_residual_momentum, rolling_high_52w_proximity). 52 with
 #: garch11_fit (the GARCH(1,1) fit) and garch11_neg_loglik_grad_hess. 53
 #: with libm_exp (the C library's exp, elementwise). 55 with
-#: rolling_equity_liquidity and option_surface_grid.
-_EXPECTED_NATIVE_EXPORTS = 55
+#: rolling_equity_liquidity and option_surface_grid. 56 with option_path_pairs.
+_EXPECTED_NATIVE_EXPORTS = 56
 
 
 def _importable(module: str) -> bool:

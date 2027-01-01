@@ -10,6 +10,7 @@ import pytest
 from standard_quant_tools.agent.runtimes import handoff, resolve
 from standard_quant_tools.analysis import (
     analyze_implied_distribution,
+    analyze_option_financing,
     black_scholes_greeks_batch,
     build_option_chain,
     estimate_implied_variance,
@@ -61,6 +62,178 @@ def _chain(days=30, side="otm", rate=0.03, forward=100.0):
 
 def _combine(*frames):
     return pd.concat(frames, ignore_index=True)
+
+
+def _pairs(rate=0.03):
+    data = _combine(*(_chain(30, side, rate) for side in ("call", "put")))
+    return data.assign(exercise_style="european", bid=data.mid, ask=data.mid)
+
+
+@pytest.mark.parametrize("rate", [-0.025, 0.0, 0.035])
+def test_box_rate_and_synthetic_forward_from_known_discount(rate):
+    chain = _pairs(rate).sample(frac=1, random_state=31)
+    result = analyze_option_financing(chain, strike_steps=2)
+    assert result["common_forward"]
+    assert result["forward_lower"] == pytest.approx(100)
+    assert result["forward_upper"] == pytest.approx(100)
+    assert result["model_outside_pairs"] == 0
+    assert result["matched_boxes"] == 3
+    for box in result["boxes"]:
+        assert box["payoff"] == 2000
+        assert box["lending_rate"] == pytest.approx(rate, abs=1e-12)
+        assert box["borrowing_rate"] == pytest.approx(rate, abs=1e-12)
+
+
+def test_four_leg_market_sides_fees_and_time_limits():
+    chain = _pairs(0)
+    chain["bid"] -= 0.01
+    chain["ask"] += 0.01
+    r = analyze_option_financing(chain, fee_per_contract=0.50, limit=1)
+    box = r["boxes"][0]
+    assert box["debit"] == pytest.approx(1006)
+    assert box["credit"] == pytest.approx(994)
+    assert box["lending_rate"] < 0 < box["borrowing_rate"]
+    assert r["truncated"]
+    assert r["forward_upper"] == pytest.approx(100.03)
+    assert r["forward_lower"] == pytest.approx(99.97)
+    assert (
+        analyze_option_financing(chain, max_quote_age_seconds=3)["paired_strikes"] == 3
+    )
+    timed = analyze_option_financing(chain, max_leg_skew_seconds=0.5)
+    assert timed["matched_boxes"] == 0 and timed["rejected_box_skew"] == 4
+
+
+def test_financing_uses_normalized_timestamps_for_mixed_iso_precision():
+    chain = _pairs()
+    expected = analyze_option_financing(chain)
+    chain["quote_time"] = [
+        t.isoformat(timespec="milliseconds" if i % 2 else "seconds")
+        for i, t in enumerate(chain.quote_time)
+    ]
+    assert analyze_option_financing(chain) == expected
+
+
+def test_bad_synthetics_do_not_fabricate_a_forward_or_financing_rate():
+    chain = _pairs()
+    chain.loc[0, ["bid", "mid", "ask"]] += 1
+    assert not analyze_option_financing(chain)["common_forward"]
+    r = analyze_option_financing(chain, fee_per_contract=1000.0)
+    assert r["nonpositive_boxes"] == 4 and r["boxes"] == []
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("multiplier", 50.0),
+        ("quote_age_seconds", -1),
+        ("risk_free_rate", 0.09),
+        ("exercise_style", "unknown"),
+        ("quote_time", NOW + pd.Timedelta(seconds=1)),
+    ],
+)
+def test_boxes_require_compatible_contracts(field, value):
+    chain = _pairs()
+    chain.loc[0, field] = value
+    with pytest.raises(ValidationError):
+        analyze_option_financing(chain)
+
+
+def test_disallow_ambiguous_pairing_and_disclose_unpaired():
+    chain = _pairs()
+    assert analyze_option_financing(chain.iloc[:-1])["unpaired_quotes"] == 1
+    duplicated = _combine(chain, chain.iloc[:1].assign(contract_id="new"))
+    with pytest.raises(ValidationError, match="Ambiguous"):
+        analyze_option_financing(duplicated)
+
+
+def _forward(**values):
+    return dict(
+        {
+            "underlying": "ABC",
+            "as_of": NOW.isoformat(),
+            "expiry": (NOW + pd.Timedelta(days=30)).isoformat(),
+            "bid": 99.0,
+            "ask": 105.0,
+        },
+        **values,
+    )
+
+
+def test_forward_spread_can_overlap_every_pair_when_the_midpoint_misses():
+    chain = _pairs().assign(forward=102.0)
+    chain["log_moneyness"] = np.log(chain.strike / 102.0)
+    r = analyze_option_financing(chain, forward_quote=_forward())
+    assert r["model_outside_pairs"] == 5
+    c = r["forward_comparison"]
+    assert c["overlapping_pairs"] == 5 and c["joint_overlap"]
+    assert not c["below_bid_pairs"] and not c["above_ask_pairs"]
+    assert analyze_option_financing(chain)["forward_comparison"] is None
+
+
+def test_forward_compares_aligned_pairs_and_keeps_the_box_sample():
+    chain = _pairs()
+    kwargs = dict(max_leg_skew_seconds=2.0)
+    baseline = analyze_option_financing(chain, **kwargs)
+    r = analyze_option_financing(chain, forward_quote=_forward(bid=101.0), **kwargs)
+    assert r["boxes"] == baseline["boxes"]
+    c = r["forward_comparison"]
+    assert c["below_bid_pairs"] == 2 and c["rejected_skew"] == 3
+    assert c["joint_overlap"] is False
+    c = analyze_option_financing(chain, forward_quote=_forward(bid=96.0, ask=99.0))[
+        "forward_comparison"
+    ]
+    assert c["above_ask_pairs"] == 5 and not c["overlapping_pairs"]
+    r = analyze_option_financing(
+        chain, forward_quote=_forward(), max_leg_skew_seconds=0.0
+    )
+    assert r["forward_comparison"]["joint_overlap"] is None
+    assert r["forward_comparison"]["rejected_skew"] == 5
+
+
+def test_joint_overlap_requires_one_level_across_all_intervals_including_touches():
+    chain = _pairs()
+    q = _forward(bid=100.0, ask=100.0)
+    assert analyze_option_financing(chain, forward_quote=q)["forward_comparison"][
+        "joint_overlap"
+    ]
+    chain.loc[0, ["bid", "mid", "ask"]] += 1
+    c = analyze_option_financing(chain, forward_quote=_forward())["forward_comparison"]
+    assert c["overlapping_pairs"] == 5 and c["joint_overlap"] is False
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"underlying": "XYZ"},
+        {"expiry": NOW.isoformat()},
+        {"bid": 110.0},
+        {"ask": False},
+        {"as_of": "2025-06-02T15:00:00.000000001Z"},
+        {"as_of": "2025-06-02T14:59:40Z"},
+        {"as_of": "2025-06-02"},
+        {"extra": 0.0},
+        {"bid": float("nan")},
+    ],
+)
+def test_reject_bad_or_stale_forward_quotes(update):
+    with pytest.raises(ValidationError, match="forward_quote"):
+        analyze_option_financing(
+            _pairs(), forward_quote=_forward(**update), max_quote_age_seconds=10
+        )
+
+
+def test_box_runtime_uses_the_same_chain_contract(tmp_path, monkeypatch):
+    monkeypatch.setenv("SQT_RUNS_DIR", str(tmp_path))
+    chain = _pairs()
+    ref = handoff.publish(chain, "option_chain", "rates", "chain")
+    r = resolve("derivatives").dispatch("analyze_option_financing", dict(chain_ref=ref))
+    assert r == analyze_option_financing(chain)
+    q = _forward()
+    r = resolve("derivatives").dispatch(
+        "analyze_option_financing", dict(chain_ref=ref, forward_quote=q)
+    )
+    assert r == analyze_option_financing(chain, forward_quote=q)
+    json.dumps(r, allow_nan=False)
 
 
 class TestContractScreen:

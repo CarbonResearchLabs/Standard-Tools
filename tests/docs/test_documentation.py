@@ -225,6 +225,24 @@ class TestCountsInProseAreReal:
             all_tools
         ), f"README says {stated[0]} tools, the registry has {len(all_tools)}"
 
+        assert f'alt="{len(all_tools)} tools"' in text
+        assert f"/badge/tools-{len(all_tools)}-" in text
+
+    def test_orchestration_categories_match_the_analysis_registry(self):
+        """Check each category separately, including its owning runtime."""
+        from collections import Counter
+
+        from standard_quant_tools.agent.runtimes import owner_of
+        from standard_quant_tools.agent.tools import TOOL_CATEGORY
+
+        text = (DOCS / "13_agent_orchestration.md").read_text(encoding="utf-8")
+        rows = re.findall(r"^\| `(\w+)` \| (\d+) \| `(\w+)` \|", text, re.MULTILINE)
+        expected = Counter(
+            (category, owner_of(name)) for name, category in TOOL_CATEGORY.items()
+        )
+        assert len(rows) == len(expected)
+        assert {(category, owner): int(n) for category, n, owner in rows} == expected
+
     def test_the_readme_runtime_count_is_current(self, runtimes):
         text = README.read_text(encoding="utf-8")
         words = {

@@ -73,6 +73,43 @@ def _prices(chain: pd.DataFrame, *, screening=False):
     return data, info, warnings
 
 
+def _check_limit(limit: int) -> None:
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, Integral)
+        or not 1 <= limit <= _ROW_LIMIT
+    ):
+        raise ValidationError(f"limit must be an integer between 1 and {_ROW_LIMIT}.")
+
+
+def _contract_quotes(chain: pd.DataFrame):
+    data, info, warnings = _prices(chain, screening=True)
+    ids = data.contract_id
+    if not all(isinstance(x, str) and x.strip() for x in ids) or ids.duplicated().any():
+        raise ValidationError(
+            "contract_id must uniquely name each contract in a snapshot."
+        )
+    if (data.quote_age_seconds < 0).any():
+        raise ValidationError("quote_age_seconds cannot be negative.")
+    return data, info, warnings
+
+
+def _nearest_day(
+    data: pd.DataFrame, expiry_days: float | None, warnings: list[str]
+) -> float:
+    observed = np.unique(data.days)
+    if expiry_days is None:
+        days = observed[0]
+    else:
+        target = _control(expiry_days, "expiry_days", high=MAX_DAYS)
+        if target == 0:
+            raise ValidationError("expiry_days must be positive.")
+        days = observed[np.argmin(np.abs(observed - target))]
+        if abs(days - target) > 1e-10:
+            warnings.append(f"Using the nearest actual expiry at {days:g} days.")
+    return float(days)
+
+
 def screen_option_contracts(
     chain: pd.DataFrame,
     *,
@@ -98,12 +135,7 @@ def screen_option_contracts(
         raise ValidationError("option_type must be call, put or both.")
     if not isinstance(rank_by, str) or rank_by not in _RANK:
         raise ValidationError(f"rank_by must be one of {sorted(_RANK)}.")
-    if (
-        isinstance(limit, bool)
-        or not isinstance(limit, Integral)
-        or not 1 <= limit <= _ROW_LIMIT
-    ):
-        raise ValidationError(f"limit must be an integer between 1 and {_ROW_LIMIT}.")
+    _check_limit(limit)
     d1 = _control(min_days, "min_days", high=MAX_DAYS)
     d2 = _control(max_days, "max_days", high=MAX_DAYS)
     a1 = _control(min_abs_delta, "min_abs_delta")
@@ -124,14 +156,7 @@ def screen_option_contracts(
         if max_quote_age_seconds is None
         else _control(max_quote_age_seconds, "max_quote_age_seconds")
     )
-    data, info, warnings = _prices(chain, screening=True)
-    ids = data.contract_id
-    if not all(isinstance(x, str) and x.strip() for x in ids) or ids.duplicated().any():
-        raise ValidationError(
-            "contract_id must uniquely name each contract in a snapshot."
-        )
-    if (data.quote_age_seconds < 0).any():
-        raise ValidationError("quote_age_seconds cannot be negative.")
+    data, info, warnings = _contract_quotes(chain)
     data["relative_spread"] = (data.ask - data.bid) / data.mid
     data["delta_distance"] = (data.delta.abs() - target).abs()
     data["option_type"] = np.where(data.is_call, "call", "put")
@@ -269,16 +294,7 @@ def analyze_implied_distribution(
     interior knots is unresolved and is never redistributed over them.
     """
     data, info, warnings = _prices(chain)
-    observed = np.unique(data.days)
-    if expiry_days is None:
-        days = observed[0]
-    else:
-        target = _control(expiry_days, "expiry_days", high=MAX_DAYS)
-        if target == 0:
-            raise ValidationError("expiry_days must be positive.")
-        days = observed[np.argmin(np.abs(observed - target))]
-        if abs(days - target) > 1e-10:
-            warnings.append(f"Using the nearest actual expiry at {days:g} days.")
+    days = _nearest_day(data, expiry_days, warnings)
     strip = _strip(data, days, warnings)
     strike = strip.strikes
     level = strip.forward if threshold is None else _control(threshold, "threshold")

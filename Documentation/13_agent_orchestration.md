@@ -7,9 +7,9 @@
 
 # <img src="assets/chip-13.svg" height="28" alt=""> Agent Orchestration
 
-`get_agent_tools()` returns 246 LLM-callable tools (see
+`get_agent_tools()` returns 252 LLM-callable tools (see
 [07_agent_tools.md](07_agent_tools.md) /
-[09_advanced_agent_tools.md](09_advanced_agent_tools.md)). Handing all 246 to
+[09_advanced_agent_tools.md](09_advanced_agent_tools.md)). Handing all 252 to
 one model on every call — the default behavior of every single-agent script
 in `Implementation/{Anthropic,OpenAI,Gemini}/` — is the largest untreated
 source of tool-selection error: similarly-named or similarly-scoped tools
@@ -23,7 +23,7 @@ This page covers three mechanisms, in increasing order of strictness:
    single cheap classification call that narrows the tool list before the
    real completion call, without spinning up a separate agent session.
    Used by every `Implementation/*/Agent_*.py` script that draws on the
-   246-tool surface.
+   252-tool surface.
 2. **The multi-agent orchestrator** (`Multi_Agent_Implementation/`) — a lead
    agent that delegates each sub-task to one of 20 specialist worker agents,
    each with its own independent session and system prompt scoped to a
@@ -43,17 +43,17 @@ categorization only ever needs to be correct in one place.
 
 ## Three registries, thirteen runtimes
 
-Everything above concerns the 246-tool analysis and backtest surface. There
+Everything above concerns the 252-tool analysis and backtest surface. There
 are two more: `standard_quant_tools.modeling.agent`, 41 tools, and the
 11-tool `feature_lab` runtime — neither of which the library merges into the
-first, see [15_modeling.md](15_modeling.md) for why. 246 + 41 + 11 is the
-298-tool whole surface. The example implementations keep the same
+first, see [15_modeling.md](15_modeling.md) for why. 252 + 41 + 11 is the
+304-tool whole surface. The example implementations keep the same
 separation, and it shows up in three places:
 
 | | Analysis registry | Modeling registry |
 |---|---|---|
 | Module | `standard_quant_tools.agent` | `standard_quant_tools.modeling.agent` |
-| Size | 246 tools, 17 categories, 11 runtimes | 41 tools, one ordered pipeline |
+| Size | 252 tools, 17 categories, 11 runtimes | 41 tools, one ordered pipeline |
 | Narrowing | `route_request()` → `categories=` | nothing to narrow — the pipeline runs in sequence |
 | Single-agent script | `Agent_*.py` (eleven of the thirteen, spanning `research`, `backtest`, `portfolio` and `meta`; the other runtimes have no script of their own yet) | `Agent_Model_Builder.py`; `Agent_Model_Backtester.py` spans both |
 | Workers | 17 | 2 (`model_research`, `model_builder`), plus `feature_lab` on its own runtime |
@@ -63,7 +63,7 @@ schemas **and** its dispatch function together:
 
 ```python
 run_agent(..., registry="modeling")     # 41 tools, modeling_dispatch
-run_agent(..., registry="analysis")     # 246 tools, dispatch  (the default)
+run_agent(..., registry="analysis")     # 252 tools, dispatch  (the default)
 ```
 
 `registry=` also accepts a RUNTIME name, and that is the safer choice:
@@ -118,7 +118,7 @@ silently did not is worse off than one who gets an error.
 ## The category taxonomy (`TOOL_CATEGORY`)
 
 `standard_quant_tools.agent.tools.TOOL_CATEGORY: Dict[str, str]` is the
-single source of truth: every one of the 246 tool names mapped to exactly
+single source of truth: every one of the 252 tool names mapped to exactly
 one of 17 category keys. Each category belongs to exactly one runtime.
 
 | Category | Tools | Runtime | Covers |
@@ -136,7 +136,7 @@ one of 17 category keys. Each category belongs to exactly one runtime.
 | `fundamentals` | 7 | `equity` | One company's statements in a canonical vocabulary, 25 fundamental ratios, Piotroski F, Altman Z, Beneish M and Sloan accruals, a comparison with named peers, dividends, splits, earnings dates and a one-page tearsheet -- all today's restated figures |
 | `microstructure` | 17 | `microstructure` | Spreads MEASURED from tick data, the eight bar-based estimators for when there is no tick feed, and a check of the OHLCV proxies against them |
 | `delta_one` | 18 | `delta_one` | Carry, basis, futures curves and rolls, hedge sizing, baskets and replication, ETF fair value, swaps and TRFs, and the comparison that normalizes six ways of holding one exposure |
-| `derivatives` | 21 | `derivatives` | Quote chains, screening, surfaces, implied distributions and variance, book stress, P&L attribution, gamma crossings, option pricing and second-order greeks, multi-leg payoffs, smile/term-structure fitting, put-call parity, delta-hedge simulation, and the dollar greeks of a book across underlyings |
+| `derivatives` | 27 | `derivatives` | American exercise and implied volatility, discrete path pricing, box financing, integer hedging, swap risk, quote chains, screening, surfaces, implied distributions and variance, book stress, P&L attribution, gamma crossings, option pricing and second-order greeks, multi-leg payoffs, smile/term-structure fitting, put-call parity, delta-hedge simulation, and the dollar greeks of a book across underlyings |
 | `data` | 21 | `data` | Fetch OHLCV, return panels, tick tapes and quotes, build continuous futures, register external datasets too large to copy, and publish them all as `sqt://` references every other runtime reads |
 | `discovery` | 17 | `meta` | What the library accepts and what the provider can serve; describe or validate a tool call before making it; the handoff reference map |
 | `provenance` | 8 | `meta` | Read and verify the decision log. Read-only by design |

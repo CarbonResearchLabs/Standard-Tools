@@ -77,9 +77,9 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from standard_quant_tools.delta_one.daycount import CONVENTIONS
+from standard_quant_tools._cash_bounds import MAX_ABS_AMOUNT, MAX_ABS_RATE
+from standard_quant_tools.delta_one.daycount import CONVENTIONS, to_date, year_fraction
 from standard_quant_tools.delta_one.daycount import _convention as _day_count_name
-from standard_quant_tools.delta_one.daycount import to_date, year_fraction
 from standard_quant_tools.error import ValidationError
 
 __all__ = [
@@ -106,12 +106,6 @@ __all__ = [
 COMPOUNDINGS = ("periodic", "annual", "continuous")
 #: The most flows one stream takes: 166 years of monthly flows.
 MAX_FLOWS = 2_000
-#: The largest amount taken, a quadrillion in any currency. A larger one
-#: is a unit mistake, and its square in a convexity sum would overflow.
-MAX_ABS_AMOUNT = 1e15
-#: A rate is a decimal, so 10 is 1,000%. A larger one is a percentage
-#: passed where a decimal was meant.
-MAX_ABS_RATE = 10.0
 #: Up to this many sign changes the roots are isolated exactly (Rolle);
 #: beyond it they are bracketed on a grid.
 MAX_EXACT_SIGN_CHANGES = 20

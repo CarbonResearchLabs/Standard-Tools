@@ -88,7 +88,7 @@ sqt_kernel_library(sqt_signals_impl OFF signal_state_machines.cpp)
 sqt_kernel_library(sqt_rolling_regression_impl ON
     rolling_regression.cpp isa_dispatch.cpp rolling_beta_avx2.cpp)
 # The batch-equals-one-contract test exercises the parallel chain path.
-sqt_kernel_library(sqt_options_impl ON options.cpp)
+sqt_kernel_library(sqt_options_impl ON options.cpp option_paths.cpp)
 sqt_kernel_library(sqt_cusum_impl OFF cusum.cpp)
 # The pair loop runs in parallel; the test holds it to one thread's answer.
 sqt_kernel_library(sqt_correlation_impl ON correlation.cpp isa_dispatch.cpp panel_avx2.cpp)

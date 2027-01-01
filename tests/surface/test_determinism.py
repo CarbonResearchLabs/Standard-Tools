@@ -167,6 +167,31 @@ OFFLINE = _offline_tools()
 OFFLINE_IDS = [f"{r}:{t}" for r, t, _ in OFFLINE]
 
 
+@pytest.fixture
+def sample_arguments(runtime, tool, arguments, request):
+    """Exercise coupled contract fields and actual chain references.
+
+    Independent schema draws cannot construct a coherent swap schedule
+    or a portfolio with matching hedge symbols. Use the same baseline as
+    the adversarial suite. Outputs that publish to disk stay exclusive.
+    """
+    if runtime != "derivatives":
+        return arguments
+    from standard_quant_tools.agent.runtimes import resolve
+
+    from .hermetic import published_baseline
+
+    model = next(m for n, _, m in resolve(runtime).tool_defs if n == tool)
+    if "run_id" in model.model_fields:
+        return arguments
+    fx = (
+        request.getfixturevalue("published")
+        if "chain_ref" in model.model_fields
+        else {}
+    )
+    return published_baseline(tool, model, arguments, fx)
+
+
 def _call(runtime_name: str, tool_name: str, arguments: Dict[str, Any]) -> Any:
     from standard_quant_tools.agent.runtimes import resolve
 
@@ -199,11 +224,14 @@ class TestSeedsAreHonoured:
         )
 
     @pytest.mark.parametrize("runtime,tool,arguments", SEEDED, ids=SEEDED_IDS)
-    def test_the_same_seed_reproduces_the_same_answer(self, runtime, tool, arguments):
+    def test_the_same_seed_reproduces_the_same_answer(
+        self, runtime, tool, sample_arguments
+    ):
         """
         Without this an audit record cannot be replayed, and a simulated
         result cannot be defended to anyone who reruns it.
         """
+        arguments = sample_arguments
         first = _quiet(runtime, tool, {**arguments, "seed": 7})
         second = _quiet(runtime, tool, {**arguments, "seed": 7})
         if first is None:
@@ -213,13 +241,14 @@ class TestSeedsAreHonoured:
         ), f"{tool} is not reproducible at a fixed seed"
 
     @pytest.mark.parametrize("runtime,tool,arguments", SEEDED, ids=SEEDED_IDS)
-    def test_a_different_seed_changes_the_answer(self, runtime, tool, arguments):
+    def test_a_different_seed_changes_the_answer(self, runtime, tool, sample_arguments):
         """
         THE ONE PEOPLE FORGET. A tool that accepts a seed and ignores it
         passes every reproducibility test ever written, because its output
         is perfectly stable — and a caller who varies the seed to check
         robustness gets the same number back and concludes it is robust.
         """
+        arguments = sample_arguments
         first = _quiet(runtime, tool, {**arguments, "seed": 1})
         second = _quiet(runtime, tool, {**arguments, "seed": 999_983})
         if first is None or second is None:
@@ -233,12 +262,13 @@ class TestSeedsAreHonoured:
 
 class TestOfflineToolsAreReproducibleAndPure:
     @pytest.mark.parametrize("runtime,tool,arguments", OFFLINE, ids=OFFLINE_IDS)
-    def test_calling_twice_gives_the_same_answer(self, runtime, tool, arguments):
+    def test_calling_twice_gives_the_same_answer(self, runtime, tool, sample_arguments):
         """
         Every tool, seeded or not. An unseeded tool that varies between
         calls has an unlogged source of randomness, which makes every
         result it produced unreproducible.
         """
+        arguments = sample_arguments
         first = _quiet(runtime, tool, arguments)
         second = _quiet(runtime, tool, arguments)
         if first is None:
@@ -250,12 +280,13 @@ class TestOfflineToolsAreReproducibleAndPure:
         )
 
     @pytest.mark.parametrize("runtime,tool,arguments", OFFLINE, ids=OFFLINE_IDS)
-    def test_the_arguments_are_not_mutated(self, runtime, tool, arguments):
+    def test_the_arguments_are_not_mutated(self, runtime, tool, sample_arguments):
         """
         A tool that sorts or clips its input IN PLACE changes the caller's
         own data. The second iteration of a loop then runs on something the
         caller never passed, and the bug surfaces far from its cause.
         """
+        arguments = sample_arguments
         before = copy.deepcopy(arguments)
         _quiet(runtime, tool, arguments)
         assert arguments == before, (

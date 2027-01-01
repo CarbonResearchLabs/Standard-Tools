@@ -31,7 +31,7 @@ A **category** narrows *within* a runtime. `--categories microstructure` is
 not the same as `--runtime microstructure`, and the difference matters when
 scoping an MCP session -- see [18_mcp.md](18_mcp.md).
 
-A default MCP session advertises 62 of the 298 tools.
+A default MCP session advertises 62 of the 304 tools.
 The default categories are `screener`, `analysis`, `quant_research`, `discovery`.
 Long-running tools (`run_backtest_optimization`, `scan_pairs`) require `--enable-long-running`.
 Use `--runtime all --enable-long-running` to serve the full catalog.
@@ -44,17 +44,17 @@ Use `--runtime all --enable-long-running` to serve the full catalog.
 | `research` | 46 | 75 KB | `screener`, `analysis`, `quant_research` | [08_analysis.md](08_analysis.md), [23_inference.md](23_inference.md) |
 | `modeling` | 41 | 247 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
 | `backtest` | 35 | 103 KB | `backtest_execution`, `backtest_validation`, `custom_signal` | [04_backtesting.md](04_backtesting.md), [24_overfitting.md](24_overfitting.md) |
+| `derivatives` | 27 | 63 KB | *(one surface)* | [21_derivatives.md](21_derivatives.md) |
 | `meta` | 25 | 25 KB | `discovery`, `provenance` | [27_meta.md](27_meta.md), [10_auditability.md](10_auditability.md) |
 | `portfolio` | 23 | 57 KB | `portfolio_risk` | [05_portfolio.md](05_portfolio.md) |
 | `data` | 21 | 36 KB | *(one surface)* | [26_data.md](26_data.md) |
-| `derivatives` | 21 | 44 KB | *(one surface)* | [21_derivatives.md](21_derivatives.md) |
 | `equity` | 20 | 27 KB | `stock_selection`, `fundamentals` | [33_equity.md](33_equity.md) |
 | `delta_one` | 18 | 46 KB | *(one surface)* | [28_delta_one.md](28_delta_one.md) |
 | `microstructure` | 17 | 31 KB | *(one surface)* | [22_microstructure.md](22_microstructure.md) |
 | `allocation` | 11 | 56 KB | *(one surface)* | [31_allocation.md](31_allocation.md) |
 | `feature_lab` | 11 | 53 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
 | `finance` | 9 | 23 KB | *(one surface)* | [32_finance.md](32_finance.md) |
-| **Total** | **298** | | | |
+| **Total** | **304** | | | |
 
 ---
 
@@ -938,6 +938,199 @@ Backtest a pre-computed signal panel across a ticker universe, combined into por
 
 ---
 
+## `derivatives` — Derivatives
+
+Price European, American and path-dependent options and interest rate swaps. Use local chain snapshots to study volatility, forward bounds and box financing. Measure book risk, attribute P&L and size constrained hedges.
+
+#### `aggregate_option_book`
+
+Dollar delta, gamma per 1%, vega, theta per day and rho of options and underlying positions on several underlyings, per underlying and for the book, with a beta-weighted delta. Every option line needs its contract multiplier -- 100 is a convention, not a fact, and a line without one is refused. The book is also revalued in full on a grid of spot shocks (default +/-1, 2, 5, 10%) beside the delta-gamma estimate, and the error between them is reported per shock: it grows with the cube of the move, so at 10% on short-dated options read full_pnl. Spots, rates, yields and betas are the caller's; theta is per calendar day.
+
+**Required:** `spots`, `rates`\
+**Optional:** `options`, `dividend_yields`, `underlying_units`, `betas`, `valuation_date`, `spot_shocks`
+
+#### `american_implied_volatility`
+
+Infer annual decimal volatility from an American option premium on a fixed CRR tree with continuous yield. Report repricing error, early-exercise premium and separate grid checks. Returns null IV at exercise bounds or when no reliable root is available within the 500% search ceiling.
+
+**Required:** `spot`, `strike`, `time_to_expiry`, `risk_free_rate`, `option_price`\
+**Optional:** `option_type`, `dividend_yield`, `steps`, `grid_tolerance`, `tol`, `tol_sigma`, `max_iterations`
+
+#### `analyze_american_exercise`
+
+Price one American call or put at a supplied volatility. Compare immediate exercise with continuation and measure the early-exercise premium on matched CRR trees. Check grid sensitivity by doubling steps and comparing the European tree with Black-Scholes. Uses a continuous dividend yield.
+
+**Required:** `spot`, `strike`, `time_to_expiry`, `risk_free_rate`, `volatility`\
+**Optional:** `option_type`, `dividend_yield`, `steps`, `grid_tolerance`
+
+#### `analyze_implied_distribution`
+
+Bound the risk-neutral probability of finishing above a threshold at one observed expiry using European call spreads. Check monotonicity and convexity, report interior mass under linear interpolation and leave both tails unresolved.
+
+**Required:** `chain_ref`\
+**Optional:** `expiry_days`, `threshold`
+
+#### `analyze_option_financing`
+
+Estimate same-expiry forward bounds and four-leg box financing rates from paired call and put bids and asks. Compare a quoted forward range and account for fees, multiplier, timing and strike spacing. The fixed payoff assumes European exercise and matching deliverables.
+
+**Required:** `chain_ref`\
+**Optional:** `expiry_days`, `forward_quote`, `strike_steps`, `fee_per_contract`, `max_quote_age_seconds`, `max_leg_skew_seconds`, `limit`
+
+#### `analyze_option_strategy`
+
+The payoff, breakevens and aggregate greeks of an arbitrary multi-leg position -- any combination of calls, puts and stock, rather than a fixed menu of named structures. Breakevens are found numerically, and an unbounded loss is REPORTED as unbounded: a short call has no worst case, so returning the edge of the scanned range as 'max loss' would be a finite number standing in for an infinite risk. Legs with different expiries (calendars, diagonals) are valued at the FIRST expiry, later legs marked by Black-Scholes at their remaining time; `payoff_basis` says which was done.
+
+**Required:** `legs`, `spot`\
+**Optional:** `risk_free_rate`, `dividend_yield`, `spot_range`
+
+#### `analyze_option_surface`
+
+Turn a build_option_chain reference into constant-maturity ATM IV, skew, curvature and term slopes at one decision time. Interpolate total variance within the observed strikes and expiries only. Check calendar, vertical spread and butterfly consistency before using the published option_surface feature row in join_point_in_time.
+
+**Required:** `chain_ref`, `run_id`, `name`\
+**Optional:** `tenors_days`, `log_moneyness_step`
+
+#### `analyze_vol_term_structure`
+
+Contango or backwardation, and the FORWARD volatilities between expiries -- which is what a calendar spread actually prices. A trader seeing 30-day IV at 25 and 60-day at 28 is not being offered 28 for the second month; they are being offered 30.6, whatever makes total variance add up. Trading off the quoted levels can reverse the sign of the position. Negative forward variance is reported as the calendar arbitrage it is.
+
+**Required:** `implied_by_expiry`
+
+#### `attribute_option_pnl`
+
+Reconcile a fixed European option book's P&L by underlying using opening Greeks and full repricing. Report delta, gamma, vega, theta, residual, optional observed mark differences, stock hedges and transaction costs.
+
+**Required:** `options`, `spots`, `end_spots`, `end_volatilities`, `elapsed_days`\
+**Optional:** `rates`, `dividend_yields`, `valuation_date`, `underlying_units`, `start_marks`, `end_marks`, `transaction_costs`
+
+#### `build_option_chain`
+
+Build a single-underlying option chain as of a timezone-aware instant from local CSV or Parquet quotes and contract terms. Screen stale, crossed and wide quotes. Publish an option_chain reference with bid, midpoint and ask IV, forward moneyness and midpoint Greeks. American contracts require explicit opt-in to a European approximation. Inspect status counts before using the result.
+
+**Required:** `quotes_path`, `as_of`, `underlying`, `spot`, `risk_free_rate`, `max_quote_age`, `run_id`, `name`\
+**Optional:** `definitions_path`, `dividend_yield`, `max_relative_spread`, `approximate_american`, `min_contracts`
+
+#### `check_put_call_parity`
+
+Whether a call and a put on the same strike are mutually consistent, and what the violation is worth. This is a MODEL-FREE identity -- it follows from the payoffs alone and holds under any distribution -- which makes it the right first check on a quoted chain. The result names the likely causes before the arbitrage, because a break is a stale quote, a mismatched timestamp, a wrong dividend or a hard borrow far more often than it is free money; the implied dividend and forward are returned so the cause is identifiable rather than merely flagged.
+
+**Required:** `call_price`, `put_price`, `spot`, `strike`, `time_to_expiry`, `risk_free_rate`\
+**Optional:** `dividend_yield`, `tolerance_bps`
+
+#### `estimate_implied_variance`
+
+Estimate implied variance by integrating out-of-the-money premiums on the common strike-to-forward range of the bracketing expiries. Report the contribution from each wing, strike gaps and truncation. This uses the strip of quoted prices without fitting a smile.
+
+**Required:** `chain_ref`\
+**Optional:** `tenor_days`
+
+#### `find_gamma_crossings`
+
+Scan one underlying for sign changes in net gamma at fixed implied volatility using signed option positions and multipliers. Return refined roots, the nearest crossing and a sampled exposure profile. No dealer positions are inferred.
+
+**Required:** `options`, `spots`, `spot_low`, `spot_high`\
+**Optional:** `rates`, `dividend_yields`, `valuation_date`, `n_grid`
+
+#### `fit_volatility_smile`
+
+Fit a quoted smile as a quadratic in LOG-MONEYNESS and check it for arbitrage. Log-moneyness rather than strike because the smile is roughly symmetric in log(K/F) and emphatically not in K -- a parabola in strike puts its vertex at a fixed price, so the same shape refit after a 10% rally reports a different skew. Durrleman's condition is evaluated across the fitted range: a violation means the quotes admit a butterfly arbitrage, which in practice means one of them is stale.
+
+**Required:** `strikes`, `implied_vols`, `forward`, `time_to_expiry`
+
+#### `get_expected_move`
+
+The move the option market is pricing over a horizon, with the standard misreading pre-empted. The number is ONE STANDARD DEVIATION and it gets quoted as 'the expected move' and then read as a bound -- under the model's own assumptions it is exceeded about 32% of the time, one earnings print in three. Both conventions are returned (the straddle approximation is 80% of the 1-sd move) because confusing them misprices event trades. Pass realized_moves for the historical exceedance rate rather than the lognormal one.
+
+**Required:** `spot`, `implied_vol`, `days`\
+**Optional:** `realized_moves`
+
+#### `get_implied_forward`
+
+The forward implied by carry, with financing, dividend and borrow broken out separately. When a quoted future disagrees with the computed forward the question is always WHICH term is wrong, and a single number cannot answer it. Borrow is kept apart from the dividend on purpose: a listed name's dividend is a known cash amount, while borrow floats and can move hundreds of basis points in a day on a squeezed stock.
+
+**Required:** `spot`, `time_to_expiry`, `risk_free_rate`\
+**Optional:** `dividend_yield`, `borrow_rate`
+
+#### `get_implied_volatility`
+
+The volatility that reproduces an observed option price. Solved by bisection on a monotone function, so it either converges or says it did not -- a price below intrinsic has no implied vol at all, and that is a refusal rather than a number. A price exactly AT intrinsic is a different case and is answered rather than refused: every volatility at or below the one returned reproduces it, so the number is a CEILING. That case sets `at_bound` and carries a warning, while `converged` stays true because the solver did converge -- reading `converged` alone on a deep in-the-money quote reported roughly seven times the true volatility as a confident answer.
+
+**Required:** `option_price`, `spot`, `strike`, `time_to_expiry`, `risk_free_rate`\
+**Optional:** `option_type`, `dividend_yield`
+
+#### `get_option_greeks`
+
+The SECOND-ORDER greeks -- vanna, volga, charm and speed -- that explain why a delta-hedged book still loses money. Delta and gamma tell you today's risk; these tell you how that risk CHANGES. Vanna is why a vol spike forces a rehedge on a delta-flat book, volga is why short wings lose more than the vega number suggested, and charm is why a Friday delta-flat book opens Monday short with no move in the underlying. Units are stated per greek because there is no convention and the mismatch is a real source of error.
+
+**Required:** `spot`, `strike`, `time_to_expiry`, `volatility`\
+**Optional:** `risk_free_rate`, `option_type`, `dividend_yield`
+
+#### `get_option_pricing`
+
+Price an option and return Greeks under Black-Scholes, Black-76, Bachelier or a binomial tree. Only the tree supports American exercise. `volatility` means different things to different models and no type system catches it: the lognormal models take a RELATIVE vol (a fraction of the underlying per year), Bachelier takes an ABSOLUTE one in the underlying's own units, and passing 0.30 to Bachelier on an $80 future means 30 cents of annual vol rather than 30%.
+
+**Required:** `spot`, `strike`, `time_to_expiry`, `risk_free_rate`, `volatility`\
+**Optional:** `option_type`, `dividend_yield`, `model`, `american`, `binomial_steps`
+
+#### `get_option_risk_scenarios`
+
+A full REVALUATION grid over spot and volatility, not a delta-gamma approximation of one. Under a 20% move the Taylor estimate overstates a long call's gain by 5%, and by 11% at 30% -- the error grows with the cube of the move, which is why a stress test built on greeks understates a real gap. The two axes are shocked independently and the market does not move that way: read the down-spot/up-vol diagonal, not a row. `dividend_yield` applies to the base price and to every cell; left at zero the whole grid prices a NON-PAYER, which overstates a one-year at-the-money call on a 4% yielder by about 23%. The `grid` is the payload and it exceeds the MCP inline limit at these defaults, so an MCP client is handed it as a RESOURCE LINK rather than inline -- fetch the link to read the cells; the summary fields arrive inline as usual.
+
+**Required:** `spot`, `strike`, `time_to_expiry`, `volatility`\
+**Optional:** `risk_free_rate`, `dividend_yield`, `option_type`, `quantity`, `spot_shocks`, `vol_shocks`, `days_forward`
+
+#### `get_volatility_cone`
+
+Where today's implied vol sits inside this name's own history of REALIZED vol, horizon by horizon. 'IV is 30' means nothing until you know this underlying's 30-day realized vol has spent two years between 18 and 55. Reports independent_windows next to each percentile, because rolling windows overlap and the observation count overstates the confidence by roughly the horizon.
+
+**Required:** `prices`\
+**Optional:** `horizons`, `current_implied`
+
+#### `plan_option_hedge`
+
+Size integer lots of shares and European options to hedge a book under trading-cost and gross-notional limits. Score absolute Greek deviations separately for each underlying, plus a trading-cost penalty. Returns signed orders, cash required and residual exposures. Large searches may miss a better combination.
+
+**Required:** `options`, `spots`, `hedges`\
+**Optional:** `rates`, `dividend_yields`, `valuation_date`, `underlying_units`, `targets`, `weights`, `cost_weight`, `max_cost`, `max_gross_notional`
+
+#### `price_interest_rate_swap`
+
+Price a vanilla fixed versus floating interest rate swap and calculate its par coupon, clean and dirty PV, signed DV01 and zero-curve bucket risks. Use explicit dates and known resets. Project remaining simple term rates from a shared or separate curve. No overnight compounding or calendar adjustments.
+
+**Required:** `valuation_date`, `notional`, `direction`, `fixed_rate`, `fixed_day_count`, `floating_day_count`, `fixed_periods`, `floating_periods`, `discount_curve`\
+**Optional:** `projection_curve`, `spread_bps`
+
+#### `price_path_dependent_option`
+
+Price a discrete Asian, fixed-strike lookback or barrier option under lognormal dynamics with constant rates. Return a common-shock delta and paired sampling errors. Arithmetic Asians use the geometric option as a control variate. Only future observations are supported.
+
+**Required:** `spot`, `strike`, `time_to_expiry`, `risk_free_rate`, `payoff`, `volatility`\
+**Optional:** `option_type`, `dividend_yield`, `observations`, `barrier`, `pairs`, `seed`
+
+#### `screen_option_contracts`
+
+Filter a published option chain by side, calendar maturity, absolute delta, minimum bid, quote age and spread. Rank the matching contracts with deterministic tie breaks. Quote age and spread are liquidity proxies and do not guarantee execution.
+
+**Required:** `chain_ref`\
+**Optional:** `option_type`, `min_days`, `max_days`, `min_abs_delta`, `max_abs_delta`, `target_abs_delta`, `min_bid`, `max_relative_spread`, `max_quote_age_seconds`, `rank_by`, `limit`
+
+#### `simulate_delta_hedge`
+
+What a delta-hedged short option actually earns when the vol you sold at is not the vol that shows up. The expectation is known in closed form; the DISPERSION is not, and it is what decides whether the trade is sized correctly. Discrete hedging error scales as 1/sqrt(n_hedges), so going from daily to twice-daily cuts the standard deviation by 29% rather than by half while doubling the transaction cost -- that tradeoff is the reason to simulate rather than compute.
+
+**Required:** `spot`, `strike`, `time_to_expiry`, `implied_vol`, `realized_vol`\
+**Optional:** `risk_free_rate`, `option_type`, `n_hedges`, `n_paths`, `transaction_cost_bps`, `seed`
+
+#### `stress_option_book`
+
+Reprice a signed European option and stock book under the Cartesian product of spot moves, IV shifts and elapsed days, up to 256 scenarios. Report liquidation costs, cash settlement at first expiry and worst net P&L.
+
+**Required:** `options`, `spots`\
+**Optional:** `rates`, `dividend_yields`, `valuation_date`, `underlying_units`, `spot_shocks`, `volatility_shifts`, `elapsed_days`, `cost_per_contract`, `stock_cost_bps`
+
+---
+
 ## `meta` — Discovery & Provenance
 
 Questions about the library and the session rather than about a market: what this library accepts and what the data provider can serve, and what a past tool call did and whether it still reproduces.
@@ -1428,157 +1621,6 @@ Scan a registered dataset in batches and report what would produce wrong numbers
 Check ratios you already hold -- from a vendor, a spreadsheet, another system -- for values that are implausible on their face, without fetching anything. The same check fetch_financial_ratios applies, available for data this library has no provider for.
 
 **Required:** `ratios`
-
----
-
-## `derivatives` — Derivatives
-
-Price an option and understand what holding it does to you: the second-order greeks, multi-leg payoffs, the consistency of a quoted surface, what the market is pricing as a move, and what a delta hedge costs to run. Takes quotes as arguments rather than fetching a chain -- this library has no options data provider, and a tool that pretended to would compute a chain that does not exist.
-
-#### `aggregate_option_book`
-
-Dollar delta, gamma per 1%, vega, theta per day and rho of options and underlying positions on several underlyings, per underlying and for the book, with a beta-weighted delta. Every option line needs its contract multiplier -- 100 is a convention, not a fact, and a line without one is refused. The book is also revalued in full on a grid of spot shocks (default +/-1, 2, 5, 10%) beside the delta-gamma estimate, and the error between them is reported per shock: it grows with the cube of the move, so at 10% on short-dated options read full_pnl. Spots, rates, yields and betas are the caller's; theta is per calendar day.
-
-**Required:** `spots`, `rates`\
-**Optional:** `options`, `dividend_yields`, `underlying_units`, `betas`, `valuation_date`, `spot_shocks`
-
-#### `analyze_implied_distribution`
-
-Bound the risk-neutral probability of finishing above a threshold at one observed expiry using European call spreads. Check monotonicity and convexity, report interior mass under linear interpolation and leave both tails unresolved.
-
-**Required:** `chain_ref`\
-**Optional:** `expiry_days`, `threshold`
-
-#### `analyze_option_strategy`
-
-The payoff, breakevens and aggregate greeks of an arbitrary multi-leg position -- any combination of calls, puts and stock, rather than a fixed menu of named structures. Breakevens are found numerically, and an unbounded loss is REPORTED as unbounded: a short call has no worst case, so returning the edge of the scanned range as 'max loss' would be a finite number standing in for an infinite risk. Legs with different expiries (calendars, diagonals) are valued at the FIRST expiry, later legs marked by Black-Scholes at their remaining time; `payoff_basis` says which was done.
-
-**Required:** `legs`, `spot`\
-**Optional:** `risk_free_rate`, `dividend_yield`, `spot_range`
-
-#### `analyze_option_surface`
-
-Turn a build_option_chain reference into constant-maturity ATM IV, skew, curvature and term slopes at one decision time. Interpolate total variance within the observed strikes and expiries only. Check calendar, vertical spread and butterfly consistency before using the published option_surface feature row in join_point_in_time.
-
-**Required:** `chain_ref`, `run_id`, `name`\
-**Optional:** `tenors_days`, `log_moneyness_step`
-
-#### `analyze_vol_term_structure`
-
-Contango or backwardation, and the FORWARD volatilities between expiries -- which is what a calendar spread actually prices. A trader seeing 30-day IV at 25 and 60-day at 28 is not being offered 28 for the second month; they are being offered 30.6, whatever makes total variance add up. Trading off the quoted levels can reverse the sign of the position. Negative forward variance is reported as the calendar arbitrage it is.
-
-**Required:** `implied_by_expiry`
-
-#### `attribute_option_pnl`
-
-Reconcile a fixed European option book's P&L by underlying using opening Greeks and full repricing. Report delta, gamma, vega, theta, residual, optional observed mark differences, stock hedges and transaction costs.
-
-**Required:** `options`, `spots`, `end_spots`, `end_volatilities`, `elapsed_days`\
-**Optional:** `rates`, `dividend_yields`, `valuation_date`, `underlying_units`, `start_marks`, `end_marks`, `transaction_costs`
-
-#### `build_option_chain`
-
-Build a single-underlying option chain as of a timezone-aware instant from local CSV or Parquet quotes and contract terms. Screen stale, crossed and wide quotes. Publish an option_chain reference with bid, midpoint and ask IV, forward moneyness and midpoint Greeks. American contracts require explicit opt-in to a European approximation. Inspect status counts before using the result.
-
-**Required:** `quotes_path`, `as_of`, `underlying`, `spot`, `risk_free_rate`, `max_quote_age`, `run_id`, `name`\
-**Optional:** `definitions_path`, `dividend_yield`, `max_relative_spread`, `approximate_american`, `min_contracts`
-
-#### `check_put_call_parity`
-
-Whether a call and a put on the same strike are mutually consistent, and what the violation is worth. This is a MODEL-FREE identity -- it follows from the payoffs alone and holds under any distribution -- which makes it the right first check on a quoted chain. The result names the likely causes before the arbitrage, because a break is a stale quote, a mismatched timestamp, a wrong dividend or a hard borrow far more often than it is free money; the implied dividend and forward are returned so the cause is identifiable rather than merely flagged.
-
-**Required:** `call_price`, `put_price`, `spot`, `strike`, `time_to_expiry`, `risk_free_rate`\
-**Optional:** `dividend_yield`, `tolerance_bps`
-
-#### `estimate_implied_variance`
-
-Estimate implied variance by integrating out-of-the-money premiums on the common strike-to-forward range of the bracketing expiries. Report the contribution from each wing, strike gaps and truncation. This uses the strip of quoted prices without fitting a smile.
-
-**Required:** `chain_ref`\
-**Optional:** `tenor_days`
-
-#### `find_gamma_crossings`
-
-Scan one underlying for sign changes in net gamma at fixed implied volatility using signed option positions and multipliers. Return refined roots, the nearest crossing and a sampled exposure profile. No dealer positions are inferred.
-
-**Required:** `options`, `spots`, `spot_low`, `spot_high`\
-**Optional:** `rates`, `dividend_yields`, `valuation_date`, `n_grid`
-
-#### `fit_volatility_smile`
-
-Fit a quoted smile as a quadratic in LOG-MONEYNESS and check it for arbitrage. Log-moneyness rather than strike because the smile is roughly symmetric in log(K/F) and emphatically not in K -- a parabola in strike puts its vertex at a fixed price, so the same shape refit after a 10% rally reports a different skew. Durrleman's condition is evaluated across the fitted range: a violation means the quotes admit a butterfly arbitrage, which in practice means one of them is stale.
-
-**Required:** `strikes`, `implied_vols`, `forward`, `time_to_expiry`
-
-#### `get_expected_move`
-
-The move the option market is pricing over a horizon, with the standard misreading pre-empted. The number is ONE STANDARD DEVIATION and it gets quoted as 'the expected move' and then read as a bound -- under the model's own assumptions it is exceeded about 32% of the time, one earnings print in three. Both conventions are returned (the straddle approximation is 80% of the 1-sd move) because confusing them misprices event trades. Pass realized_moves for the historical exceedance rate rather than the lognormal one.
-
-**Required:** `spot`, `implied_vol`, `days`\
-**Optional:** `realized_moves`
-
-#### `get_implied_forward`
-
-The forward implied by carry, with financing, dividend and borrow broken out separately. When a quoted future disagrees with the computed forward the question is always WHICH term is wrong, and a single number cannot answer it. Borrow is kept apart from the dividend on purpose: a listed name's dividend is a known cash amount, while borrow floats and can move hundreds of basis points in a day on a squeezed stock.
-
-**Required:** `spot`, `time_to_expiry`, `risk_free_rate`\
-**Optional:** `dividend_yield`, `borrow_rate`
-
-#### `get_implied_volatility`
-
-The volatility that reproduces an observed option price. Solved by bisection on a monotone function, so it either converges or says it did not -- a price below intrinsic has no implied vol at all, and that is a refusal rather than a number. A price exactly AT intrinsic is a different case and is answered rather than refused: every volatility at or below the one returned reproduces it, so the number is a CEILING. That case sets `at_bound` and carries a warning, while `converged` stays true because the solver did converge -- reading `converged` alone on a deep in-the-money quote reported roughly seven times the true volatility as a confident answer.
-
-**Required:** `option_price`, `spot`, `strike`, `time_to_expiry`, `risk_free_rate`\
-**Optional:** `option_type`, `dividend_yield`
-
-#### `get_option_greeks`
-
-The SECOND-ORDER greeks -- vanna, volga, charm and speed -- that explain why a delta-hedged book still loses money. Delta and gamma tell you today's risk; these tell you how that risk CHANGES. Vanna is why a vol spike forces a rehedge on a delta-flat book, volga is why short wings lose more than the vega number suggested, and charm is why a Friday delta-flat book opens Monday short with no move in the underlying. Units are stated per greek because there is no convention and the mismatch is a real source of error.
-
-**Required:** `spot`, `strike`, `time_to_expiry`, `volatility`\
-**Optional:** `risk_free_rate`, `option_type`, `dividend_yield`
-
-#### `get_option_pricing`
-
-Price a European option and return its first-order greeks, under Black-Scholes, Black-76, Bachelier or a binomial tree. `volatility` means different things to different models and no type system catches it: the lognormal models take a RELATIVE vol (a fraction of the underlying per year), Bachelier takes an ABSOLUTE one in the underlying's own units, and passing 0.30 to Bachelier on an $80 future means 30 cents of annual vol rather than 30%.
-
-**Required:** `spot`, `strike`, `time_to_expiry`, `risk_free_rate`, `volatility`\
-**Optional:** `option_type`, `dividend_yield`, `model`, `american`, `binomial_steps`
-
-#### `get_option_risk_scenarios`
-
-A full REVALUATION grid over spot and volatility, not a delta-gamma approximation of one. Under a 20% move the Taylor estimate overstates a long call's gain by 5%, and by 11% at 30% -- the error grows with the cube of the move, which is why a stress test built on greeks understates a real gap. The two axes are shocked independently and the market does not move that way: read the down-spot/up-vol diagonal, not a row. `dividend_yield` applies to the base price and to every cell; left at zero the whole grid prices a NON-PAYER, which overstates a one-year at-the-money call on a 4% yielder by about 23%. The `grid` is the payload and it exceeds the MCP inline limit at these defaults, so an MCP client is handed it as a RESOURCE LINK rather than inline -- fetch the link to read the cells; the summary fields arrive inline as usual.
-
-**Required:** `spot`, `strike`, `time_to_expiry`, `volatility`\
-**Optional:** `risk_free_rate`, `dividend_yield`, `option_type`, `quantity`, `spot_shocks`, `vol_shocks`, `days_forward`
-
-#### `get_volatility_cone`
-
-Where today's implied vol sits inside this name's own history of REALIZED vol, horizon by horizon. 'IV is 30' means nothing until you know this underlying's 30-day realized vol has spent two years between 18 and 55. Reports independent_windows next to each percentile, because rolling windows overlap and the observation count overstates the confidence by roughly the horizon.
-
-**Required:** `prices`\
-**Optional:** `horizons`, `current_implied`
-
-#### `screen_option_contracts`
-
-Filter a published option chain by side, calendar maturity, absolute delta, minimum bid, quote age and spread. Rank the matching contracts with deterministic tie breaks. Quote age and spread are liquidity proxies and do not guarantee execution.
-
-**Required:** `chain_ref`\
-**Optional:** `option_type`, `min_days`, `max_days`, `min_abs_delta`, `max_abs_delta`, `target_abs_delta`, `min_bid`, `max_relative_spread`, `max_quote_age_seconds`, `rank_by`, `limit`
-
-#### `simulate_delta_hedge`
-
-What a delta-hedged short option actually earns when the vol you sold at is not the vol that shows up. The expectation is known in closed form; the DISPERSION is not, and it is what decides whether the trade is sized correctly. Discrete hedging error scales as 1/sqrt(n_hedges), so going from daily to twice-daily cuts the standard deviation by 29% rather than by half while doubling the transaction cost -- that tradeoff is the reason to simulate rather than compute.
-
-**Required:** `spot`, `strike`, `time_to_expiry`, `implied_vol`, `realized_vol`\
-**Optional:** `risk_free_rate`, `option_type`, `n_hedges`, `n_paths`, `transaction_cost_bps`, `seed`
-
-#### `stress_option_book`
-
-Reprice a signed European option and stock book under the Cartesian product of spot moves, IV shifts and elapsed days, up to 256 scenarios. Report liquidation costs, cash settlement at first expiry and worst net P&L.
-
-**Required:** `options`, `spots`\
-**Optional:** `rates`, `dividend_yields`, `valuation_date`, `underlying_units`, `spot_shocks`, `volatility_shifts`, `elapsed_days`, `cost_per_contract`, `stock_cost_bps`
 
 ---
 

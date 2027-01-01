@@ -200,12 +200,9 @@ RUNTIME_DESCRIPTIONS: Dict[str, str] = {
         "what it is a proxy for and how it fails."
     ),
     "derivatives": (
-        "Price an option and understand what holding it does to you: the "
-        "second-order greeks, multi-leg payoffs, the consistency of a quoted "
-        "surface, what the market is pricing as a move, and what a delta "
-        "hedge costs to run. Takes quotes as arguments rather than fetching "
-        "a chain -- this library has no options data provider, and a tool "
-        "that pretended to would compute a chain that does not exist."
+        "Price European, American and path-dependent options and interest rate swaps. "
+        "Use local chain snapshots to study volatility, forward bounds and box financing. "
+        "Measure book risk, attribute P&L and size constrained hedges."
     ),
     "delta_one": (
         "Which instrument is the cheapest way to own or hedge this "

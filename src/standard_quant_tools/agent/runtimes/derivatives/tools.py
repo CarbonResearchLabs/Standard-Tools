@@ -1,24 +1,9 @@
-"""
-The `derivatives` runtime: what an option is worth and what holding it does
-to you.
+"""Option pricing, surfaces, positions and hedge simulations.
 
-Pricing, the greeks that explain why a hedged book still loses money, the
-consistency of a quoted surface, and what a hedge costs to run. Nothing here
-fetches an option chain -- the library has no options data provider, and a
-tool that pretended to would compute a chain that does not exist. Quotes
-come in as arguments, which also means the same tools work on a hypothetical
-surface, which is most of what they are used for.
-
-THE FUNCTIONS ARE THIN, and deliberately so. Every number comes from
-`analysis/derivatives.py`; this module converts JSON-shaped arguments into
-what those expect and wraps the answer in a typed result. It computes
-nothing, because a second implementation is a second thing to keep correct.
-
-RESULTS ARE TYPED rather than passed through as dicts. The MCP server builds
-its structured-output schema from the return annotation, so an untyped return
-means a client receives JSON it has no schema for -- and on this surface the
-schema is carrying real information, like the fact that `vega` is per
-volatility POINT.
+Single-contract tools take explicit market inputs. Published local chain
+references are handled by the chain, strip and surface tools. Calculations
+live in the analysis package. The server uses typed return annotations
+to build the output schema, including units such as vega per volatility point.
 """
 
 from __future__ import annotations
@@ -301,7 +286,7 @@ __all__ = [
 
 
 def get_option_pricing(input_data: OptionPricingInput) -> OptionPricingResult:
-    """Black-Scholes-Merton price and Greeks for a European option (European exercise only)."""
+    """Price under the selected model. American exercise requires the binomial tree."""
     logger.debug(
         "[option_pricing] %s  S=%.4f K=%.4f T=%.4f r=%.4f sigma=%.4f q=%.4f",
         input_data.option_type,

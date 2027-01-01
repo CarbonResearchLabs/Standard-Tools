@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-31 — Derivatives pricing, financing and risk
+
+- Added American implied volatility and exercise diagnostics, discrete
+  path pricing, box financing, whole-lot hedge planning and fixed versus
+  floating swap valuation. The 13 runtimes expose 304 tools, including
+  27 in derivatives.
+- Added a C++ path reduction kernel with a NumPy fallback. Reused the
+  existing lattice, option book and snapshot validators across tools.
+- Reused expiry and fee calculations across scenarios and tightened
+  binomial step, timestamp and underflow handling.
+
 ## 2026-12-31 — Market data validation and runtime fixes
 
 - Fixed audit replay of published panels and external dataset registrations.

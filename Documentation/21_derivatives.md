@@ -7,17 +7,13 @@
 
 # <img src="assets/chip-21.svg" height="28" alt=""> Derivatives
 
-Twenty-one tools for what an option is worth and what holding it does to you.
-Pricing under four models, the second-order greeks that explain why a
-delta-hedged book still loses money, the internal consistency of a quoted
-surface, and what a hedge actually costs to run.
+Twenty-seven tools cover option pricing, chains, hedging, book risk and
+fixed versus floating interest rate swaps.
 
-`12_options.md` is the reference for `analysis/options.py`: Black-Scholes-Merton
-pricing, greeks and implied volatility as library functions, with the unit
-conventions and the no-arbitrage bound check spelled out. The other three
-models `get_option_pricing` offers — Black-76, Bachelier, the binomial lattice
-— live in `analysis/pricing.py` and are described here. This document is about
-everything that happens after a price exists.
+For European Black-Scholes-Merton prices, Greeks and implied volatility,
+see [Options](12_options.md). For Black-76, Bachelier or a binomial
+lattice use `get_option_pricing`. The examples below use the same
+typed dispatcher as the other derivatives tools.
 
 ## Option chains and surfaces
 
@@ -106,6 +102,162 @@ Two additional studies use the observed strike grid directly.
 identifies multiple contracts, so the OHLCV route refuses to merge
 them into one price history. The local chain workflow requires quotes
 and terms supplied by the caller.
+
+## Exercise and implied volatility
+
+Use the observed premium to infer American volatility. To study early
+exercise at a specified volatility, use the same terms and supply that
+volatility directly.
+
+```python
+from standard_quant_tools.agent.runtimes import resolve
+
+derivatives = resolve("derivatives")
+terms = dict(spot=100.0, strike=105.0, option_type="put",
+             time_to_expiry=0.5, risk_free_rate=0.05, dividend_yield=0.0)
+iv = derivatives.dispatch("american_implied_volatility",
+                          dict(terms, option_price=8.0, steps=400))
+exercise = derivatives.dispatch("analyze_american_exercise",
+                                dict(terms, volatility=0.20, steps=400))
+```
+
+Both calls reuse the binomial pricer. The early exercise premium compares
+American and European prices at the same resolution. Compare
+`continuation_value` with `intrinsic_value` to see the choice at inception.
+The rate, volatility and continuous dividend yield are annual decimals.
+A known cash dividend requires a different model.
+
+Check `at_bound` before using an implied volatility. A bound can leave
+the answer unidentified. `converged` on the inversion describes the
+numerical solve. Check `grid_converged` separately. It tests the price
+change at twice the steps and the European lattice error against
+`grid_tolerance`, an absolute price tolerance. Choose 10 to 2,000 steps.
+An off-grid American quote can fail the fit even if it passes the price
+bounds. The search stops at 500% annual volatility.
+
+## Discrete path pricing
+
+```python
+asian = derivatives.dispatch("price_path_dependent_option", dict(
+    terms, payoff="asian_arithmetic", volatility=0.20,
+    observations=[0.05, 0.25, 0.5], pairs=16384, seed=20))
+knockout = derivatives.dispatch("price_path_dependent_option", dict(
+    terms, payoff="down_out", barrier=85.0, volatility=0.20,
+    observations=90, pairs=16384, seed=20))
+```
+
+The risk-neutral lognormal model takes a count of equally spaced future
+observations or strictly increasing positive year fractions ending at
+expiry. Arithmetic and geometric Asians average future fixings only.
+The fixed-strike `lookback` uses the monitored maximum for a call and
+minimum for a put. Lookbacks and `up_in`, `up_out`, `down_in` and
+`down_out` barriers include inception. Touching counts. Crossings
+between observations do not count. There is no rebate.
+
+Each independent draw produces two antithetic paths. Standard errors
+use the pair averages. `asian_arithmetic` uses a geometric Asian control
+and returns the raw estimate and error for comparison. `asian_geometric`
+also reports its analytical reference. Delta uses the same draws at
+spot bumps of ±0.1%. Check warnings about rare payoffs and bumps that
+cross the barrier. A sampling interval cannot account for a different
+monitoring convention or a misspecified model.
+
+## Synthetic forwards and box financing
+
+Pass the reference from `build_option_chain` to the same runtime.
+
+```python
+def financing(chain_ref):
+    return derivatives.dispatch("analyze_option_financing", dict(
+        chain_ref=chain_ref, expiry_days=30, strike_steps=2,
+        fee_per_contract=0.50, max_quote_age_seconds=15.0,
+        max_leg_skew_seconds=2.0, limit=10))
+```
+
+At the nearest expiry the tool pairs each call with its put. It uses
+opposite sides of the quotes and includes opening fees. The intersection
+of the resulting forward intervals runs from `forward_lower` to
+`forward_upper` when `common_forward` is true. `model_outside_pairs`
+counts individual intervals that exclude the supplied carry forward.
+Check clock skew, carry assumptions, contract terms and the underlying
+spread before interpreting a discrepancy.
+
+To compare both sides of an observed forward, supply `forward_quote` with
+`underlying`, `expiry`, `as_of`, `bid` and `ask`. Match the chain underlying
+and exact option expiry. Both timestamps need time zones. Use the time the
+quoted market was known and apply the same age limit as for the options.
+When using [Databento BBO on interval](https://databento.com/docs/schemas/bbo),
+`ts_recv` marks the interval end. `ts_event` belongs to the last trade.
+Allow for actual publication latency when choosing the cutoff.
+
+`forward_comparison` counts synthetic asks below the forward bid,
+synthetic bids above the forward ask and intervals overlapping the
+forward range. Touching counts as overlap. `joint_overlap` requires one
+price consistent with all compared intervals and the observed forward.
+It is null when no pair passes the skew limit against the observed quote.
+These exclusions leave the four-leg box sample unchanged.
+
+A box joins strikes separated by `strike_steps` intervals on the
+matched grid. At each eligible pair the tool uses four opening fees and
+ranks boxes by the gap between borrowing and lending rates. For time
+`T` in years and width times multiplier `W`, the continuously compounded
+rates are `log(W / credit) / T` and `log(W / debit) / T` respectively.
+Nonpositive cash amounts are excluded. A fixed payoff assumes European
+exercise, identical deliverables and matching settlement. Early assignment,
+depth, margin and execution latency can change the economics.
+
+## Integer hedge orders
+
+```python
+plan = derivatives.dispatch("plan_option_hedge", dict(
+    spots={"ABC": 100.0}, rates={"ABC": 0.05},
+    options=[dict(underlying="ABC", option_type="put", strike=105.0,
+                  volatility=0.20, time_to_expiry=0.5,
+                  multiplier=100.0, quantity=2.0)],
+    hedges=[dict(name="stock", underlying="ABC", lot_size=5,
+                 max_buy_lots=30, max_sell_lots=30, cost_per_unit=0.01)],
+    weights={"delta_units": 1.0}, max_cost=2.0,
+    max_gross_notional=15000.0))
+```
+
+Stock candidates omit option terms. Option candidates include the terms
+and multiplier of a contract. The planner uses European model marks,
+keeps each underlying separate and minimizes weighted absolute deviations
+from targets plus `cost_weight` times estimated costs. The default weights
+cover delta and gamma for a 1% spot shock and vega for one volatility
+point. A supplied weight map replaces them. Unspecified targets are zero.
+
+Fees apply per share or contract. Basis-point costs use trade value.
+The gross limit counts spot times absolute controlled units, including
+option multipliers. No trade is a feasible choice. Review the residuals
+and limits. Large searches can return `exhaustive=False`, so the plan
+may admit improvements. Use `stress_option_book` for full repricing.
+
+## Fixed versus floating swaps
+
+```python
+period = dict(start_date="2027-01-01", end_date="2028-01-01")
+swap = derivatives.dispatch("price_interest_rate_swap", dict(
+    valuation_date="2026-12-31", notional=1_000_000.0, direction="pay_fixed",
+    fixed_rate=0.04, fixed_day_count="30/360", floating_day_count="ACT/360",
+    fixed_periods=[period], floating_periods=[period],
+    discount_curve={"2028-01-01": 0.045}))
+```
+
+Supply adjusted dates and contiguous accruals with matching leg endpoints.
+The floating leg uses simple term resets. Compounded overnight coupons are
+outside this model. Payments on or before valuation have settled. For each
+unpaid past reset supply the observed `fixing` excluding any `spread_bps`.
+An omitted same-day fixing uses a projection with a warning.
+
+Curves map dates to continuously compounded ACT/365F zero rates. The
+pricer interpolates log discount factors and refuses extrapolation. Pass
+`projection_curve` for separate forward rates. Dirty PV is the signed PV
+of unpaid coupons, clean PV removes signed accrued interest, and `par_rate`
+sets dirty PV to zero when there are remaining fixed payments.
+`fixed_coupon_pv01` uses a one basis point increase in the coupon. `dv01`
+uses a one basis point decrease across zero curves. The buckets split
+first-order risk by curve and node.
 
 ## The three misreadings these tools exist to prevent
 
@@ -441,6 +593,12 @@ expiry date with a common valuation date.
 | `stress_option_book` | Which joint shock costs the most after liquidation |
 | `attribute_option_pnl` | How much of the move came from Greeks, residual repricing and changes in mark basis |
 | `find_gamma_crossings` | Where net signed gamma changes sign inside a bracket |
+| `american_implied_volatility` | Infer volatility from an American premium and check whether it is identifiable |
+| `analyze_american_exercise` | Compare immediate exercise, continuation and European value on the same grid |
+| `price_path_dependent_option` | Price discrete Asian, lookback and barrier contracts with sampling error |
+| `analyze_option_financing` | Compare synthetic forward intervals and four-leg box borrowing and lending rates |
+| `plan_option_hedge` | Size stock and option trades in whole lots with cost and notional limits |
+| `price_interest_rate_swap` | Value explicit fixed and floating coupons and measure risk by curve node |
 | `get_option_pricing` | What is this option worth, under four models — and only the binomial lattice takes `american=true`. A dividend yield or borrow rate may be negative within plus or minus ten, on every tool here, because a foreign rate or a convenience yield is one |
 | `get_implied_volatility` | What volatility reproduces this price. A price at the no-arbitrage bound has no identifiable volatility: every value at or below the true one reproduces it, so the result carries `at_bound`, `price_error` and a warning that the number is a ceiling |
 | `get_option_greeks` | How does the risk change — vanna, volga, charm, speed |

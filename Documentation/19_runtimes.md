@@ -57,7 +57,7 @@ shipped, generalized to the rest of the surface.
 | `equity` | 20 | `stock_selection`, `fundamentals` | Shareholder returns, liquidity screens, participation, rotation, earnings reactions, price factors, sector maps, scoring, evaluation and company fundamentals. |
 | `modeling` | 41 | (one ordered pipeline) | Build, validate and score a model, and join point-in-time records onto its panel. Lives in `modeling/agent`. |
 | `microstructure` | 17 | `microstructure` | What the market will charge you to trade — measured from ticks, or estimated from bars. |
-| `derivatives` | 21 | `derivatives` | Local option chains, screening, volatility surfaces, implied distributions and variance, pricing, hedging, scenario risk, P&L attribution and gamma crossings. |
+| `derivatives` | 27 | `derivatives` | Local option chains, screening, surfaces, implied distributions and variance, exercise, path pricing, box financing, hedging, scenario risk, P&L attribution, gamma crossings and swap valuation. |
 | `delta_one` | 18 | `delta_one` | Which instrument is the cheapest way to own or hedge an exposure: carry, basis, curves, rolls, hedge sizing and instrument comparison. Takes quotes as arguments; there is no futures provider. |
 | `feature_lab` | 11 | (one exploratory surface) | Interrogate the features of a built dataset, before and independently of fitting. Lives in `modeling/agent`. |
 
@@ -185,7 +185,7 @@ a changelog nobody reads, embedded in an error message everybody does.
 same partition, over the protocol. This is not only a context-budget
 decision, though the budget forced it: at roughly 3,000 bytes per tool over
 the wire at full detail, the 180,000-byte session ceiling the server used to
-enforce buys about 59 tools and the library has 298, so the whole surface
+enforce buys about 59 tools and the library has 304, so the whole surface
 stopped fitting in one session well before it stopped growing.
 
 What it buys beyond the bytes is that the boundary now holds in three
@@ -374,7 +374,7 @@ Two `meta` tools exist because of the same concern the runtimes address.
 
 `describe_tool` reports one tool's arguments, result fields, owning runtime,
 and whether calling it fetches or writes. The alternative was loading all
-298 schemas — which is exactly what the MCP category budget exists to avoid,
+304 schemas — which is exactly what the MCP category budget exists to avoid,
 so a narrowly-scoped agent could not learn about a tool it had heard of
 without paying for every tool it had not. It answers for any runtime,
 because describing a tool is not calling it.

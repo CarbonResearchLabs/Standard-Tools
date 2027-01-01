@@ -40,6 +40,7 @@
 
 namespace py = pybind11;
 void bind_option_surface(pybind11::module_& m);
+void bind_option_paths(pybind11::module_& m);
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -470,6 +471,7 @@ static py::dict hurst_result_to_dict(const sqt::HurstResult& r) {
 PYBIND11_MODULE(_sqt_core, m) {
     bind_equity_liquidity(m);
     bind_option_surface(m);
+    bind_option_paths(m);
     m.doc() =
         "SQT C++ core — high-performance implementations of computationally "
         "intensive functions.  Import via the public Python modules; do not "

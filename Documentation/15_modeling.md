@@ -7,8 +7,8 @@
 
 # <img src="assets/chip-15.svg" height="28" alt=""> Modeling Runtime (`standard_quant_tools.modeling`)
 
-A second, independent runtime alongside the 246-tool
-`standard_quant_tools.agent` analysis/backtest surface — not tool #246.
+A second, independent runtime alongside the 252-tool
+`standard_quant_tools.agent` analysis/backtest surface — not tool #252.
 This document explains why that split exists, what is built, and what is
 deliberately deferred.
 
@@ -19,13 +19,13 @@ deliberately deferred.
 `agent/tools.py`'s `TOOL_CATEGORY` router and `Multi_Agent_Implementation/`'s
 worker split (see
 [Documentation/13_agent_orchestration.md](13_agent_orchestration.md))
-exist specifically because handing an LLM 246 similarly-shaped tools on
+exist specifically because handing an LLM 252 similarly-shaped tools on
 every call causes selection ambiguity. Fitting/validating/registering a
 statistical model doesn't fit that surface's shape at all — it isn't a
 point-in-time snapshot (`analyze_stock_risk`) or a single backtest run
 (`run_sma_backtest`); it's a small, ordered pipeline (build data → fit →
 validate → register → score) that needs its own vocabulary. Adding it as
-tool #246 would make the ambiguity problem worse, not better.
+tool #252 would make the ambiguity problem worse, not better.
 
 So `standard_quant_tools.modeling` is a **second registry**:
 `modeling.agent.get_modeling_tools()` / `modeling.agent.modeling_dispatch()`,
@@ -41,7 +41,7 @@ core stays one thing; only the agent-facing vocabulary is separate.
            ┌──────────────┴──────────────┐
            │                              │
      agent.get_agent_tools()      modeling.agent.get_modeling_tools()
-    (246 tools, 11 runtimes)     (41 tools, one pipeline)
+    (252 tools, 11 runtimes)     (41 tools, one pipeline)
            │                              │
            └──────────────┬───────────────┘
                           │
@@ -397,7 +397,7 @@ own worker for the same reason.
 
 `Implementation/{Anthropic,OpenAI,Gemini}/Agent_Model_Builder.py` runs the
 whole pipeline as a single agent, on all three providers. It is the one
-example script that does not use the 246-tool surface: it passes
+example script that does not use the 252-tool surface: it passes
 `registry="modeling"` to `run_agent()`, which loads all thirty-eight
 schemas and `modeling_dispatch` together.
 
@@ -5088,7 +5088,7 @@ three-block calibration make one "fit" of the spec cost seven.
 `run_model_experiment` answers "how did this model do out-of-sample."
 It doesn't answer "does this work as a trading strategy" — that requires
 an actual backtest, and this codebase already has one
-(`run_signal_panel_backtest`, in the *other* 246-tool surface).
+(`run_signal_panel_backtest`, in the *other* 252-tool surface).
 `modeling.bridge.oos_predictions_to_signal_panel` connects the two, and
 `backtest_model_signal` is the tool over it: given a `model_id` and
 nothing else about the task, it publishes a `signal_panel` reference that
@@ -5653,13 +5653,13 @@ own `ValidationError`).
 
 Every modeling tool call routed through
 `modeling.agent.modeling_dispatch` writes a `DecisionRecord`, using the
-same `audit._run_and_record` the 246-tool surface uses — no parallel audit
+same `audit._run_and_record` the 252-tool surface uses — no parallel audit
 implementation.
 
 `audit.verify_replay` covers **both** surfaces: it resolves a record's tool
 against the agent registry and then the modeling registry. (Each is looked
 up lazily, since both tool packages import the audit package, and the
-modeling runtime is deliberately independent of the 246-tool surface rather
+modeling runtime is deliberately independent of the 252-tool surface rather
 than importable from it.)
 
 Replay comparison for modeling is **semantic**, not literal. Modeling mints

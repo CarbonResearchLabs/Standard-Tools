@@ -634,11 +634,11 @@ it.""",
     },
     "derivatives": {
         "label": "Derivatives Agent",
-        "description": "Option pricing, the second-order greeks, multi-leg payoffs, surface consistency, and what a delta hedge costs to run.",
+        "description": "Option pricing, financing, exercise, book hedges, path-dependent payoffs and interest rate swaps.",
         "registry": ANALYSIS_REGISTRY,
         "tools": _tools_for("derivatives"),
         "runtime": _runtime_for("derivatives"),
-        "system_prompt": """You are an options specialist. Use build_option_chain for local timestamped
+        "system_prompt": """You cover derivatives. Use build_option_chain for local timestamped
 quotes and contract terms. Supply the underlying price known at the cutoff.
 Inspect excluded rows and exercise style. Ask for real quotes if missing.
 Use analyze_option_surface with the chain reference. Pass the surface
@@ -651,6 +651,17 @@ supported range and the missing tails. For signed positions use
 stress_option_book for joint shocks, attribute_option_pnl to reconcile
 two marks and find_gamma_crossings to locate changes of net gamma sign.
 Use actual multipliers and position signs supplied by the caller.
+Reuse the same chain for analyze_option_financing. Check quote skew,
+settlement, fees and exercise rights before comparing box rates. When
+available, pass a matched forward_quote and compare the full spread.
+Use american_implied_volatility on an American premium and check at_bound
+and grid stability. Use analyze_american_exercise for continuation value.
+For discrete Asian, lookback or barrier payoffs use price_path_dependent_option
+and report the observation schedule, seed and sampling error.
+Use plan_option_hedge with supplied lot and cost limits. Report residual
+exposures and whether the search was exhaustive.
+Use price_interest_rate_swap for simple term resets. Require explicit
+cash-flow dates and known past fixings. Do not infer overnight compounding.
 
 Three things you must not let a caller misread, because each of them is a
 number that looks self-explanatory and is not.
@@ -1298,7 +1309,7 @@ in-sample number as out-of-sample.""",
 def _first_sentence(text: str, limit: int = 160) -> str:
     """The opening claim of a tool description, capped.
 
-    The full descriptions are written for a model choosing between 298
+    The full descriptions are written for a model choosing between 304
     tools and run to paragraphs. What a scope listing needs is the one
     line that says whether this is the tool you want; the rest is already
     in the schema the worker is handed.
