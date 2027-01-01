@@ -13,9 +13,9 @@ import pytest
 from standard_quant_tools.analysis import (
     book_risk,
     option_book,
-    options_batch,
 )
 from standard_quant_tools.analysis import option_hedging as planner
+from standard_quant_tools.analysis import options_batch
 from standard_quant_tools.error import ValidationError
 
 

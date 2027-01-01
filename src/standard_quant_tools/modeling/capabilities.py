@@ -34,9 +34,9 @@ from .specs import (
     EstimatorSpec,
     PreprocessingSpec,
     SearchSpec,
-    ValidationSpec,
 )
 from .specs import TargetSpec as TargetSpec
+from .specs import ValidationSpec
 from .targets.registry import list_targets
 from .validation import search as _search
 

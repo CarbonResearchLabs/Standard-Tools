@@ -49,8 +49,9 @@ from ..adapters import available_tasks, headline_metrics
 from ..analysis import build_feature_report
 from ..assets import fetch_plan
 from ..capabilities import modeling_capabilities
-from ..dataset.builder import SPEC_HASH_VERSION, dataset_spec_hash
+from ..dataset.builder import SPEC_HASH_VERSION
 from ..dataset.builder import build_dataset as _build_dataset
+from ..dataset.builder import dataset_spec_hash
 from ..dataset.derived import feature_source_ids, recorded_expressions
 from ..dataset.integrity import (
     DATA_HASH_VERSION,
@@ -61,11 +62,13 @@ from ..dataset.integrity import (
 from ..dataset.lags import lag_column_name, parse_lag_column
 from ..dataset.records import (
     is_external,
+)
+from ..dataset.records import load_dataset_panel as _load_dataset_panel
+from ..dataset.records import (
     read_dataset_meta,
     recorded_features,
     verified_dataset_spec,
 )
-from ..dataset.records import load_dataset_panel as _load_dataset_panel
 from ..engine import refuse_duplicate_entity_dates
 from ..engine import run_experiment as _run_experiment
 from ..features.registry import list_features as _list_features

@@ -1565,7 +1565,7 @@ static void test_panel_matches_individual_tickers() {
         const auto off = i * bars;
         const auto one = sqt::technical_indicators(
             high.data() + off, low.data() + off, close.data() + off, bars, cfg);
-        const auto matches = [i](const auto& panel, const auto& row) {
+        const auto matches = [=](const auto& panel, const auto& row) {
             return row.size() * tickers == panel.size() &&
                 std::memcmp(panel.data() + i * row.size(), row.data(),
                             row.size() * sizeof(double)) == 0;

@@ -135,7 +135,9 @@ from standard_quant_tools.data.quality import (
 from standard_quant_tools.data.ratios import implausible_value_warnings
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.indicators.momentum import rsi, stochastic_oscillator
-from standard_quant_tools.indicators.panel import _uses_native_panel
+from standard_quant_tools.indicators.panel import (
+    _uses_native_panel,
+)
 from standard_quant_tools.indicators.panel import (
     technical_indicators_panel as _technical_indicators_panel,
 )

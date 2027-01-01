@@ -6,7 +6,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from standard_quant_tools.agent._tool_definitions import tool_registry
 from standard_quant_tools.agent.runtimes.handoff import publish, resolve
-from standard_quant_tools.equity.total_returns import DividendBasis, PriceBasis
+from standard_quant_tools.equity.total_returns import (
+    DividendBasis,
+    PriceBasis,
+)
 from standard_quant_tools.equity.total_returns import (
     build_equity_total_returns as _returns,
 )

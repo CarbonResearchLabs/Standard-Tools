@@ -328,10 +328,9 @@ from .runtimes.data.results import (
     FetchResult,
     FinancialRatiosResult,
     RatioComparisonResult,
-    VendorExtractResult,
-    VendorPreflightResult,
 )
 from .runtimes.data.results import TemporalContractResult as DataTemporalContractResult
+from .runtimes.data.results import VendorExtractResult, VendorPreflightResult
 from .runtimes.delta_one.models import (
     BasisDislocationInput,
     BasisHistoryInput,
@@ -446,18 +445,20 @@ from .runtimes.equity.fundamentals_models import (
     CorporateActionsResult,
     EarningsDatesInput,
     EarningsDatesResult,
-    PeerComparisonInput,
-    PeerComparisonResult,
-    StatementsInput,
-    StatementsResult,
-    TearsheetInput,
-    TearsheetResult,
 )
 from .runtimes.equity.fundamentals_models import (
     FundamentalsInput as EquityFundamentalsInput,
 )
 from .runtimes.equity.fundamentals_models import (
     FundamentalsResult as EquityFundamentalsResult,
+)
+from .runtimes.equity.fundamentals_models import (
+    PeerComparisonInput,
+    PeerComparisonResult,
+    StatementsInput,
+    StatementsResult,
+    TearsheetInput,
+    TearsheetResult,
 )
 from .runtimes.equity.liquidity_tools import EquityLiquidityInput, EquityLiquidityResult
 from .runtimes.equity.models import (
@@ -662,6 +663,9 @@ from .runtimes.research.var_tools import (
     VarBacktestResult,
     VarForecastInput,
     VarForecastResult,
+)
+from .tools import (
+    simulate_delta_hedge,  # backtest strategies; risk & technical analysis; screening & factors; statistical tools; advanced strategies; portfolio & sizing; supplementary tools; LLM wiring
 )
 from .tools import (
     TOOL_CATEGORY,
@@ -905,7 +909,6 @@ from .tools import (
     screen_factor_candidates,
     screen_option_contracts,
     select_allocation_rule,
-    simulate_delta_hedge,  # backtest strategies; risk & technical analysis; screening & factors; statistical tools; advanced strategies; portfolio & sizing; supplementary tools; LLM wiring
     size_futures_hedge,
     solve_forward_carry,
     stress_option_book,

@@ -72,9 +72,10 @@ from standard_quant_tools.portfolio.portfolio import (
 
 from .._json_safe import preview_cell
 from .._shared import parse_date_keys, parse_iso_date
-from ..handoff import _vendor_provenance, publish, publish_external, resolve
+from ..handoff import _vendor_provenance
 from ..handoff import describe as _handoff_describe
 from ..handoff import parse as _parse_ref
+from ..handoff import publish, publish_external, resolve
 from .models import (
     BuildDataBundleInput,
     CompareRatioFramesInput,

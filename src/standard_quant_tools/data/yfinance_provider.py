@@ -37,6 +37,9 @@ from standard_quant_tools.error import (
 from ._cache import (
     _is_historical,
     _norm_cache_bound,
+)
+from ._cache import _norm_date as _norm_date
+from ._cache import (
     _normalize_ohlcv_index,
     _read_cached_ohlcv,
     _safe_parquet_path,
@@ -46,7 +49,6 @@ from ._cache import (
     inclusive_end_timestamp,
     trim_to_inclusive_end,
 )
-from ._cache import _norm_date as _norm_date
 from ._retry import retry
 from .adjustment import stamp_adjustment
 from .bar_hygiene import (
