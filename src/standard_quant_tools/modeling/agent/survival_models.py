@@ -39,8 +39,26 @@ class PredictSurvivalCurveInput(BaseModel):
     model_config = ConfigDict(protected_namespaces=(), extra="forbid")
 
     model_id: str = Field(..., description="An id returned by run_model_experiment.")
-    as_of: str = Field(..., description="Date YYYY-MM-DD to score as of.")
+    as_of: str = Field(
+        ...,
+        description=(
+            "Decision timestamp, e.g. 2026-03-04T14:00:00Z, or YYYY-MM-DD "
+            "for the whole day. For a timed query use the same timezone "
+            "awareness as the scoring panel."
+        ),
+    )
     universe: List[str] = Field(..., min_length=1)
+    scoring_dataset_id: Optional[str] = Field(
+        None,
+        min_length=1,
+        description=(
+            "Required for a model trained on a registered external panel, "
+            "including build_execution_panel. Supply a new registered dataset "
+            "with the same feature names and interval. Include decisions "
+            "with unknown outcomes. Target and event values may be null "
+            "and are excluded from the scoring inputs."
+        ),
+    )
     lookback_days: int = Field(
         400,
         gt=0,

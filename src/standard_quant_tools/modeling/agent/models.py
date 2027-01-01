@@ -639,6 +639,16 @@ class ScoreModelInput(BaseModel):
     model_config = ConfigDict(protected_namespaces=(), extra="forbid")
 
     model_id: str = Field(..., description="An id returned by run_model_experiment.")
+    scoring_dataset_id: Optional[str] = Field(
+        None,
+        min_length=1,
+        description=(
+            "For a model trained on a registered panel, supply a registered "
+            "dataset with the same feature columns and interval for the scoring "
+            "window. Only features available as of the decision time are used. "
+            "Omit for models that rebuild their features from bars."
+        ),
+    )
     as_of: str = Field(
         ...,
         description="Session date YYYY-MM-DD or ISO decision timestamp to score as of. Include the offset for intraday UTC conversion.",
@@ -1038,10 +1048,10 @@ class MonitorModelInput(BaseModel):
     outcomes_ref: Optional[str] = Field(
         None,
         description=(
-            "Optional: an artifact or sqt:// reference holding `entity` and "
-            "`realized` (and `date` when the predictions span several dates) "
-            "for the scored rows. With it the realized cross-sectional rank IC "
-            "is reported beside the validation's."
+            "An sqt://predictions reference from attach_model_outcomes, or a "
+            "local artifact with entity and realized (or target). Include date "
+            "for multiple scoring dates. Reports realized cross-sectional rank "
+            "IC against the validation sample."
         ),
     )
 
@@ -1198,8 +1208,8 @@ class DatasetColumn(BaseModel):
     id: str = Field(
         ...,
         description=(
-            "The catalog id the column was computed from. For an external "
-            "panel, the column's own name: it has no catalog definition."
+            "Catalog id, derived.<operator> for an expression (params.inputs "
+            "names both inputs), or the column name on an external panel."
         ),
     )
     params: Dict[str, Any] = Field(

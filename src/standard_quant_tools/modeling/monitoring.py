@@ -217,19 +217,34 @@ def realized_ic(
     `outcomes` carries `entity` and `realized`, and `date` when the
     predictions span more than one; joined on what both carry.
     """
-    if "entity" not in outcomes.columns or "realized" not in outcomes.columns:
+    value = "realized" if "realized" in outcomes else "target"
+    if "entity" not in outcomes.columns or value not in outcomes.columns:
         raise ValidationError(
-            "outcomes need `entity` and `realized` columns (and `date` when the "
+            "outcomes need `entity` and `realized` or `target` columns (and `date` when the "
             "predictions span several dates)."
         )
+    if not {"date", "entity", "prediction"}.issubset(predictions):
+        raise ValidationError("predictions need date, entity and prediction columns.")
+    if "date" not in outcomes and predictions["date"].nunique() > 1:
+        raise ValidationError("Outcomes need date when predictions span several dates.")
     keys = ["entity"] + (["date"] if "date" in outcomes.columns else [])
-    joined = predictions.merge(outcomes, on=keys, how="inner")
+    # A published frame also carries the producer's predictions. Only the
+    # scored model supplies predictions for this comparison.
+    left = predictions[["date", "entity", "prediction"]]
+    right = outcomes[[*keys, value]].rename(columns={value: "realized"})
+    if left[keys].isna().any().any() or right[keys].isna().any().any():
+        raise ValidationError("Missing entity or date in the monitoring join keys.")
+    if left.duplicated(keys).any() or right.duplicated(keys).any():
+        raise ValidationError(
+            "Expected one prediction and outcome per entity and date."
+        )
+    joined = left.merge(right, on=keys, how="inner")
     # A row is matched when it has both a prediction and a finite outcome:
     # a row with no prediction was not scored, and ranking the outcomes
     # with it included would move the ranks of the rows that were.
     joined = joined[
         np.isfinite(joined["realized"].to_numpy(dtype=float))
-        & ~np.isnan(joined["prediction"].to_numpy(dtype=float))
+        & np.isfinite(joined["prediction"].to_numpy(dtype=float))
     ]
     if len(joined) < 3:
         raise ValidationError(

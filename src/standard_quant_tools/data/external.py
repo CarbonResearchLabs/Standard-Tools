@@ -50,12 +50,17 @@ from __future__ import annotations
 import hashlib
 import os
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
-from standard_quant_tools._containment import is_within, is_within_any
+from standard_quant_tools._containment import (
+    is_within,
+    is_within_any,
+    require_within_any,
+)
 from standard_quant_tools._env import env_paths
 from standard_quant_tools.error import ValidationError
 
@@ -307,12 +312,12 @@ def _widen_hint() -> str:
     )
 
 
-def _read_refusal(text: str, roots: Sequence[Path]) -> ValidationError:
+def _read_message(text: str, roots: Sequence[Path]) -> str:
     # The caller's own text is echoed and nothing derived from it: not the
     # resolved form (which would disclose where a link points) and not an
     # expansion. The same sentence whether or not the path exists, so the
     # fence answers no question about what lies outside it.
-    return ValidationError(
+    return (
         f"{text!r} is outside the directories external data may be read from "
         f"({_roots_text(roots)}). This process reads external data only from "
         f"its runs directory and the directories {EXTERNAL_DIRS_ENV} lists. "
@@ -320,8 +325,8 @@ def _read_refusal(text: str, roots: Sequence[Path]) -> ValidationError:
     )
 
 
-def _write_refusal(text: str) -> ValidationError:
-    return ValidationError(
+def _write_message(text: str) -> str:
+    return (
         f"{text!r} is outside the directories a converted extract may be "
         f"written to: the runs directory's {EXTRACTS_DIR!r} folder "
         f"({_extracts_root()}), where a relative name lands, and the "
@@ -385,12 +390,9 @@ def _fenced_read(text: str) -> Path:
     """
     roots = external_roots()
     lexical = Path(os.path.abspath(_local_text(text)))
-    if not is_within_any(lexical, _spellings(roots)):
-        raise _read_refusal(text, roots)
-    resolved = _follow(lexical, text)
-    if not is_within_any(resolved, roots):
-        raise _read_refusal(text, roots)
-    return resolved
+    refusal = partial(_read_message, text, roots)
+    require_within_any(lexical, _spellings(roots), refusal)
+    return require_within_any(_follow(lexical, text), roots, refusal)
 
 
 def _vetted_files(directory: Path, roots: Sequence[Path]) -> List[Path]:
@@ -485,11 +487,11 @@ def resolve_output_path(path: str) -> Path:
     configured = configured_external_dirs()
     allowed = (extracts,) + configured
     lexical = Path(os.path.abspath(local))
-    if not is_within_any(lexical, _spellings(allowed)):
-        raise _write_refusal(text)
-    resolved = _follow(lexical, text)
-    if not is_within_any(resolved, _unique_resolved(allowed)):
-        raise _write_refusal(text)
+    refusal = partial(_write_message, text)
+    require_within_any(lexical, _spellings(allowed), refusal)
+    resolved = require_within_any(
+        _follow(lexical, text), _unique_resolved(allowed), refusal
+    )
     _refuse_owned_stores(resolved, text, extracts)
     return resolved
 

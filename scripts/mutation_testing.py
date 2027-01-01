@@ -247,8 +247,8 @@ MUTATIONS: List[Mutation] = [
         # them, so no block reaches the wrap.
         "ic comparison: draw moving blocks instead of circular ones",
         SRC / "modeling/validation/comparison.py",
-        "    starts = rng.integers(0, n, (n_bootstrap, n_blocks))\n",
-        "    starts = rng.integers(0, n - span + 1, (n_bootstrap, n_blocks))\n",
+        "values, block_size, count, rng, circular=True, contiguous=False",
+        "values, block_size, count, rng, circular=False, contiguous=False",
         "tests/modeling/test_model_comparison.py",
     ),
     Mutation(

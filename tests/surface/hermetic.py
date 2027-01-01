@@ -16,10 +16,10 @@ baseline and every mutation of them re-tested the argument lookup and
 nothing else. `publish_fixtures` builds each once per session -- price,
 returns, score, signal and weight panels, a covariance, an equity curve and a
 trade log, a tick tape, quotes, registered order-book and order-event files,
-an indicator panel, a data bundle, a dataset, two ridge models and their
-predictions with outcomes -- and `published_baseline` substitutes them into a
-tool's
-synthesized input by field name, with a short table for the inputs whose
+an indicator panel, a data bundle, a dataset, two ridge models with point
+and interval predictions, a survival model trained from an execution tape,
+and a subsequent scoring window. `published_baseline` substitutes them into
+the synthesized input by field name, with a short table for inputs whose
 shape the schema cannot describe.
 """
 
@@ -439,6 +439,123 @@ def _call(runtime: str, tool: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     return resolve(runtime).dispatch(tool, arguments)
 
 
+def _publish_modeling_tapes(
+    directory: str, fx: Dict[str, Any], quotes: pd.DataFrame
+) -> None:
+    """Use one session's quotes for decision features and underlying marks."""
+    paths = fx["paths"]
+    book = (
+        quotes.iloc[:480]
+        .rename(columns={"bid_price": "bid", "ask_price": "ask"})
+        .reset_index(drop=True)
+    )
+    clock = quotes.index[: len(book)].tz_localize("UTC")
+    book["observed_at"] = clock
+    book["entity"] = SYMBOLS[0]
+    submitted = clock[::4] + pd.Timedelta("500ms")
+    ids = np.arange(len(submitted))
+    quantity = (ids % 4) + 1
+    orders = pd.DataFrame(
+        {
+            "order_id": ids,
+            "entity": SYMBOLS[0],
+            "submitted_at": submitted,
+            "observed_until": submitted + pd.Timedelta("3s"),
+            "quantity": quantity,
+            "side": np.where(ids % 2 == 0, "buy", "sell"),
+        }
+    )
+    fills = pd.DataFrame(
+        {
+            "order_id": ids,
+            "filled_at": submitted + pd.to_timedelta(250 * quantity, unit="ms"),
+            "quantity": quantity,
+            "price": np.where(
+                ids % 2 == 0, book["ask"].iloc[::4], book["bid"].iloc[::4]
+            ),
+        }
+    ).loc[ids % 5 != 0]
+    clock = clock[:16]
+    marks = pd.DataFrame(
+        {
+            "entity": SYMBOLS[0],
+            "observation_time": clock,
+            "available_time": clock,
+            "price": (book["bid"].iloc[:16] + book["ask"].iloc[:16]) / 2,
+        }
+    )
+    options = pd.DataFrame(
+        {
+            "entity": SYMBOLS[0],
+            "quote_time": clock[:-2],
+            "available_time": clock[:-2],
+            "expiry_time": clock[2:],
+            "implied_volatility": 0.22,
+        }
+    )
+    fx["variance_grid"] = [t.isoformat() for t in clock]
+    for name, frame in (
+        ("orders", orders),
+        ("fills", fills),
+        ("execution_quotes", book),
+        ("option_quotes", options),
+        ("underlying", marks),
+    ):
+        paths[name] = os.path.join(directory, f"{name}.parquet")
+        frame.to_parquet(paths[name], index=False)
+
+
+def _publish_survival_model(directory: str, fx: Dict[str, Any]) -> None:
+    """Train on completed order coverage, then score a new unlabeled window."""
+    training = _call(
+        "modeling",
+        "build_execution_panel",
+        {
+            "orders_path": fx["paths"]["orders"],
+            "fills_path": fx["paths"]["fills"],
+            "target_type": "time_to_fill",
+            "horizon": "3s",
+            "interval": "1s",
+        },
+    )
+    model = _call(
+        "modeling",
+        "run_model_experiment",
+        {
+            "dataset_id": training["dataset_id"],
+            "spec": {
+                "task": "survival",
+                "estimator": {"type": "discrete_hazard"},
+                "validation": {"train_window": 60, "test_window": 20, "min_folds": 1},
+            },
+        },
+    )
+    path = os.path.join(directory, "pending.parquet")
+    pd.DataFrame(
+        {
+            "entity": SYMBOLS[0],
+            "date": pd.date_range("2020-07-31T14:30:00Z", periods=2, freq="1s"),
+            "side": [1, -1],
+            "order_quantity": [1, 2],
+            "target": np.nan,
+            "event": np.nan,
+        }
+    ).to_parquet(path, index=False)
+    scoring = _call(
+        "modeling",
+        "register_external_panel",
+        {
+            "path": path,
+            "target_type": "time_to_fill",
+            "event_column": "event",
+            "horizon": 3,
+            "interval": "1s",
+        },
+    )
+    fx["survival_model_id"] = model["model_id"]
+    fx["scoring_dataset_id"] = scoring["dataset_id"]
+
+
 def publish_fixtures(directory: str) -> Dict[str, Any]:
     """Every reference, dataset, model and record id a baseline can name.
 
@@ -663,6 +780,8 @@ def publish_fixtures(directory: str) -> Dict[str, Any]:
     tape.reset_index().to_parquet(paths["tape"])
     paths["tape_csv"] = os.path.join(directory, "tape.csv")
     tape.reset_index().to_csv(paths["tape_csv"], index=False)
+    step("modeling_tapes", lambda: _publish_modeling_tapes(directory, fx, quotes))
+    step("survival_model", lambda: _publish_survival_model(directory, fx))
     for kind, path, name in (
         ("order_book_panel", paths["book"], "book"),
         ("order_event_panel", paths["events"], "events"),
@@ -783,7 +902,10 @@ def publish_fixtures(directory: str) -> Dict[str, Any]:
             ),
         )
         second_spec = dict(
-            spec, random_seed=12, estimator={"type": "ridge", "params": {"alpha": 5.0}}
+            spec,
+            random_seed=12,
+            estimator={"type": "ridge", "params": {"alpha": 5.0}},
+            intervals={"alpha": 0.1},
         )
         second = step(
             "model_2",
@@ -813,7 +935,12 @@ def publish_fixtures(directory: str) -> Dict[str, Any]:
                 lambda model_key=model_key, name=name: _call(
                     "modeling",
                     "attach_model_outcomes",
-                    {"model_id": fx[model_key], "run_id": "fx", "name": name},
+                    {
+                        "model_id": fx[model_key],
+                        "run_id": "fx",
+                        "name": name,
+                        "keep_intervals": model_key == "model_id_2",
+                    },
                 ),
             )
             for value in (out or {}).values():
@@ -1361,6 +1488,35 @@ def _hand_written(
         }
     if tool == "promote_model":
         return {"to_stage": "validated", "public_key_path": _DELETE}
+    if tool == "build_execution_panel":
+        return {
+            "orders_path": paths.get("orders"),
+            "fills_path": paths.get("fills"),
+            "quotes_path": paths.get("execution_quotes"),
+            "target_type": "future_markout",
+            "horizon": "3s",
+            "interval": "1s",
+            "horizon_bars": 3,
+            "max_quote_age": "2s",
+            "markout_horizon": "1s",
+        }
+    if tool == "implied_realized_variance_panel":
+        return {
+            "quotes_path": paths.get("option_quotes"),
+            "observations_path": paths.get("underlying"),
+            "observation_grid": fx.get("variance_grid"),
+            "horizon": 2,
+            "interval": "3s",
+        }
+    if tool == "predict_survival_curve":
+        return {
+            "model_id": fx.get("survival_model_id"),
+            "scoring_dataset_id": fx.get("scoring_dataset_id"),
+            "universe": SYMBOLS[:1],
+            "as_of": "2020-07-31T14:30:01Z",
+            "times": [0, 0.25, 0.5, 1, 3],
+            "include_matrix": True,
+        }
     if tool == "register_external_panel" and paths.get("panel"):
         return {
             "path": paths["panel"],
@@ -1567,8 +1723,10 @@ def _hand_written(
         }
     if tool == "run_cointegration_test":
         return {"symbol_b": "MSFT"}
-    if tool in ("score_predictions", "score_prediction_intervals") and outcomes:
+    if tool == "score_predictions" and outcomes:
         return {"predictions_ref": outcomes}
+    if tool == "score_prediction_intervals":
+        return {"predictions_ref": refs.get("predictions_with_outcomes_2")}
     if tool == "score_model":
         return {"as_of": "2021-09-30", "universe": SYMBOLS[:4]}
     if tool == "estimate_financing_cost":
@@ -1602,18 +1760,7 @@ def synth_kind(annotation: Any) -> str:
     """'str', 'list[str]', ... for the fields the substitution keys on."""
     import typing
 
-    ann = annotation
-    while True:
-        origin = typing.get_origin(ann)
-        if origin is typing.Annotated:
-            ann = typing.get_args(ann)[0]
-            continue
-        if origin is typing.Union:
-            options = [a for a in typing.get_args(ann) if a is not type(None)]
-            if len(options) == 1:
-                ann = options[0]
-                continue
-        break
+    ann = synth.unwrap_optional(annotation)
     if ann is str:
         return "str"
     if typing.get_origin(ann) in (list, typing.List):
@@ -1702,17 +1849,5 @@ def published_baseline(
 
 
 def _inner_model(annotation: Any) -> Optional[type]:
-    import typing
-
-    ann = annotation
-    while True:
-        origin = typing.get_origin(ann)
-        if origin is typing.Annotated:
-            ann = typing.get_args(ann)[0]
-            continue
-        if origin is typing.Union:
-            options = [a for a in typing.get_args(ann) if a is not type(None)]
-            if len(options) == 1:
-                ann = options[0]
-                continue
-        return ann if isinstance(ann, type) else None
+    ann = synth.unwrap_optional(annotation)
+    return ann if isinstance(ann, type) else None

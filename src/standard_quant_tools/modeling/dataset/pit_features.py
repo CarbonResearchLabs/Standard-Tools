@@ -205,6 +205,11 @@ def point_in_time_requests(
     for spec, definition, resolved in zip(specs, definitions, params):
         if definition.scope != FeatureScope.POINT_IN_TIME:
             continue
+        if spec.output_name in (EVENT_TIME, AVAILABLE_TIME, "_pit_row"):
+            raise ValidationError(
+                f"Point-in-time feature name {spec.output_name!r} is used "
+                "by the availability join. Give the feature a different alias."
+            )
         if getattr(spec, "lags", None):
             raise ValidationError(
                 f"build_model_dataset: feature {spec.output_name!r} is a "
@@ -351,6 +356,7 @@ def join_point_in_time_features(
     *,
     keep_missing: bool,
     estimate_source: Optional[EventPanelRecords] = None,
+    shared: Optional[Dict[str, str]] = None,
     purpose: str = "build_model_dataset",
 ) -> Tuple[pd.DataFrame, Dict[str, Dict[str, int]], List[str], Dict[str, Any]]:
     """
@@ -468,6 +474,13 @@ def join_point_in_time_features(
             )
         for fs, definition, params in kind_requests:
             name = fs.output_name
+            if shared and name in shared:
+                # The source was joined under the same publication and
+                # expiry rules. Keep separate coverage for each alias.
+                panel[name] = panel[shared[name]]
+                columns.append(name)
+                warnings.extend(coverage_report(panel, [name]))
+                continue
             values = _transform(definition, name, records, context, params)
             staleness = pd.Timedelta(days=int(params["max_staleness_days"]))
             panel = asof_join(

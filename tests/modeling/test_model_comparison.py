@@ -40,6 +40,29 @@ def _ar1(n: int, phi: float, sigma: float, rng: np.random.Generator) -> np.ndarr
 
 
 class TestTheBootstrapMeans:
+    def test_start_indices_are_bounded_to_the_same_chunk_as_values(self, monkeypatch):
+        class RecordingGenerator:
+            def __init__(self):
+                self.rng = np.random.default_rng(19)
+                self.shapes = []
+
+            def integers(self, low, high, size):
+                self.shapes.append(size)
+                return self.rng.integers(low, high, size)
+
+        # Eight blocks per draw, including a truncated final block.
+        monkeypatch.setattr(comparison, "_CHUNK_CELLS", 80)
+        rng = RecordingGenerator()
+        values = np.arange(37, dtype=float)
+        result = comparison._circular_block_means(values, 5, 5, rng)
+        assert rng.shapes == [(2, 8), (2, 8), (1, 8)]
+        reference = np.random.default_rng(19)
+        expected = [
+            values[circular_block_indices(37, 5, reference)].mean() for _ in range(5)
+        ]
+        np.testing.assert_array_equal(result, expected)
+        assert rng.rng.bit_generator.state == reference.bit_generator.state
+
     def test_one_draw_of_every_start_gives_the_resample_by_resample_means(
         self, monkeypatch
     ):

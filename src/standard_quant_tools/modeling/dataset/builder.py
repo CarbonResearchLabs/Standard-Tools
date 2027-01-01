@@ -58,7 +58,7 @@ from .lags import expand_lags, expanded_feature_ids, lags_by_output_name
 from .leakage import check_point_in_time_safety
 from .membership import aligned_returns
 from .missing import forward_fill_bounded
-from .panel_features import compute_panel_features
+from .panel_features import compute_panel_features, shared_feature_outputs
 from .pit_features import (
     EventPanelRecords,
     gate_point_in_time,
@@ -333,6 +333,7 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
         resolve_params(definition, fs.params)
         for fs, definition in zip(spec.features, feature_defs)
     ]
+    shared = shared_feature_outputs(spec.features, feature_defs, resolved_params)
 
     # Provider and interval come from the spec rather than DataFactory's
     # defaults: the runtime previously could only ever build a dataset from
@@ -347,6 +348,16 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
     # been built is refused for that price rather than after a universe
     # has been downloaded.
     pit_requests = point_in_time_requests(spec.features, feature_defs, resolved_params)
+    pit_names = {fs.output_name for fs, _, _ in pit_requests}
+    if spec.missing.policy == "forward_fill_bounded":
+        unsafe = sorted(pit_names.intersection(spec.missing.features))
+        if unsafe:
+            raise ValidationError(
+                f"Point-in-time features {unsafe} cannot be forward filled in bars. "
+                "Carrying a filing past its expiry would bypass max_staleness_days. "
+                "Remove these names from missing.features and set the staleness "
+                "limit in each feature's params."
+            )
     # The records come from the provider unless the spec names a registered
     # event_panel; either way they pass the same gate and the same join.
     record_source: Any = provider
@@ -535,7 +546,8 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
     # did not, and the caveat would fire on every build regardless of the
     # truth. A warning that is always on carries no information, which is
     # the property `tests/modeling/test_data_runtime_architecture.py` pins.
-    bundle = DataBundle(f"dataset:{dataset_spec_hash(spec)[:12]}")
+    spec_digest = dataset_spec_hash(spec)
+    bundle = DataBundle(f"dataset:{spec_digest[:12]}")
     bundle.add(
         "bars",
         returns_panel,
@@ -558,6 +570,54 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
     # bars arrived under.
     bundle_verdict = validate_bundle(bundle, require_pit=False)
 
+    def attach_records(frame, *, keep_missing):
+        joined, attribution, notes, frames = join_point_in_time_features(
+            frame,
+            record_source,
+            spec,
+            pit_requests,
+            pit_contracts,
+            context,
+            keep_missing=keep_missing,
+            estimate_source=estimate_source,
+            shared=shared,
+        )
+        warnings.extend(notes)
+        for frame_kind, entry in frames.items():
+            bundle.add(
+                frame_kind,
+                entry["records"],
+                entry["contract"],
+                source=entry.get("source")
+                or (
+                    spec.provider
+                    if spec.pit_source is None
+                    else f"event_panel:{spec.pit_source}"
+                ),
+                entity_scoped=True,
+            )
+        return joined, attribution
+
+    # Derive a filing-based column on the original bar grid. Joining after
+    # alignment would remove missing rows before a shift, so a lag could
+    # silently jump across a stale record. The ordinary record-only path
+    # can still join just the surviving rows after stacking.
+    pit_by_entity = None
+    if pit_names and any(pit_names.intersection(d.inputs) for d in spec.derived):
+        dates = pd.concat(
+            [
+                pd.DataFrame({"entity": symbol, "date": bars.index})
+                for symbol, bars in ohlcv_by_entity.items()
+            ],
+            ignore_index=True,
+        )
+        joined, _ = attach_records(dates, keep_missing=True)
+        pit_by_entity = {
+            symbol: group.drop(columns="entity").set_index("date")
+            for symbol, group in joined.groupby("entity", sort=False)
+        }
+        del joined, dates
+
     # Universe-scope features are computed once, over the shared panel —
     # not once per entity, since PCA needs every entity's returns at once.
     # Keyed on output_name, not id: the same feature can now appear more
@@ -565,7 +625,7 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
     # id is no longer a unique key for its computed output.
     universe_outputs: Dict[str, pd.DataFrame] = {}
     for fs, definition, params in zip(spec.features, feature_defs, resolved_params):
-        if definition.scope == FeatureScope.UNIVERSE:
+        if definition.scope == FeatureScope.UNIVERSE and fs.output_name not in shared:
             inputs = returns_panel if definition.accepts_ragged else dense
             universe_outputs[fs.output_name] = _check_universe_output(
                 definition.fn(inputs, context, **params),
@@ -582,6 +642,19 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
     # written before `horizons` existed.
     extra_targets: Dict[str, Dict[str, pd.Series]] = {}
     extra_label_ends: Dict[str, Dict[str, pd.Series]] = {}
+    secondary_specs = {}
+    if include_target and len(spec.target.horizons or []) > 1:
+        # The first named horizon is the primary label. Point both names
+        # at the same series, including their actual label-end dates.
+        primary, *remaining = spec.target.horizon_names
+        extra_targets[primary] = target_by_entity
+        extra_label_ends[primary] = label_end_by_entity
+        for name, horizon in zip(remaining, spec.target.horizons[1:]):
+            secondary_specs[name] = spec.target.model_copy(
+                update={"horizon": horizon, "horizons": [horizon]}
+            )
+            extra_targets[name] = {}
+            extra_label_ends[name] = {}
     feature_names = [fs.output_name for fs in spec.features]
     # {column: its lags} for the per-entity expansion below, and the
     # full expanded column list, generated in ONE place so the panel's
@@ -612,7 +685,7 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
     # entity, when it returns {} -- is computed per entity by the loop
     # below exactly as before.
     panel_outputs = compute_panel_features(
-        spec.features, feature_defs, resolved_params, ohlcv_by_entity
+        spec.features, feature_defs, resolved_params, ohlcv_by_entity, shared=shared
     )
     with memoized_input_checks():
         for symbol, ohlcv in ohlcv_by_entity.items():
@@ -621,6 +694,13 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
             for fs, definition, params in zip(
                 spec.features, feature_defs, resolved_params
             ):
+                if fs.output_name in shared:
+                    origin = shared[fs.output_name]
+                    # With a deferred filing join neither column exists
+                    # yet. That join applies the same sharing plan.
+                    if origin in columns:
+                        columns[fs.output_name] = columns[origin]
+                    continue
                 served = panel_outputs.get(fs.output_name)
                 if served is not None and symbol in served:
                     columns[fs.output_name] = _check_entity_output(
@@ -639,9 +719,8 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
                         symbol,
                     )
                 elif definition.scope == FeatureScope.POINT_IN_TIME:
-                    # Joined onto the stacked panel below, by availability
-                    # time. There is nothing per entity to compute from
-                    # bars, because the feature does not read bars.
+                    if pit_by_entity is not None:
+                        columns[fs.output_name] = pit_by_entity[symbol][fs.output_name]
                     continue
                 else:
                     columns[fs.output_name] = universe_outputs[fs.output_name][symbol]
@@ -693,27 +772,12 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
                 label_end_by_entity[symbol] = build_label_end_dates(
                     ohlcv, spec.target, context
                 )
-                # One label per requested horizon, off the SAME features
-                # -- but ONLY when more than one was asked for. A
-                # single-horizon spec is every spec written before
-                # `horizons` existed, and emitting `target__h5` beside
-                # `target` for those would duplicate a column and change the
-                # panel shape of every dataset in existence to no purpose.
-                # `spec.target` is cloned rather than mutated so each build
-                # reads a genuine TargetSpec -- every target builder takes
-                # one and reads `horizon` off it.
-                for horizon, name in zip(
-                    spec.target.horizons if len(spec.target.horizons or []) > 1 else [],
-                    spec.target.horizon_names,
-                ):
-                    at_horizon = spec.target.model_copy(
-                        update={"horizon": horizon, "horizons": [horizon]}
-                    )
-                    extra_targets.setdefault(name, {})[symbol] = build_target(
+                for name, at_horizon in secondary_specs.items():
+                    extra_targets[name][symbol] = build_target(
                         ohlcv, at_horizon, context
                     )
-                    extra_label_ends.setdefault(name, {})[symbol] = (
-                        build_label_end_dates(ohlcv, at_horizon, context)
+                    extra_label_ends[name][symbol] = build_label_end_dates(
+                        ohlcv, at_horizon, context
                     )
 
     keep_missing = spec.missing.policy == "keep"
@@ -741,10 +805,10 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
         # the panel keeps its "no NaN targets" contract.
         if spec.target.type in CROSS_SECTIONAL_TARGETS:
             long_panel = apply_cross_sectional_target(long_panel, spec.target)
-            for horizon, name in zip(spec.target.horizons or [], extra_targets):
-                at_horizon = spec.target.model_copy(
-                    update={"horizon": horizon, "horizons": [horizon]}
-                )
+            if secondary_specs:
+                long_panel[f"target__{primary}"] = long_panel["target"]
+                long_panel[f"label_end_date__{primary}"] = long_panel["label_end_date"]
+            for name, at_horizon in secondary_specs.items():
                 long_panel = apply_cross_sectional_target(
                     long_panel, at_horizon, target_col=f"target__{name}"
                 )
@@ -764,48 +828,23 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
             per_entity_features, keep_missing_features=keep_missing
         )
 
-    if pit_requests:
+    if pit_requests and pit_by_entity is None:
         # Records fetched once per frame kind, transformed per feature and
         # joined by availability time -- the version current at each date,
         # never the final one -- with each feature's staleness bound. The
         # rows the join could not supply are missing in the ordinary sense
         # and the missing-data policy decides them; the attribution says
         # which feature cost which rows, as it does for a lookback.
-        long_panel, pit_attribution, pit_warnings, pit_frames = (
-            join_point_in_time_features(
-                long_panel,
-                record_source,
-                spec,
-                pit_requests,
-                pit_contracts,
-                context,
-                keep_missing=keep_missing,
-                estimate_source=estimate_source,
-            )
+        long_panel, pit_attribution = attach_records(
+            long_panel, keep_missing=keep_missing
         )
-        warnings.extend(pit_warnings)
         rows_before = int(drop_attribution.get("rows_after_alignment", len(long_panel)))
         drop_attribution["per_feature"].update(pit_attribution)
         drop_attribution["rows_after_alignment"] = int(len(long_panel))
         drop_attribution["rows_dropped"] = int(
             drop_attribution.get("rows_dropped", 0) + rows_before - len(long_panel)
         )
-        # The record set and the contract it arrived under travel with the
-        # dataset, beside the bars, so the verdict says what the
-        # fundamentals could and could not support.
-        for frame_kind, entry in pit_frames.items():
-            bundle.add(
-                frame_kind,
-                entry["records"],
-                entry["contract"],
-                source=entry.get("source")
-                or (
-                    spec.provider
-                    if spec.pit_source is None
-                    else f"event_panel:{spec.pit_source}"
-                ),
-                entity_scoped=True,
-            )
+    if pit_requests:
         bundle_verdict = validate_bundle(bundle, require_pit=False)
 
     if long_panel.empty:
@@ -850,6 +889,7 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
         feature_defs,
         resolved_params,
         long_panel,
+        derived=spec.derived,
     )
     warnings.extend(declared_split_warnings(declared_splits, bars_adjusted))
     warnings.extend(inferred_split_warnings(inferred_splits, applied=spec.infer_splits))
@@ -927,7 +967,7 @@ def build_dataset(spec: DatasetSpec, include_target: bool = True) -> Dict[str, A
         "data_hash_version": DATA_HASH_VERSION,
         "built_with": build_environment(),
         "data_sources": data_sources,
-        "spec_hash": dataset_spec_hash(spec),
+        "spec_hash": spec_digest,
         # What the frames in this dataset can and cannot support, as one
         # verdict from `data.bundle`. See the bundle construction above.
         "temporal_bundle": bundle_verdict,

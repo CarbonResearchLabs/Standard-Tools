@@ -90,7 +90,14 @@ RUN_ID_AS_A_FILTER = frozenset({"list_artifacts"})
 #: a dataset under an id it mints: the same arguments twice succeed with two
 #: datasets in the store. They take no `run_id` and save no `*_uri`, so
 #: neither earlier shape saw them.
-MINT_A_NEW_DATASET = frozenset({"build_model_dataset", "register_external_panel"})
+MINT_A_NEW_DATASET = frozenset(
+    {
+        "build_model_dataset",
+        "register_external_panel",
+        "build_execution_panel",
+        "implied_realized_variance_panel",
+    }
+)
 
 
 @pytest.fixture(scope="module")
@@ -189,13 +196,13 @@ def _minted_id_alone(entry) -> bool:
 
 
 class TestAMintedDatasetIsAWrite:
-    def test_the_two_registrars_are_no_longer_advertised_idempotent(self, catalog):
-        """Both were `true`: neither takes a `run_id` nor saves a `*_uri`."""
+    def test_registrars_are_never_advertised_idempotent(self, catalog):
+        """A new dataset can be minted even without an explicit output URI."""
         wrong = sorted(n for n in MINT_A_NEW_DATASET if catalog[n].idempotent)
         assert not wrong, f"advertised idempotent but add a dataset: {wrong}"
 
     def test_the_minted_id_changes_no_other_tool(self, catalog):
-        """The new shape decides these two and nothing else: every other
+        """The new shape decides the registrars alone: every other
         tool answering with a dataset or model id it was not given --
         run_model_experiment, join_point_in_time -- already saved a file."""
         alone = {n for n, entry in catalog.items() if _minted_id_alone(entry)}

@@ -134,6 +134,53 @@ class TestScopeIsEnforced:
 
 
 class TestSchemas:
+    def test_combined_listing_matches_dispatch_without_duplicate_tools(self):
+        runtimes = all_runtimes()
+        wide = combine([*runtimes, MODELING_RUNTIME, FEATURE_LAB_RUNTIME])
+        listed = [tool["function"]["name"] for tool in wide.get_tools()]
+        assert sorted(listed) == wide.tool_names
+        assert len(wide.tool_names) == sum(map(len, runtimes.values()))
+        assert wide.get_tools(categories=[]) == []
+        for name in (MODELING_RUNTIME, FEATURE_LAB_RUNTIME):
+            assert wide.get_tools(categories=[name]) == runtimes[name].get_tools()
+
+    def test_combined_categories_are_selected_before_rendering(self, monkeypatch):
+        from standard_quant_tools.agent import runtimes
+        from standard_quant_tools.modeling.agent import RunModelExperimentInput
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("An unrequested schema was rendered")
+
+        monkeypatch.setattr(RunModelExperimentInput, "model_json_schema", unexpected)
+        built = runtimes._build()
+        assert "run_model_experiment" in built[MODELING_RUNTIME]
+        combined = combine([MODELING_RUNTIME, FEATURE_LAB_RUNTIME, "research"])
+        assert combined.get_tools(["screener"]) == built["research"].get_tools(
+            ["screener"]
+        )
+
+    def test_typed_python_exports_match_both_modeling_registries(self):
+        from typing import get_type_hints
+
+        from standard_quant_tools.modeling import agent
+
+        assert len(set(agent.__all__)) == len(agent.__all__)
+        for name in (MODELING_RUNTIME, FEATURE_LAB_RUNTIME):
+            for tool, (fn, model) in resolve(name).dispatch_table.items():
+                assert getattr(agent, tool) is fn
+                assert tool in agent.__all__
+                for cls in (model, get_type_hints(fn)["return"]):
+                    assert cls.__name__ in agent.__all__
+                    assert getattr(agent, cls.__name__) is cls
+
+    def test_duplicate_registry_entries_fail_instead_of_overwriting(self):
+        from standard_quant_tools.agent._tool_definitions import tool_registry
+        from standard_quant_tools.modeling.agent import ListFeaturesInput, list_features
+
+        entry = (list_features, "List available features.", ListFeaturesInput)
+        with pytest.raises(ValueError, match="Duplicate tool name 'list_features'"):
+            tool_registry([entry, entry])
+
     def test_a_runtime_only_advertises_its_own_tools(self):
         for runtime in all_runtimes().values():
             advertised = {t["function"]["name"] for t in runtime.get_tools()}
@@ -239,16 +286,51 @@ class TestFacadeStaysAFacade:
 
     def test_every_tool_is_importable_from_the_facade(self):
         from standard_quant_tools.agent import tools as facade
+        from standard_quant_tools.agent.runtimes import MOVED_FROM
 
-        missing = [n for n in facade._TOOL_DISPATCH if not hasattr(facade, n)]
-        assert not missing, f"tools the facade does not re-export: {missing}"
+        assert len(facade.__all__) == len(set(facade.__all__))
+        for owner in facade._RUNTIME_MODULES:
+            # A moved tool can remain importable at its former path, but
+            # the new owner must dispatch the very same implementation.
+            aliases = (
+                set(owner.__all__)
+                - set(owner.TOOL_DISPATCH)
+                - {"TOOL_CATEGORY", "TOOL_DEFS", "TOOL_DISPATCH"}
+            )
+            for name in aliases:
+                assert MOVED_FROM[name] == owner.__name__.rsplit(".", 1)[-1]
+                assert getattr(owner, name) is facade._TOOL_DISPATCH[name][0]
+            for name, (fn, _) in owner.TOOL_DISPATCH.items():
+                assert name in owner.__all__
+                assert getattr(owner, name) is fn
+                assert name in facade.__all__
+                assert getattr(facade, name) is fn
 
     def test_every_tool_is_exported_from_the_package(self):
+        from typing import get_type_hints
+
         import standard_quant_tools.agent as package
         from standard_quant_tools.agent.tools import _TOOL_DISPATCH
 
-        missing = [n for n in _TOOL_DISPATCH if n not in package.__all__]
-        assert not missing, f"tools missing from agent.__all__: {missing}"
+        # Keep the original single-stock and source contracts importable
+        # alongside newer, distinct portfolio, equity and dataset contracts.
+        aliases = {
+            ("portfolio", "TailRiskInput"): "PortfolioTailRiskInput",
+            ("portfolio", "TailRiskResult"): "PortfolioTailRiskResult",
+            ("equity", "FundamentalsInput"): "EquityFundamentalsInput",
+            ("equity", "FundamentalsResult"): "EquityFundamentalsResult",
+            ("data", "TemporalContractResult"): "DataTemporalContractResult",
+        }
+        exported = set(package.__all__)
+        assert len(exported) == len(package.__all__)
+        for name, (fn, input_model) in _TOOL_DISPATCH.items():
+            assert name in exported
+            assert getattr(package, name) is fn
+            for cls in (input_model, get_type_hints(fn)["return"]):
+                key = (owner_of(name), cls.__name__)
+                symbol = aliases.get(key, cls.__name__)
+                assert symbol in exported
+                assert getattr(package, symbol) is cls
 
     def test_the_facade_advertises_exactly_the_analysis_runtimes_combined(self):
         """The facade is the ANALYSIS union, and only that.

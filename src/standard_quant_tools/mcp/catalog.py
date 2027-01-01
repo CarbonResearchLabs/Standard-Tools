@@ -1,11 +1,8 @@
 """
 The tool catalog: which tools this server exposes, and what each one costs.
 
-WHY EXPOSURE IS A POLICY AND NOT A LIST. The thirteen runtimes hold 281
-tools whose input schemas and descriptions total about 744 KB. An MCP
-client fetches the tool list once at connect and carries it for the whole
-session, so exposing everything spends roughly 190,000 tokens of every
-conversation before the user has asked anything.
+An MCP client fetches the tool list at connection time and carries it for
+the session. The catalog measures that cost from the current definitions.
 
 That is the constraint this module exists to manage. Tools are selected by
 CATEGORY, using the same `TOOL_CATEGORY` taxonomy that already drives
@@ -13,17 +10,12 @@ CATEGORY, using the same `TOOL_CATEGORY` taxonomy that already drives
 reused rather than re-invented, so a tool's categorization stays correct in
 exactly one place.
 
-Tool count and cost turn out to be almost unrelated, which is why the
-selection is by measured size rather than by intuition: `analysis` carries
-14 tools in 28.2 KB while `custom_signal` carries 2 tools in 8.0 KB, and
-`modeling` alone is 29% of the whole surface. At the other end,
-`fundamentals` is 7 tools in 5.9 KB and `screener` 2 in 2.9 KB. Run
-`sqt-mcp --print-budget` for the current table;
-`category_costs()` computes it and the budget test pins the ceiling.
+Use sqt-mcp --print-budget to compare the actual schema and description
+sizes by runtime and category. A small category can include large schemas.
 
 THE RUNTIMES STAY APART. Each entry records which RUNTIME it came from, and
 `dispatch_for()` returns that runtime's dispatch function. The names happen
-not to collide (281 tools, 281 unique names), so one flat lookup would work --
+not to collide across registries, so one flat lookup would work --
 and would be exactly the merge the library declined to make.
 
 There were two registries when this module was written and there are
@@ -198,7 +190,7 @@ class ToolEntry:
         Serialized schema size -- what this tool costs a client's context.
 
         Output schemas are EXCLUDED by default because the server omits them
-        by default: declaring all 281 adds about 787 KB, a 106% increase, and
+        by default. Declaring all output schemas adds context even though
         `structuredContent` is returned either way. Counting them here
         regardless would report a cost no client actually pays and make the
         category budget useless for choosing a `--categories` value.
@@ -214,7 +206,7 @@ def _output_schema(fn: Callable[..., Any]) -> Optional[Dict[str, Any]]:
     The tool's result model as a flat JSON Schema, or None if it has no
     usable return annotation.
 
-    Every one of the 281 tools has a typed Pydantic return today (verified by
+    Every registered tool has a typed Pydantic return today (verified by
     the test suite), so this returns a schema for all of them -- which is
     what lets the server declare `outputSchema` and send
     `structuredContent` rather than untyped text.

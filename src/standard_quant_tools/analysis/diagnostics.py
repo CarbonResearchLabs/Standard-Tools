@@ -430,7 +430,7 @@ def seasonality(
         )
 
     if by == "weekday":
-        keys = values.index.dayofweek
+        keys = values.index.day_of_week
         labels = {i: WEEKDAYS[i] for i in range(7)}
     elif by == "month":
         keys = values.index.month

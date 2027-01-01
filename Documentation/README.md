@@ -16,7 +16,7 @@ The map: every module's API, the runtimes an agent is served, and every tool wit
 |---|---|
 | [00 · Module reference](00_module_reference.md) | Every public module's API surface in one place |
 | [19 · Runtimes and the Handoff Interconnect](19_runtimes.md) | The thirteen parallel runtimes and why scoping is enforced at dispatch rather than advertised; the typed handoff references that carry bulk values between them; pre-flight tool validation |
-| [20 · Tool index](20_tool_index.md) | **Generated** index of all 283 tools by runtime, with the description the model sees and every argument name |
+| [20 · Tool index](20_tool_index.md) | **Generated** index of all 285 tools by runtime, with the description the model sees and every argument name |
 
 ## <img src="assets/chip-02.svg" height="22" alt=""> Data
 
@@ -57,7 +57,7 @@ Walk-forward-validated models, and the generated catalog of everything they can 
 
 | Guide | What it covers |
 |---|---|
-| [15 · Modeling Runtime (`standard_quant_tools.modeling`)](15_modeling.md) | The separate 39-tool modeling runtime: feature catalog and feature report, regression/classification/ranking/survival targets, leakage-purged walk-forward validation, online learning as labels close, hyperparameter search with successive halving, sample weighting, the model adapters, point-in-time joins, the content-addressed model registry with signed manifests, lifecycle stages and drift monitoring, the model→backtest bridge, portfolio evaluation of OOS predictions, and what's explicitly deferred |
+| [15 · Modeling Runtime (`standard_quant_tools.modeling`)](15_modeling.md) | The separate 41-tool modeling runtime: feature catalog and feature report, regression/classification/ranking/survival targets, leakage-purged walk-forward validation, online learning as labels close, hyperparameter search with successive halving, sample weighting, the model adapters, point-in-time joins, the content-addressed model registry with signed manifests, lifecycle stages and drift monitoring, the model→backtest bridge, portfolio evaluation of OOS predictions, and what's explicitly deferred |
 | [29 · Modeling reference](29_modeling_reference.md) | **Generated** from the modeling registries: every feature, estimator (with bounded parameters and capabilities), target and spec option; a test fails when it drifts |
 
 ## <img src="assets/chip-06.svg" height="22" alt=""> Backtesting

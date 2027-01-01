@@ -59,7 +59,13 @@ from standard_quant_tools.error import ValidationError
 # attribute and both this module and the library's own refusal see it --
 # which is exactly the environment the "library absent" path exists for.
 from .. import calendar as _calendar
-from ..dataset.lags import deepest_lag
+from ..dataset.derived import (
+    derived_output_names,
+    derived_warmup_note,
+    recorded_expressions,
+)
+from ..dataset.lags import deepest_lag, expanded_feature_ids, lag_column_name
+from ..dataset.pit_features import point_in_time_requests
 from ..estimators.boosting import OPTIONAL_ESTIMATORS
 from ..estimators.registry import (
     ESTIMATOR_REGISTRY,
@@ -76,7 +82,7 @@ from ..features.params import (
     resolved_warmup,
 )
 from ..features.registry import get_feature
-from ..specs import EstimatorSpec, FeatureSpec
+from ..specs import DerivedFeatureSpec, EstimatorSpec, FeatureSpec
 from ..tasks import TASKS
 from .discovery_models import (
     CalibrationDescription,
@@ -542,7 +548,8 @@ ESTIMATE_FEATURE_WARMUP_DESCRIPTION = (
     "explain_dataset_row_loss answers afterwards, once a build has already "
     "been paid for. Pass dataset_id or model_id instead to price what a "
     "built dataset or a registered model records -- every column, or the "
-    "ones named by column name -- at the parameters, interval and calendar "
+    "ones named by column name, including derived and lagged columns, "
+    "at the parameters, interval and calendar "
     "it was built with, read from its verified spec without reading the "
     "panel. Unknown feature ids and invalid lags are refused here "
     "exactly as the dataset builder would refuse them. Fetches nothing."
@@ -601,8 +608,8 @@ def _recorded_spec(
     model's is the model's own verified copy, the one score_model rebuilds
     features from. Either way the panel is not read.
     """
+    from ..dataset.records import is_external, read_dataset_meta, verified_dataset_spec
     from ..registry.model_registry import load_dataset_spec
-    from .dataset_records import is_external, read_dataset_meta, verified_dataset_spec
 
     if input_data.dataset_id is not None:
         what = f"dataset {input_data.dataset_id!r}"
@@ -630,8 +637,14 @@ def _recorded_spec(
 
 def _features_to_price(
     input_data: EstimateFeatureWarmupInput,
-) -> Tuple[List[FeatureSpec], str, Optional[str]]:
-    """The FeatureSpecs, interval and calendar the estimate is made for.
+) -> Tuple[
+    List[FeatureSpec],
+    List[DerivedFeatureSpec],
+    Optional[Dict[str, Tuple[str, int]]],
+    str,
+    Optional[str],
+]:
+    """Resolve the inputs, requested output columns and sampling calendar.
 
     Without an id this is the input as given, a bare name becoming a catalog
     id at its default parameters -- so a call made with spec dicts is
@@ -653,15 +666,34 @@ def _features_to_price(
                     "model_id, which read the parameters it was built with."
                 ) from None
             features.append(FeatureSpec(id=item))
-        return features, input_data.interval, input_data.calendar
+        return (
+            features,
+            input_data.derived,
+            None,
+            input_data.interval,
+            input_data.calendar,
+        )
 
     what, spec = _recorded_spec(input_data)
-    recorded = [FeatureSpec(**feature) for feature in spec.get("features") or []]
-    by_name = {feature.output_name: feature for feature in recorded}
+    from ..dataset.records import recorded_features
+
+    recorded = recorded_features(spec)
+    derived = recorded_expressions(spec)
+    selected = None
 
     if input_data.features is None:
         features = recorded
     else:
+        # A lag refers to the unlagged value of that expression. Resolve
+        # only lags actually built, including for names containing "__lag".
+        by_name = {}
+        for column in [*recorded, *derived]:
+            name = column.output_name
+            by_name[name] = (name, 0)
+            for lag in column.lags:
+                by_name[lag_column_name(name, lag)] = (name, lag)
+        selected = {}
+        needed = set()
         features = []
         for item in input_data.features:
             if isinstance(item, FeatureSpec):
@@ -669,8 +701,10 @@ def _features_to_price(
                 # recorded interval: what adding it to this dataset would
                 # cost.
                 features.append(item)
+                selected[item.output_name] = (item.output_name, 0)
             elif item in by_name:
-                features.append(by_name[item])
+                selected[item] = by_name[item]
+                needed.add(by_name[item][0])
             else:
                 built_from = [f.output_name for f in recorded if f.id == item]
                 raise ValidationError(
@@ -685,6 +719,13 @@ def _features_to_price(
                     + ". Pass a spec dict to price a feature the dataset does "
                     "not have."
                 )
+        # Work backwards from the requested columns so a chained
+        # expression can be priced without unrelated registry lookups.
+        for expression in reversed(derived):
+            if expression.name in needed:
+                needed.update(expression.inputs)
+        features.extend(f for f in recorded if f.output_name in needed)
+        derived = [d for d in derived if d.name in needed]
 
     recorded_interval = spec.get("interval") or "1d"
     recorded_calendar = spec.get("calendar")
@@ -711,14 +752,14 @@ def _features_to_price(
                 "calendar to use the recorded one."
             )
         calendar = asked
-    return features, recorded_interval, calendar
+    return features, derived, selected, recorded_interval, calendar
 
 
 def estimate_feature_warmup(
     input_data: EstimateFeatureWarmupInput,
 ) -> EstimateFeatureWarmupResult:
     """Bars of history this feature spec consumes before its first row."""
-    features, interval, calendar = _features_to_price(input_data)
+    features, derived, selected, interval, calendar = _features_to_price(input_data)
     warnings: List[str] = []
     per_feature: Dict[str, FeatureWarmup] = {}
     point_in_time: List[str] = []
@@ -730,6 +771,9 @@ def estimate_feature_warmup(
         definition = get_feature(spec.id)
         resolved_params = resolve_params(definition, spec.params)
         is_pit = definition.scope == FeatureScope.POINT_IN_TIME
+        if is_pit and spec.lags:
+            # Keep the same bar-lag refusal as a real build.
+            point_in_time_requests([spec], [definition], [resolved_params])
 
         # A point-in-time feature reads filings, not bars, and its
         # definition is forbidden from declaring a bar lookback at all.
@@ -769,6 +813,39 @@ def estimate_feature_warmup(
                 continue
         per_feature[spec.output_name] = entry
 
+    if derived:
+        expanded_feature_ids([*features, *derived])
+        for name, expression in zip(derived_output_names(derived), derived):
+            missing = [key for key in expression.inputs if key not in per_feature]
+            if missing:
+                raise ValidationError(
+                    f"derived feature {name!r} reads {missing}, which are not "
+                    "available yet. Name a base column or a prior expression."
+                )
+            inputs = [per_feature[key] for key in expression.inputs]
+            # Inputs are read at the same time. Any lag columns requested
+            # alongside them are separate outputs, never expression inputs.
+            per_feature[name] = FeatureWarmup(
+                declared=max(x.declared for x in inputs),
+                resolved=max(x.resolved for x in inputs),
+                converged=max(x.converged for x in inputs),
+                recursive=any(x.recursive for x in inputs),
+                lags=list(expression.lags),
+                deepest_lag=max(expression.lags, default=0),
+            )
+        for name, note in derived_warmup_note(derived).items():
+            warnings.append(f"Derived feature {name!r} uses {note}")
+
+    if selected is not None:
+        per_feature = {
+            output: (
+                per_feature[name].model_copy(update={"lags": [lag], "deepest_lag": lag})
+                if lag
+                else per_feature[name]
+            )
+            for output, (name, lag) in selected.items()
+        }
+
     if point_in_time:
         warnings.append(
             f"{len(point_in_time)} point-in-time feature(s) contribute NO "
@@ -790,7 +867,7 @@ def estimate_feature_warmup(
     # The deepest lag across the WHOLE spec, charged once: the panel
     # starts where its last column becomes computable, not once per
     # feature that asked for history.
-    deepest = int(deepest_lag(features))
+    deepest = int(deepest_lag(per_feature.values()))
     bars_required = int(max_lookback + deepest)
 
     # The same total at the bars each feature needs to stop depending on

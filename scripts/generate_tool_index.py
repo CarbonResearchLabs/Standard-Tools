@@ -117,10 +117,10 @@ A **category** narrows *within* a runtime. `--categories microstructure` is
 not the same as `--runtime microstructure`, and the difference matters when
 scoping an MCP session -- see [18_mcp.md](18_mcp.md).
 
-Two tools (`run_backtest_optimization`, `scan_pairs`) are long-running and
-are served only with `--enable-long-running`. A default MCP session is also
-scoped to four categories rather than all of them, so it advertises 61 of the
-{total} below; `--runtime all --enable-long-running` serves every one.
+A default MCP session advertises {default_count} of the {total} tools.
+The default categories are {categories}.
+Long-running tools ({long_running}) require `--enable-long-running`.
+Use `--runtime all --enable-long-running` to serve the full catalog.
 
 """
 
@@ -136,13 +136,24 @@ def render() -> str:
     """The index as the live registry describes it, LF line endings."""
     from standard_quant_tools.agent.runtimes import all_runtimes
     from standard_quant_tools.mcp.catalog import build_catalog, select_runtimes
-    from standard_quant_tools.mcp.server import LONG_RUNNING
+    from standard_quant_tools.mcp.config import ServerConfig
+    from standard_quant_tools.mcp.server import LONG_RUNNING, StandardToolsServer
 
     runtimes = all_runtimes()
     catalog = build_catalog()
     total = sum(len(rt) for rt in runtimes.values())
 
-    lines = [HEADER.format(total=total)]
+    # The server applies the long-running filter and can add describe_tool
+    # when it shortens schemas. Count the listing clients actually receive.
+    defaults = ServerConfig()
+    lines = [
+        HEADER.format(
+            total=total,
+            default_count=len(StandardToolsServer(defaults).tools),
+            categories=", ".join(f"`{name}`" for name in defaults.categories),
+            long_running=", ".join(f"`{name}`" for name in sorted(LONG_RUNNING)),
+        )
+    ]
 
     # Summary table first: the orientation a reader needs before 157 rows.
     lines.append("## The runtimes\n")

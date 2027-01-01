@@ -9,9 +9,12 @@ import pandas as pd
 
 from standard_quant_tools.error import ValidationError
 
-from .validation.conformal import MIN_CALIBRATION_ROWS, conformal_radius
+from .validation.conformal import (
+    calibration_masks,
+    conformal_radius,
+    pool_calibration_scores,
+)
 from .validation.distributional import quantile_column
-from .validation.walk_forward import date_block_splits
 
 
 def _raw_values(frame: pd.DataFrame, column: str) -> np.ndarray:
@@ -117,19 +120,9 @@ def interval_bounds(
 
 def calibration_splits(index: Any, folds: int, embargo: int, scheme: str):
     """For forward calibration reserve the first block for the initial fit."""
-    count = folds + int(scheme == "forward")
-    dates = index.dates
-    if len(np.unique(dates)) < count:
-        raise ValidationError(
-            f"conformal calibration needs at least {count} distinct dates in the training window for {folds} {scheme} folds."
-        )
-    for train, test in date_block_splits(
-        dates, index.label_end, n_folds=count, embargo=embargo
-    ):
-        if scheme == "forward":
-            train &= dates < dates[test].min()
-        if train.any():
-            yield train, test
+    yield from calibration_masks(
+        index.dates, index.label_end, folds=folds, embargo=embargo, scheme=scheme
+    )
 
 
 def fit_interval(
@@ -233,15 +226,7 @@ def fit_interval(
         scores.append(score)
         if spec.calibration_bins > 1:
             groups.append(_bins(held, spec.diagnostic_feature, spec.calibration_bins))
-    if not scores:
-        raise ValidationError(
-            "conformal calibration held out no rows after the embargo and the purge."
-        )
-    pooled = np.concatenate(scores)
-    if pooled.size < MIN_CALIBRATION_ROWS:
-        raise ValidationError(
-            f"conformal calibration has {pooled.size} held-out residual(s), fewer than the {MIN_CALIBRATION_ROWS} required. Widen train_window."
-        )
+    pooled = pool_calibration_scores(scores)
     state.update(
         radius=float(conformal_radius(pooled, spec.alpha)),
         n_calibration=int(pooled.size),

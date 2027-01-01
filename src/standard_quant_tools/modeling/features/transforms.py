@@ -106,7 +106,79 @@ def _native_frame(values: np.ndarray, like: pd.DataFrame) -> pd.DataFrame:
 # and the NaN rule that make it correct on a real panel.
 
 
-def _refuse_infinite_training_values(train: pd.DataFrame, func: str) -> None:
+def _column_quantiles(X: pd.DataFrame, lower: float, upper: float):
+    """
+    `{c: float(X[c].quantile(lower))}` and the same for `upper`, every
+    column, the doubles those per-column calls return -- from one
+    `X.quantile([lower, upper])`.
+
+    Two `Series.quantile` calls per column were the whole of the fit; one
+    frame call does every column and both bounds in one pass. pandas
+    computes each column's quantiles with one numpy percentile call over
+    that column, and with both bounds in the call the column is partitioned
+    at both positions at once. That puts the same value at each position,
+    but values that compare equal -- -0.0 and +0.0, or two NaNs -- can land
+    in a different order, and an interpolated bound can then differ in its
+    bits, though only when it is zero or NaN. Those bounds are recomputed
+    the per-column way, so the state is the per-column state to the bit.
+
+    Frames the frame call might treat differently from a column at a time
+    -- repeated labels, where `X[c]` is itself a frame, or any column that
+    is not float64 -- keep the per-column calls.
+    """
+    columns = X.columns
+    one_call = (
+        len(columns) > 0
+        and columns.is_unique
+        and all(dtype == np.float64 for dtype in X.dtypes)
+    )
+    if not one_call:
+        return (
+            {c: float(X[c].quantile(lower)) for c in columns},
+            {c: float(X[c].quantile(upper)) for c in columns},
+        )
+    bounds = X.quantile([lower, upper]).to_numpy(dtype=np.float64)
+    lo: Dict[Any, float] = {}
+    hi: Dict[Any, float] = {}
+    for k, c in enumerate(columns):
+        low, high = bounds[0, k], bounds[1, k]
+        if low == 0.0 or np.isnan(low):
+            low = X[c].quantile(lower)
+        if high == 0.0 or np.isnan(high):
+            high = X[c].quantile(upper)
+        lo[c] = float(low)
+        hi[c] = float(high)
+    return lo, hi
+
+
+def _column_moments(column: pd.Series) -> tuple[float, float]:
+    """Pooled mean and sample standard deviation with a unit flat scale."""
+    mean, std = float(column.mean()), float(column.std())
+    if not std or pd.isna(std):
+        std = 1.0
+    return mean, std
+
+
+def _infinite_columns(frame: pd.DataFrame, matrix: Optional[np.ndarray]) -> List[str]:
+    """Report counts per column, reusing the converted matrix when available."""
+    if matrix is None:
+        frame = frame.select_dtypes(include="number")
+        if not frame.shape[1]:
+            return []
+        matrix = frame.to_numpy(dtype=np.float64)
+    bad = np.isinf(matrix)
+    if not bad.any():
+        return []
+    return [
+        f"{col!r} ({int(count)})"
+        for col, count in zip(frame.columns, bad.sum(axis=0))
+        if count
+    ]
+
+
+def _refuse_infinite_training_values(
+    train: pd.DataFrame, func: str
+) -> Optional[np.ndarray]:
     """
     Refuse +/-inf in the rows a fit is computed from, on both backends.
 
@@ -125,18 +197,12 @@ def _refuse_infinite_training_values(train: pd.DataFrame, func: str) -> None:
     missing one"), so no fold of a built dataset can hold one; this closes
     the same door for a frame handed to the fit directly.
     """
-    numeric = train.select_dtypes(include="number")
-    if numeric.shape[1] == 0:
-        return
-    bad = np.isinf(numeric.to_numpy(dtype=np.float64))
-    if not bad.any():
-        return
-    per_column = bad.sum(axis=0)
-    named = [
-        f"{col!r} ({int(count)})"
-        for col, count in zip(numeric.columns, per_column)
-        if count
-    ]
+    # Object columns can contain ordinary numbers, including infinity.
+    # Inspect the converted matrix on both paths and reuse it in the kernel.
+    matrix = _native_matrix(train)
+    named = _infinite_columns(train, matrix)
+    if not named:
+        return matrix
     raise ValidationError(
         f"{func}: the training rows hold infinite values in column(s) "
         f"{', '.join(named[:5])}{' and more' if len(named) > 5 else ''}. An "
@@ -158,29 +224,46 @@ def fit_preprocessing(train: pd.DataFrame) -> Dict[str, Dict[str, float]]:
     NaN is skipped. An infinite training value is refused on both backends
     -- see `_refuse_infinite_training_values`.
     """
-    _refuse_infinite_training_values(train, "fit_preprocessing")
-    matrix = _native_matrix(train) if HAS_CPP else None
-    if matrix is not None:
+    stats, _, _ = _fit_statistics(train, "fit_preprocessing")
+    return stats
+
+
+def _fit_statistics(train: pd.DataFrame, func: str) -> tuple[
+    Dict[str, Dict[str, float]],
+    Optional[np.ndarray],
+    Optional[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+]:
+    """Fit once and keep the converted matrix and vectors for a fused apply."""
+    matrix = _refuse_infinite_training_values(train, func)
+    if HAS_CPP and matrix is not None:
         native = _cpp_core.fit_preprocess_stats(matrix, _WINSOR_LOW, _WINSOR_HIGH)
-        return {
+        lo = np.asarray(native["lo"], dtype=np.float64)
+        hi = np.asarray(native["hi"], dtype=np.float64)
+        mean = np.asarray(native["mean"], dtype=np.float64)
+        std = np.asarray(native["std"], dtype=np.float64)
+        stats = {
             col: {
-                "lo": float(native["lo"][i]),
-                "hi": float(native["hi"][i]),
-                "mean": float(native["mean"][i]),
-                "std": float(native["std"][i]),
+                "lo": float(lo[i]),
+                "hi": float(hi[i]),
+                "mean": float(mean[i]),
+                "std": float(std[i]),
             }
             for i, col in enumerate(train.columns)
         }
+        return stats, matrix, (lo, hi, mean, std)
 
-    stats: Dict[str, Dict[str, float]] = {}
+    lower, upper = _column_quantiles(train, _WINSOR_LOW, _WINSOR_HIGH)
+    stats = {}
     for col in train.columns:
-        lo, hi = float(train[col].quantile(0.01)), float(train[col].quantile(0.99))
-        clipped = train[col].clip(lower=lo, upper=hi)
-        mean, std = float(clipped.mean()), float(clipped.std())
-        if not std or pd.isna(std):
-            std = 1.0
-        stats[col] = {"lo": lo, "hi": hi, "mean": mean, "std": std}
-    return stats
+        clipped = train[col].clip(lower=lower[col], upper=upper[col])
+        center, scale = _column_moments(clipped)
+        stats[col] = {
+            "lo": lower[col],
+            "hi": upper[col],
+            "mean": center,
+            "std": scale,
+        }
+    return stats, None, None
 
 
 def _check_preprocessing_stats(stats: Dict[str, Dict[str, float]]) -> None:
@@ -356,39 +439,26 @@ def _fit_and_apply_with_stats(
     the one function that provides both, and `fit_and_apply_preprocessing`
     is the public view of it.
     """
-    _refuse_infinite_training_values(train, "fit_and_apply_preprocessing")
-    train_matrix = _native_matrix(train) if HAS_CPP else None
-    test_matrix = _native_matrix(test) if HAS_CPP else None
-    same_columns = list(train.columns) == list(test.columns)
-    if train_matrix is None or test_matrix is None or not same_columns:
-        stats = fit_preprocessing(train)
-        return (
-            apply_preprocessing(train, stats),
-            apply_preprocessing(test, stats),
-            stats,
-        )
-
-    native = _cpp_core.fit_preprocess_stats(train_matrix, _WINSOR_LOW, _WINSOR_HIGH)
-    lo = np.asarray(native["lo"], dtype=np.float64)
-    hi = np.asarray(native["hi"], dtype=np.float64)
-    mean = np.asarray(native["mean"], dtype=np.float64)
-    std = np.asarray(native["std"], dtype=np.float64)
-    stats = {
-        col: {
-            "lo": float(lo[i]),
-            "hi": float(hi[i]),
-            "mean": float(mean[i]),
-            "std": float(std[i]),
-        }
-        for i, col in enumerate(train.columns)
-    }
+    stats, train_matrix, vectors = _fit_statistics(train, "fit_and_apply_preprocessing")
+    if (
+        train_matrix is not None
+        and vectors is not None
+        and list(train.columns) == list(test.columns)
+    ):
+        test_matrix = _native_matrix(test)
+        if test_matrix is not None:
+            return (
+                _native_frame(
+                    _cpp_core.apply_preprocess_stats(train_matrix, *vectors), train
+                ),
+                _native_frame(
+                    _cpp_core.apply_preprocess_stats(test_matrix, *vectors), test
+                ),
+                stats,
+            )
     return (
-        _native_frame(
-            _cpp_core.apply_preprocess_stats(train_matrix, lo, hi, mean, std), train
-        ),
-        _native_frame(
-            _cpp_core.apply_preprocess_stats(test_matrix, lo, hi, mean, std), test
-        ),
+        apply_preprocessing(train, stats),
+        apply_preprocessing(test, stats),
         stats,
     )
 

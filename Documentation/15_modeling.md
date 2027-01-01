@@ -29,7 +29,7 @@ tool #233 would make the ambiguity problem worse, not better.
 
 So `standard_quant_tools.modeling` is a **second registry**:
 `modeling.agent.get_modeling_tools()` / `modeling.agent.modeling_dispatch()`,
-with exactly 39 tools, never merged into `agent.get_agent_tools()` /
+with exactly 41 tools, never merged into `agent.get_agent_tools()` /
 `agent.TOOL_CATEGORY`. It reuses this codebase's existing indicator/analysis
 math, the Parquet artifact store (`backtest.artifacts`), and the audit
 pipeline (`audit.dispatch._run_and_record`) — the shared deterministic
@@ -41,7 +41,7 @@ core stays one thing; only the agent-facing vocabulary is separate.
            ┌──────────────┴──────────────┐
            │                              │
      agent.get_agent_tools()      modeling.agent.get_modeling_tools()
-    (233 tools, 11 runtimes)     (39 tools, one pipeline)
+    (233 tools, 11 runtimes)     (41 tools, one pipeline)
            │                              │
            └──────────────┬───────────────┘
                           │
@@ -283,7 +283,7 @@ turnover, costs, predicted and realized volatility, drawdown and forecast
 coverage together. Optimizer cost assumptions are distinct from the
 commissions and impact actually charged at fills.
 
-## The 39 modeling tools
+## The 41 modeling tools
 
 The runtime is one ordered pipeline: **describe → build → check → fit →
 inspect → score**. The table follows that order rather than alphabetical,
@@ -295,6 +295,8 @@ because the order is the point.
 | `list_features` | optional category filter → the feature catalog (id, description, params, temporal_support, scope, lookback, and for a point-in-time feature the `frame_kind` and `fields` it reads, which is how an agent learns that `fundamental.*` needs `provider="polygon"` or a `pit_source` event panel) |
 | `check_leakage` | a feature set → whether it is temporally safe to fit on, from each feature's declared temporal support, answered **before** a dataset is built with it; with a `dataset_id`, the empirical lead-lag screen also runs on the built panel, and `scope` says which of the two `safe` rests on. With a `dataset_id` the names are read through the dataset: a column name (an alias such as `mom_126`) is checked under the catalog id its spec records and screened as itself, a catalog id is screened through every column built from it, and omitting `feature_ids` checks the dataset's own features. An external panel's columns declare nothing, so it is screened only and `scope` is `empirical_only`. `feature_ids=[]` is refused, with or without a `dataset_id`: an empty set passes every check vacuously, and used to come back `safe: true`. Without a `dataset_id`, omit it to check the whole registry |
 | `build_model_dataset` | `DatasetSpec` → fetches OHLCV, computes features + target, persists a Parquet panel, returns a `dataset_id` |
+| `build_execution_panel` | Read orders, fills and optional quotes. Register one execution label and report exclusions by reason. |
+| `implied_realized_variance_panel` | Match an option to its underlying observations. Report coverage and optionally register a per-bar variance dataset. |
 | `register_external_panel` | a Parquet/CSV feature matrix computed ELSEWHERE → a `dataset_id`, without copying it. Declares one label or SEVERAL, each with its own horizon, so one panel serves a whole horizon curve. A file holding an (entity, date) pair twice is refused. The path must lie in the runs directory or a directory listed in `SQT_EXTERNAL_DIRS` |
 | `build_model_ensemble` | several `model_id`s → one combined `sqt://predictions` reference, from their OUT-OF-SAMPLE series only. `method='stacked'` learns non-negative weights on within-date ranks walk-forward, each block of 21 dates weighted only from labels that had ENDED before it, and returns `stacking.verdict`: `use_stacked` when some base model's training rank IC clears an overlap-deflated |t| ≥ 2, else `prefer_rank_mean` (measured on ten Databento names over 2019–2025: ridge, LightGBM and an MLP reached t = 1.82, 0.70 and −0.10, and the verdict was `prefer_rank_mean`). Reports the pairwise correlation that says whether it was worth building, and `correlation_basis` saying whether that correlation was taken on ranks or on levels. The reference carries no realized outcome, so `score_predictions` refuses it directly — run it through `attach_model_outcomes` first, which the description and a run-time warning both say |
 | `analyze_model_errors` | a `model_id` → where its errors are, by entity, period, prediction decile and any feature's decile, plus whether its SCALE is right. The question an R2 cannot answer |
@@ -1387,6 +1389,60 @@ Three consequences, each pinned:
 
 ---
 
+## Order and option tapes
+
+Both tools read individual CSV or Parquet files under `SQT_RUNS_DIR` or a
+directory listed in `SQT_EXTERNAL_DIRS`. They use the Python panel builders
+and return small summaries. A registered panel lives beside its dataset
+record. Keep the file in place so subsequent loads can verify its contents.
+
+### From orders to a survival curve
+
+`build_execution_panel` takes `orders_path` and `fills_path`. Orders identify
+`order_id`, `entity`, `submitted_at`, `side`, `quantity` and the end of observed
+coverage. Fills identify `order_id`, `filled_at`, `quantity` and `price`.
+Keep identifiers as text. Quote features use the latest observation strictly
+before submission. Marks also need `quotes_path`, `markout_horizon` and
+`max_quote_age`. Actual closing times determine the overlap purge.
+
+```python
+from standard_quant_tools.modeling.agent import modeling_dispatch
+
+training = modeling_dispatch("build_execution_panel", {
+    "orders_path": orders_path,
+    "fills_path": fills_path,
+    "target_type": "time_to_fill",
+    "horizon": "30s",
+    "interval": "1s",
+    "fill_rule": "first",
+})
+```
+
+Inspect `excluded_by_reason` before fitting. A censored observation remains
+in a time-to-fill dataset with its event flag. Use `run_model_experiment`
+with `task="survival"` and `estimator={"type": "discrete_hazard"}`. Pass the
+returned `model_id` and a later `scoring_dataset_id` to `predict_survival_curve`.
+For this label, `times` are elapsed seconds. The same inputs to `score_model`
+produce a risk score for ranking orders.
+
+### Matched variance windows
+
+`implied_realized_variance_panel` takes `quotes_path`, `observations_path`
+and `observation_grid`. Supply the expected timezone-aware instants as a
+list, a mapping per entity or a file containing `observation_time` and
+optionally `entity`. The grid must cover entry and expiry exactly. The
+comparison reports implied minus realized variance in annualized units.
+`as_of` limits the calculation to published observations. With no available
+quotes, the tool returns coverage diagnostics and no file.
+
+To obtain a training dataset, supply both `horizon` and `interval`. Use one
+contract per entity and quote time and the same number of grid intervals
+per window. The target is total squared log return divided by the number
+of intervals. The label becomes usable at the latest publication in the
+window. The model receives only entry price, year fraction and implied
+variance, plus bid and ask implied variances when available. To compare
+several strikes or maturities together, omit both registration arguments.
+
 ## A panel this library did not build
 
 `build_model_dataset` fetches OHLCV, computes registry features and writes a
@@ -1472,14 +1528,26 @@ Each repeat would be trained on and tested on twice, doubling
 `n_oos_rows` and the effective sample size for the same evidence;
 `run_model_experiment` refuses the same panel if it arrives another way.
 
-### What it costs
+### Scoring another registered panel
 
-`score_model` cannot run on a model trained this way, and refuses by name
-rather than failing deeper. Scoring rebuilds features from the model's
-bundled spec, and these features were computed outside this library, so
-there are no definitions to rebuild them from. Score by registering a panel
-covering the scoring window and calling `score_predictions`, which exists for
-predictions this library never produced.
+For `score_model` and `predict_survival_curve`, pass a separate
+`scoring_dataset_id` with the training feature names and interval. The
+scorer verifies the panel and spec hashes and restores the training
+column order. Supply at least two decision timestamps for registration.
+An unknown target can be a null numeric column. For a pending censored
+label, include the corresponding nullable event column. Neither column
+enters the scoring matrix.
+
+Use `as_of` with an explicit offset for intraday decisions. The scorer
+filters by that cutoff and the requested universe before selecting the
+latest cross-section. The provider of the panel remains responsible for
+the availability of each input at its stated decision time. Models built
+from bars rebuild their features and reject `scoring_dataset_id`.
+
+`monitor_model` accepts the `sqt://predictions` reference returned by
+`attach_model_outcomes` or an outcomes artifact. It aligns each realized
+value to the scored model by entity and date. A single scoring date can
+use entity keys alone. Repeated keys are rejected.
 
 `DatasetSpec.provider` gains `"external"` to mark such a dataset — not a
 provider at all, but the honest label for a panel with no fetch behind it. It

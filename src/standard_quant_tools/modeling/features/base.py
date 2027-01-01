@@ -17,11 +17,14 @@ risk.rolling_beta does, for the benchmark series) — one uniform call
 signature in dataset.builder, not a special case per feature.
 """
 
+from collections.abc import Iterable
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from standard_quant_tools.error import ValidationError
 
 # Bars per year, by interval. The table and its lookup live in
 # `metrics.annualization`, shared with the backtest engine so that a
@@ -76,6 +79,25 @@ class FeatureScope(str, Enum):
 RESERVED_PANEL_COLUMNS = frozenset(
     {"date", "entity", "target", "label_end_date", "event"}
 )
+TARGET_PREFIX = "target__"
+LABEL_END_PREFIX = "label_end_date__"
+EVENT_PREFIX = "event__"
+LABEL_PREFIXES = (TARGET_PREFIX, LABEL_END_PREFIX, EVENT_PREFIX)
+
+
+def reserved_panel_column(name: str) -> bool:
+    """Labels, their closing times and censor flags include every named horizon."""
+    return name in RESERVED_PANEL_COLUMNS or name.startswith(LABEL_PREFIXES)
+
+
+def require_predictor_columns(names: Iterable[str], caller: str) -> None:
+    """Refuse panel keys, labels and outcome metadata before selection or fitting."""
+    reserved = [name for name in names if reserved_panel_column(name)]
+    if reserved:
+        raise ValidationError(
+            f"{caller}: reserved panel columns {reserved} cannot be predictors. "
+            "Select feature columns without keys, labels or label metadata."
+        )
 
 
 class FeatureContext(BaseModel):

@@ -388,6 +388,36 @@ class TestMonitoring:
         assert report.realized_ic["realized_ic"] == pytest.approx(1.0)
         assert report.realized_ic["n_matched"] == len(predictions)
 
+        # A second model can publish the realized target. Its own prediction
+        # column must have no effect on the monitored model's rank IC.
+        from standard_quant_tools.agent.runtimes import handoff
+
+        paired = predictions.assign(
+            target=predictions["prediction"], prediction=-predictions["prediction"]
+        )
+        ref = handoff.publish(
+            paired, "predictions", model_id, "paired", producer="attach_model_outcomes"
+        )
+        via_ref = monitor_model(
+            MonitorModelInput(
+                model_id=model_id,
+                predictions_uri=scored["predictions_uri"],
+                outcomes_ref=ref,
+            )
+        )
+        assert via_ref.realized_ic == report.realized_ic
+
+    def test_outcomes_cannot_be_repeated_across_scoring_dates(self):
+        prediction = pd.DataFrame(
+            {"date": [1, 1, 1, 2], "entity": list("ABCA"), "prediction": range(4)}
+        )
+        outcomes = pd.DataFrame({"entity": list("ABC"), "realized": range(3)})
+        kwargs = dict(validation_ic_mean=None, validation_ic_std=None)
+        with pytest.raises(ValidationError, match="date"):
+            realized_ic(prediction, outcomes, **kwargs)
+        with pytest.raises(ValidationError, match="one prediction"):
+            realized_ic(prediction.iloc[:3], pd.concat([outcomes, outcomes]), **kwargs)
+
     def test_a_model_without_references_is_refused_by_name(
         self, patched_multi_factory, monkeypatch
     ):
@@ -405,6 +435,5 @@ class TestMonitoring:
                 )
             )
 
-    def test_the_surface_grew_by_exactly_two(self):
-        assert len(MODELING_TOOL_DISPATCH) == 39
+    def test_both_lifecycle_tools_are_registered(self):
         assert {"promote_model", "monitor_model"} <= set(MODELING_TOOL_DISPATCH)

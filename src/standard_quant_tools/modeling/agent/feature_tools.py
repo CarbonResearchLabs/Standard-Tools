@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import pandas as pd
 
 from standard_quant_tools._jsonsafe import sanitize_for_json
+from standard_quant_tools.agent._tool_definitions import tool_registry, tool_schemas
 from standard_quant_tools.audit.dispatch import (
     _forget_last_request_id,
     _run_and_record,
@@ -114,6 +115,11 @@ from standard_quant_tools.modeling.analysis.feature_stability import (
 from standard_quant_tools.modeling.analysis.feature_stability import (
     psi_by_block as _psi_by_block,
 )
+from standard_quant_tools.modeling.dataset.records import load_dataset_panel
+from standard_quant_tools.modeling.features.base import (
+    require_predictor_columns,
+    reserved_panel_column,
+)
 from standard_quant_tools.modeling.limits import MAX_PERMUTATION_DRAWS
 
 logger = logging.getLogger(__name__)
@@ -130,11 +136,12 @@ def _resolve_features(meta: Dict[str, Any], requested, dataset_id: str) -> List[
 
 
 def _require_feature(panel, feature: str, dataset_id: str) -> None:
+    require_predictor_columns([feature], f"dataset {dataset_id!r}")
     if feature in panel.columns:
         return
     from difflib import get_close_matches
 
-    known = [c for c in panel.columns if c not in ("date", "entity", "target")]
+    known = [c for c in panel.columns if not reserved_panel_column(c)]
     near = get_close_matches(feature, known, n=3)
     hint = f" Did you mean: {near}?" if near else f" Available: {sorted(known)[:8]}"
     raise ValidationError(f"dataset {dataset_id!r} has no feature {feature!r}.{hint}")
@@ -150,6 +157,7 @@ def _require_features(panel, features: Sequence[str], dataset_id: str) -> None:
     string-hash order: the same call refused with a different name in each
     process. One missing feature keeps `_require_feature`'s wording.
     """
+    require_predictor_columns(features, f"dataset {dataset_id!r}")
     missing = [f for f in dict.fromkeys(features) if f not in panel.columns]
     if not missing:
         return
@@ -157,7 +165,7 @@ def _require_features(panel, features: Sequence[str], dataset_id: str) -> None:
         _require_feature(panel, missing[0], dataset_id)
     from difflib import get_close_matches
 
-    known = [c for c in panel.columns if c not in ("date", "entity", "target")]
+    known = [c for c in panel.columns if not reserved_panel_column(c)]
     near = {f: get_close_matches(f, known, n=3) for f in missing}
     near = {f: matches for f, matches in near.items() if matches}
     hint = f" Did you mean: {near}?" if near else f" Available: {sorted(known)[:8]}"
@@ -229,14 +237,13 @@ def profile_feature(input_data: AnalyzeFeatureInput) -> FeatureProfile:
     rather than the whole panel's, and every number comes back named and
     typed rather than nested inside a report dict.
     """
-    from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
 
     logger.debug(
         "[profile_feature] dataset_id=%s feature=%s",
         input_data.dataset_id,
         input_data.feature,
     )
-    panel, _meta, _dir = _load_dataset_panel(input_data.dataset_id)
+    panel, _meta, _dir = load_dataset_panel(input_data.dataset_id)
     _require_feature(panel, input_data.feature, input_data.dataset_id)
 
     feature = input_data.feature
@@ -288,10 +295,9 @@ def get_feature_redundancy(
     the warnings reconcile the two when a feature is in the second and not
     the first.
     """
-    from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
 
     logger.debug("[get_feature_redundancy] dataset_id=%s", input_data.dataset_id)
-    panel, meta, _dir = _load_dataset_panel(input_data.dataset_id)
+    panel, meta, _dir = load_dataset_panel(input_data.dataset_id)
     features = _resolve_features(meta, input_data.features, input_data.dataset_id)
     _require_features(panel, features, input_data.dataset_id)
 
@@ -364,14 +370,13 @@ def get_feature_ic_decay(input_data: FeatureICDecayInput) -> FeatureICDecayResul
     `analyze_features` returns the same curve for every feature at once,
     under `report.leakage`.
     """
-    from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
 
     logger.debug(
         "[get_feature_ic_decay] dataset_id=%s feature=%s",
         input_data.dataset_id,
         input_data.feature,
     )
-    panel, _meta, _dir = _load_dataset_panel(input_data.dataset_id)
+    panel, _meta, _dir = load_dataset_panel(input_data.dataset_id)
     _require_feature(panel, input_data.feature, input_data.dataset_id)
 
     return _ic_decay_result(
@@ -455,10 +460,9 @@ def select_features(input_data: SelectFeaturesInput) -> SelectFeaturesResult:
     because it is the one piece that grows with the square of the
     candidate count.
     """
-    from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
 
     logger.debug("[select_features] dataset_id=%s", input_data.dataset_id)
-    panel, meta, _dir = _load_dataset_panel(input_data.dataset_id)
+    panel, meta, _dir = load_dataset_panel(input_data.dataset_id)
     features = _resolve_features(meta, input_data.features, input_data.dataset_id)
     _require_features(panel, features, input_data.dataset_id)
 
@@ -535,10 +539,9 @@ def compare_feature_sets(
     -- `embargo_dates`, the target horizon unless the caller names a
     number; 0 keeps the window as it was.
     """
-    from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
 
     logger.debug("[compare_feature_sets] dataset_id=%s", input_data.dataset_id)
-    panel, meta, _dir = _load_dataset_panel(input_data.dataset_id)
+    panel, meta, _dir = load_dataset_panel(input_data.dataset_id)
     _require_features(
         panel, [*input_data.left, *input_data.right], input_data.dataset_id
     )
@@ -576,14 +579,13 @@ def get_feature_drift(input_data: FeatureDriftInput) -> FeatureDriftResult:
     `screen_feature_stability` answers this for every feature at once, from
     the same `feature_drift`.
     """
-    from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
 
     logger.debug(
         "[get_feature_drift] dataset_id=%s feature=%s",
         input_data.dataset_id,
         input_data.feature,
     )
-    panel, _meta, _dir = _load_dataset_panel(input_data.dataset_id)
+    panel, _meta, _dir = load_dataset_panel(input_data.dataset_id)
     _require_feature(panel, input_data.feature, input_data.dataset_id)
 
     result = _feature_drift(
@@ -612,14 +614,13 @@ def get_feature_regime_stability(
     `screen_feature_stability` answers this for every feature at once, from
     the same `feature_stability`.
     """
-    from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
 
     logger.debug(
         "[get_feature_regime_stability] dataset_id=%s feature=%s",
         input_data.dataset_id,
         input_data.feature,
     )
-    panel, _meta, _dir = _load_dataset_panel(input_data.dataset_id)
+    panel, _meta, _dir = load_dataset_panel(input_data.dataset_id)
     _require_feature(panel, input_data.feature, input_data.dataset_id)
 
     result = _feature_stability(
@@ -661,7 +662,6 @@ def run_feature_permutation_test(
     `screen_feature_significance` runs this test over every feature at
     once.
     """
-    from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
 
     logger.debug(
         "[run_feature_permutation_test] dataset_id=%s feature=%s n=%d",
@@ -669,7 +669,7 @@ def run_feature_permutation_test(
         input_data.feature,
         input_data.n_permutations,
     )
-    panel, _meta, _dir = _load_dataset_panel(input_data.dataset_id)
+    panel, _meta, _dir = load_dataset_panel(input_data.dataset_id)
     _require_feature(panel, input_data.feature, input_data.dataset_id)
 
     result = _permutation_test_ic(
@@ -768,7 +768,6 @@ def screen_feature_significance(
     discoveries -- twenty features tested at alpha 0.05 deliver one
     significant result from noise alone.
     """
-    from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
 
     logger.debug(
         "[screen_feature_significance] dataset_id=%s n_permutations=%d null=%s",
@@ -776,7 +775,7 @@ def screen_feature_significance(
         input_data.n_permutations,
         input_data.null,
     )
-    panel, meta, _dir = _load_dataset_panel(input_data.dataset_id)
+    panel, meta, _dir = load_dataset_panel(input_data.dataset_id)
     features = _screen_features(
         panel,
         meta,
@@ -978,7 +977,6 @@ def screen_feature_stability(
     and conventions rather than tests: there is no null distribution behind
     them.
     """
-    from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
 
     logger.debug(
         "[screen_feature_stability] dataset_id=%s n_blocks=%d reference=%s",
@@ -986,7 +984,7 @@ def screen_feature_stability(
         input_data.n_blocks,
         input_data.reference,
     )
-    panel, meta, _dir = _load_dataset_panel(input_data.dataset_id)
+    panel, meta, _dir = load_dataset_panel(input_data.dataset_id)
     features = _screen_features(
         panel,
         meta,
@@ -1169,7 +1167,6 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
     a trade worth making -- but the fits themselves are the fits
     run_model_experiment would do, so the metrics are the real ones.
     """
-    from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
     from standard_quant_tools.modeling.engine import build_splitter, run_experiment
     from standard_quant_tools.modeling.specs import ModelSpec
 
@@ -1179,7 +1176,7 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
         if isinstance(input_data.spec, ModelSpec)
         else ModelSpec(**input_data.spec)
     )
-    panel, meta, _dir = _load_dataset_panel(input_data.dataset_id)
+    panel, meta, _dir = load_dataset_panel(input_data.dataset_id)
     # The MODEL is every feature the dataset carries; `features` names only
     # the candidates removed from it one at a time. Reading the narrowed
     # list as the model's whole feature set -- which this did -- fitted a
@@ -1312,9 +1309,9 @@ def run_feature_ablation(input_data: FeatureAblationInput) -> FeatureAblationRes
     )
 
 
-FEATURE_TOOL_DEFS: List[tuple] = [
+_FEATURE_ENTRIES = [
     (
-        "profile_feature",
+        profile_feature,
         "Profile ONE feature of a built dataset: coverage, turnover, "
         "autocorrelation, cross-sectional IC and ICIR, quantile spread and "
         "monotonicity. The single-feature counterpart to analyze_features — "
@@ -1324,7 +1321,7 @@ FEATURE_TOOL_DEFS: List[tuple] = [
         AnalyzeFeatureInput,
     ),
     (
-        "get_feature_redundancy",
+        get_feature_redundancy,
         "Which features are restatements of one another, and which one to "
         "keep. RSI, 20-day momentum, MACD and stochastic can form one "
         "momentum cluster rather than four independent sources of alpha; "
@@ -1342,7 +1339,7 @@ FEATURE_TOOL_DEFS: List[tuple] = [
         FeatureRedundancyInput,
     ),
     (
-        "get_feature_ic_decay",
+        get_feature_ic_decay,
         "How one feature's IC behaves when the feature is displaced in time. "
         "Answers two questions: whether it leaks (an IC that spikes at shift "
         "0 and collapses on both sides already contains the answer) and "
@@ -1353,7 +1350,7 @@ FEATURE_TOOL_DEFS: List[tuple] = [
         FeatureICDecayInput,
     ),
     (
-        "select_features",
+        select_features,
         "Choose a feature set from a built dataset: keep one feature per "
         "redundancy cluster, apply an optional IC floor, and drop what does "
         "not pass a permutation test against the target. Every exclusion "
@@ -1380,7 +1377,7 @@ FEATURE_TOOL_DEFS: List[tuple] = [
         SelectFeaturesInput,
     ),
     (
-        "compare_feature_sets",
+        compare_feature_sets,
         "Two feature sets measured on the same panel, with the cost of the "
         "difference attached: per-set IC, independent-signal count and "
         "condition number, and what is unique to each side. The per-feature "
@@ -1396,7 +1393,7 @@ FEATURE_TOOL_DEFS: List[tuple] = [
         CompareFeatureSetsInput,
     ),
     (
-        "get_feature_drift",
+        get_feature_drift,
         "Whether a feature is still the same measurement, and still "
         "predicts, either side of a date. Returns PSI and a two-sample KS "
         "for the distribution, plus the IC computed separately on each half. "
@@ -1408,7 +1405,7 @@ FEATURE_TOOL_DEFS: List[tuple] = [
         FeatureDriftInput,
     ),
     (
-        "get_feature_regime_stability",
+        get_feature_regime_stability,
         "The feature's IC inside each of several CONTIGUOUS time blocks, "
         "never shuffled. A feature's usual problem is that it worked in "
         "one regime, and interleaved folds average exactly that away. "
@@ -1419,7 +1416,7 @@ FEATURE_TOOL_DEFS: List[tuple] = [
         FeatureStabilityInput,
     ),
     (
-        "run_feature_permutation_test",
+        run_feature_permutation_test,
         "How often a null drawn from THIS panel produces an IC as far from "
         "zero as the observed one, for one feature. The default null "
         "(null='circular_shift') rolls each entity's feature series in time "
@@ -1439,7 +1436,7 @@ FEATURE_TOOL_DEFS: List[tuple] = [
         PermutationTestInput,
     ),
     (
-        "screen_feature_significance",
+        screen_feature_significance,
         "run_feature_permutation_test for EVERY candidate feature at once, "
         "and the noise level the widest null sets. Per feature: IC, "
         "two-sided p-value, that feature's own null (null_mean and "
@@ -1462,7 +1459,7 @@ FEATURE_TOOL_DEFS: List[tuple] = [
         ScreenFeatureSignificanceInput,
     ),
     (
-        "screen_feature_stability",
+        screen_feature_stability,
         "Every feature's drift and every feature's regime dependence in one "
         "pass: PSI and KS across a split, the IC on each side, the IC inside "
         "each contiguous block and sign consistency. psi_by_block adds the "
@@ -1481,7 +1478,7 @@ FEATURE_TOOL_DEFS: List[tuple] = [
         ScreenFeatureStabilityInput,
     ),
     (
-        "run_feature_ablation",
+        run_feature_ablation,
         "Refit the model without each feature in turn and report what each "
         "one was worth. The only feature tool that asks a MODEL-RELATIVE "
         "question: a strong feature that duplicates another contributes "
@@ -1495,33 +1492,7 @@ FEATURE_TOOL_DEFS: List[tuple] = [
         FeatureAblationInput,
     ),
 ]
-
-
-FEATURE_TOOL_DISPATCH = {
-    "profile_feature": (profile_feature, AnalyzeFeatureInput),
-    "get_feature_redundancy": (get_feature_redundancy, FeatureRedundancyInput),
-    "get_feature_ic_decay": (get_feature_ic_decay, FeatureICDecayInput),
-    "select_features": (select_features, SelectFeaturesInput),
-    "compare_feature_sets": (compare_feature_sets, CompareFeatureSetsInput),
-    "get_feature_drift": (get_feature_drift, FeatureDriftInput),
-    "get_feature_regime_stability": (
-        get_feature_regime_stability,
-        FeatureStabilityInput,
-    ),
-    "run_feature_permutation_test": (
-        run_feature_permutation_test,
-        PermutationTestInput,
-    ),
-    "screen_feature_significance": (
-        screen_feature_significance,
-        ScreenFeatureSignificanceInput,
-    ),
-    "screen_feature_stability": (
-        screen_feature_stability,
-        ScreenFeatureStabilityInput,
-    ),
-    "run_feature_ablation": (run_feature_ablation, FeatureAblationInput),
-}
+FEATURE_TOOL_DEFS, FEATURE_TOOL_DISPATCH = tool_registry(_FEATURE_ENTRIES)
 
 __all__ = [
     "FEATURE_TOOL_DEFS",
@@ -1545,17 +1516,7 @@ __all__ = [
 def get_feature_tools() -> List[Dict[str, Any]]:
     """Tool definitions for the feature_lab runtime, in the same
     OpenAI-style envelope as get_agent_tools() and get_modeling_tools()."""
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": description,
-                "parameters": input_model.model_json_schema(),
-            },
-        }
-        for name, description, input_model in FEATURE_TOOL_DEFS
-    ]
+    return tool_schemas(FEATURE_TOOL_DEFS)
 
 
 def feature_dispatch(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:

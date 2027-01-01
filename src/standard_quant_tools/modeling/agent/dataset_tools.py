@@ -104,14 +104,14 @@ def explain_dataset_row_loss(
     input_data: ExplainRowLossInput,
 ) -> ExplainRowLossResult:
     """Which column cost which rows, and which are free to drop."""
-    from standard_quant_tools.modeling.agent.tools import _load_dataset_panel
+    from ..dataset.records import load_dataset_panel
 
     # `_load_dataset_panel` and not a bare artifact read: it verifies the
     # panel against the hash recorded when the dataset was built. An edited
     # panel.parquet would otherwise be described here as though it were the
     # dataset, which is a quieter failure than a wrong model and the same
     # kind.
-    panel, meta, _directory = _load_dataset_panel(input_data.dataset_id)
+    panel, meta, _directory = load_dataset_panel(input_data.dataset_id)
 
     feature_cols = [c for c in meta.get("feature_ids", []) if c in panel.columns]
     if not feature_cols:

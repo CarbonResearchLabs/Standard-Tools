@@ -5,14 +5,14 @@ Claude drives the MODELING runtime end to end: catalog the features, build a
 panel, judge those features before fitting anything, fit and walk-forward
 validate a model, then evaluate its out-of-sample predictions as a portfolio.
 
-This is the one example script that does not use the 232-tool analysis
-surface. `standard_quant_tools.modeling.agent` is a separate 39-tool registry
+This is the one example script that does not use the 233-tool analysis
+surface. `standard_quant_tools.modeling.agent` is a separate 41-tool registry
 that the library never merges into the other one (Documentation/15_modeling.md
 explains why), so this script passes registry="modeling" to run_agent() and
 gets those tools and their own dispatch function together.
 
 There is no route_request() call here either, and that is not an oversight:
-the router exists to narrow 232 similarly-shaped tools down to the relevant
+the router exists to narrow 233 similarly-shaped tools down to the relevant
 category. The modeling tools are one ordered pipeline rather than a taxonomy
 of look-alikes, so there is nothing to narrow, and routing would be overhead
 with no selection ambiguity to remove.
@@ -72,7 +72,11 @@ Step 2 — Choose features deliberately
 
 Step 3 — Build the dataset
   build_model_dataset with a spec carrying universe, start, end, features and
-  target. It returns a dataset_id. Every later step needs that exact id.
+  target. For local order events use build_execution_panel. For matched
+  option and underlying data use implied_realized_variance_panel with a
+  horizon and interval. For prepared features use register_external_panel.
+  Keep the dataset_id returned by the chosen route. When scoring an external
+  model, use a separate scoring_dataset_id with matching features.
 
 Step 4 — Judge the features BEFORE fitting anything
   analyze_features on the dataset_id. This is the step most likely to change

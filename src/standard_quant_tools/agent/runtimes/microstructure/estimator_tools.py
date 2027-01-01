@@ -31,7 +31,6 @@ explained -- and says so; see the CHANGELOG entry of 2026-09-27.
 from __future__ import annotations
 
 import logging
-import re
 from typing import Annotated, List, Literal, Optional
 from zoneinfo import ZoneInfo
 
@@ -49,6 +48,7 @@ from standard_quant_tools.agent.runtimes._json_safe import (
     finite_or_none as _finite_or_none,
 )
 from standard_quant_tools.analysis import microstructure_estimators as lib
+from standard_quant_tools.analysis.microstructure import session_minute
 from standard_quant_tools.data.databento import cross_venue_warning
 from standard_quant_tools.error import ValidationError
 
@@ -57,10 +57,6 @@ from ..handoff import resolve_frame as _resolve_frame
 
 logger = logging.getLogger(__name__)
 Stat = Annotated[Optional[float], BeforeValidator(_finite_or_none)]
-
-#: A session boundary, zero-padded on a 24-hour clock. '9:30' is refused
-#: rather than read, because '9:3' parses under a looser pattern as 09:03.
-_HHMM = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
 
 
 class _Result(BaseModel):
@@ -362,18 +358,12 @@ class VolumeProfileInput(BaseModel):
     @field_validator("session_start", "session_end")
     @classmethod
     def _a_clock_time(cls, value: str) -> str:
-        if not _HHMM.fullmatch(value.strip()):
-            raise ValueError(
-                f"{value!r} is not a session time. Give HH:MM on a 24-hour "
-                "clock, zero-padded -- '09:30', not '9:3' or '9:30am'."
-            )
+        session_minute(value, strict=True)
         return value.strip()
 
     @model_validator(mode="after")
     def _session_is_forward(self) -> "VolumeProfileInput":
-        start = [int(part) for part in self.session_start.split(":")]
-        end = [int(part) for part in self.session_end.split(":")]
-        if end[0] * 60 + end[1] <= start[0] * 60 + start[1]:
+        if self.session_end <= self.session_start:  # already validated and zero-padded
             raise ValueError(
                 f"session_end {self.session_end!r} must be later in the day "
                 f"than session_start {self.session_start!r}. A session that "

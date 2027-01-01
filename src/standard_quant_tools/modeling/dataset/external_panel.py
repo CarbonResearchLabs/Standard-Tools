@@ -47,7 +47,12 @@ import pandas as pd
 
 from standard_quant_tools.data import external as _external
 from standard_quant_tools.error import ValidationError
-from standard_quant_tools.modeling.features.base import RESERVED_PANEL_COLUMNS
+from standard_quant_tools.modeling.features.base import (
+    EVENT_PREFIX,
+    LABEL_END_PREFIX,
+    TARGET_PREFIX,
+    reserved_panel_column,
+)
 
 #: The canonical long-panel columns. `label_end_date` is optional in the
 #: FILE: without it the registration derives each row's end from the
@@ -70,8 +75,6 @@ PANEL_LABEL_END = "label_end_date"
 #: same feature matrix N times. One panel, N label columns, and the
 #: experiment picks -- which is also what makes the horizons COMPARABLE,
 #: since every model then sees the same rows and the same folds.
-TARGET_PREFIX = "target__"
-LABEL_END_PREFIX = "label_end_date__"
 
 
 def target_column_for(name: str) -> str:
@@ -81,7 +84,6 @@ def target_column_for(name: str) -> str:
 #: The event indicator beside a censored label, per declared target and on
 #: the plain name for the primary, as the label and its end date are.
 PANEL_EVENT = "event"
-EVENT_PREFIX = "event__"
 
 
 def event_column_for(name: str) -> str:
@@ -144,18 +146,22 @@ def _resolve_columns(
                 "whether the event the duration counts to was observed."
             )
 
+    if date_column == entity_column:
+        raise ValidationError("date_column and entity_column must be distinct.")
     rename = {date_column: PANEL_DATE, entity_column: PANEL_ENTITY}
+    roles = {date_column: "date", entity_column: "entity"}
     # The PRIMARY target is the first one, and it also lands on plain
     # `target`/`label_end_date` so that a multi-horizon panel is still an
     # ordinary panel to everything that has only ever seen one.
-    for index, target in enumerate(targets):
-        rename[str(target["column"])] = target_column_for(target["name"])
-        ends = target.get("label_end_column")
-        if ends is not None:
-            rename[str(ends)] = label_end_column_for(target["name"])
-        events = target.get("event_column")
-        if events is not None:
-            rename[str(events)] = event_column_for(target["name"])
+    for source, role, output in _label_columns(targets):
+        previous = roles.setdefault(source, role)
+        if previous != role:
+            raise ValidationError(
+                f"Column {source!r} cannot serve as both {previous} and {role}."
+            )
+        # Several labels may share one closing timestamp or event
+        # indicator. Read that column once, then give each label its view.
+        rename.setdefault(source, output)
 
     if feature_columns is None:
         features = [c for c in columns if c not in rename]
@@ -182,15 +188,28 @@ def _resolve_columns(
             "learn from."
         )
 
-    reserved = sorted(set(features) & set(RESERVED_PANEL_COLUMNS))
+    if len(set(features)) != len(features):
+        raise ValidationError("feature_columns must contain distinct column names.")
+    reserved = sorted(c for c in features if reserved_panel_column(c))
     if reserved:
         raise ValidationError(
             f"feature column(s) {reserved} collide with the panel schema's "
-            f"own reserved names {sorted(RESERVED_PANEL_COLUMNS)}. Rename "
+            "reserved keys, outcomes or label metadata. Rename "
             "them in the extract; left alone they would overwrite the "
             "column the engine reads rather than adding to it."
         )
     return rename, features
+
+
+def _label_columns(targets: Sequence[Dict[str, Any]]):
+    for target in targets:
+        for role, make_name in (
+            ("column", target_column_for),
+            ("label_end_column", label_end_column_for),
+            ("event_column", event_column_for),
+        ):
+            if target.get(role) is not None:
+                yield str(target[role]), role, make_name(target["name"])
 
 
 def _label_end_from_horizon(panel: pd.DataFrame, horizon: int) -> pd.Series:
@@ -273,6 +292,9 @@ def load_external_panel(
         )
     panel = pd.concat(frames, ignore_index=True)
     panel = panel.rename(columns=rename)
+    for source, _, output in _label_columns(targets):
+        if rename[source] != output:
+            panel[output] = panel[rename[source]]
 
     panel[PANEL_DATE] = pd.to_datetime(panel[PANEL_DATE], errors="coerce")
     if panel[PANEL_DATE].isna().any():
@@ -282,13 +304,30 @@ def load_external_panel(
             "A row that cannot be placed in time cannot be assigned to a "
             "fold, and the walk-forward split is built on that axis."
         )
+    if (
+        panel[PANEL_ENTITY].isna().any()
+        or panel[PANEL_ENTITY].astype(str).str.strip().eq("").any()
+    ):
+        raise ValidationError(
+            f"{entity_column!r} must identify an entity on every row."
+        )
     for target in targets:
         ends = label_end_column_for(target["name"])
         if ends in panel.columns:
-            panel[ends] = pd.to_datetime(panel[ends], errors="coerce")
+            parsed = pd.to_datetime(panel[ends], errors="coerce")
+            if (panel[ends].notna() & parsed.isna()).any():
+                raise ValidationError(
+                    f"target {target['name']!r} has an unparseable label_end_column. "
+                    "The end time determines which training rows must be purged."
+                )
+            panel[ends] = parsed
         events = event_column_for(target["name"])
         if events in panel.columns:
             values = pd.to_numeric(panel[events], errors="coerce")
+            if (panel[events].notna() & values.isna()).any():
+                raise ValidationError(
+                    f"target {target['name']!r}: event_column must hold 0 or 1."
+                )
             present = values.dropna()
             if not present.isin([0, 1]).all():
                 sample = sorted(present[~present.isin([0, 1])].unique().tolist())[:5]

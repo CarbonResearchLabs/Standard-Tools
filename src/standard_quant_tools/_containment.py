@@ -19,7 +19,7 @@ directories the operator listed.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable, Union
 
 from standard_quant_tools.error import ValidationError
 
@@ -50,12 +50,15 @@ def is_within_any(resolved: Path, roots: Iterable[Path]) -> bool:
     return any(is_within(resolved, root) for root in roots)
 
 
-def require_within_any(resolved: Path, roots: Iterable[Path], message: str) -> Path:
+def require_within_any(
+    resolved: Path, roots: Iterable[Path], message: Union[str, Callable[[], str]]
+) -> Path:
     """`resolved` itself when it lies inside one of `roots`; a
     ValidationError carrying `message` otherwise. An empty `roots` admits
     nothing, which is the safe reading of "no directory is allowed"."""
     if not is_within_any(resolved, roots):
-        raise ValidationError(message)
+        # Rendering the external-data diagnostic can itself resolve paths.
+        raise ValidationError(message() if callable(message) else message)
     return resolved
 
 

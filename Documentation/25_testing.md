@@ -149,17 +149,9 @@ compared with 6:54 for the compiled run. The suite has grown since then.
 
 ### December 2026 verification
 
-On Windows with Python 3.12 and `SQT_EXPECT_NATIVE=1`, pytest collected
-**21,264 tests**. The standard selection covers 19,341 tests, excluding
-1,923 integration, slow and benchmark cases. Across the December 31 runs,
-**19,273 distinct cases passed and 68 were skipped**.
-
-The seven-process run passed 19,268 cases and skipped 69. Of those skips,
-one OpenMP policy test passed when repeated with default thread settings.
-Four additional grid regressions passed in the final backtest run, which
-passed all 1,639 selected cases. The separate run with default thread
-settings passed all nine OpenMP policy tests and all 31 strategy tests,
-including four large-series cases outside the standard selection.
+On Windows with Python 3.12 and the native extension, pytest collected
+**21,699 tests**. The standard selection includes 19,759 tests and excludes
+1,940 cases marked integration, slow or benchmark.
 
 The focused compatibility selection passed 457 tests and skipped 68 with
 `SQT_DISABLE_NATIVE=1` on pandas 3.1.2. All 525 passed with the extension
@@ -262,15 +254,15 @@ sleeps for nothing. Once per run of the package (about 13 s)
 `publish_fixtures` builds what a baseline can name:
 price, returns, score, signal and weight panels, an equity curve, a trade
 log, a tick tape and quotes, registered order-book and order-event files, an
-indicator panel, a data bundle, a dataset, two ridge models, predictions with
-outcomes and two decision records. `published_baseline` substitutes them into
+indicator panel, a data bundle, registered datasets, regression and survival
+models, predictions with outcomes and two decision records. `published_baseline` substitutes them into
 each synthesized input by field name. A synthesized input used to refuse at
 the baseline for about two tools in five — no reference, dataset or model
-existed — so every mutation of them re-tested the argument lookup. Every
-tool must now RETURN on its published baseline except the thirteen in
-`EXPECTED_BASELINE_REFUSAL` (a tick, quote, depth or vendor feed, a Polygon
-key, a remote model store, a survival or interval model), each with its
-reason, and an entry that starts returning fails until it is removed.
+existed — so every mutation of them re-tested the argument lookup.
+Of the 285 tools, 275 return a result on local fixtures, including survival
+prediction, interval evaluation and model monitoring.
+The ten entries in `EXPECTED_BASELINE_REFUSAL` cover vendor data and remote
+stores. An exemption fails if the tool starts returning a result.
 
 **Probes are generated from the input schema**, beside the ten value
 mutations: `0` and `-1` for every integer (a negative seed among them), 5000
@@ -304,7 +296,7 @@ fixtures, with the unchanged baselines as the null case.
 **Inputs are synthesized from the schema**, not hand-written. A hand-written
 fixture list covers the tools that existed when it was written — which makes
 the newest tools, where the bugs are, precisely the ones never fuzzed. All
-283 tools get a valid baseline and ten mutation families per numeric
+285 tools get a valid baseline and ten mutation families per numeric
 argument: empty, single-element, all-identical, all-zero, NaN, infinity,
 1e300, 1e-300, negated, truncated.
 
@@ -319,7 +311,7 @@ six modeling tools. The floor guard that was supposed to notice asked for
 tools of headroom for the gap to grow in.
 
 `EXPECTED_UNSYNTHESIZABLE` declares every absence with its reason, and is at
-present EMPTY -- every one of the 283 tools is synthesizable, so every
+present EMPTY -- every one of the 285 tools is synthesizable, so every
 one is fuzzed. Two guards hold it that way: an undeclared gap fails, and a declared gap
 that has since been fixed also fails, so the list cannot become a place
 exemptions accumulate. The floor is expressed against the live surface

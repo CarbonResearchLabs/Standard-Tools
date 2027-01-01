@@ -65,6 +65,8 @@ import pandas as pd
 from standard_quant_tools._blas import single_threaded_blas
 from standard_quant_tools.error import ValidationError
 
+from .microstructure import session_minutes as _session_bounds
+
 logger = logging.getLogger(__name__)
 
 #: Below this many observations none of these estimators mean anything. Roll
@@ -1028,7 +1030,11 @@ def order_flow_imbalance(
 
 
 def _fill_volume_buckets(
-    volume: np.ndarray, signs: np.ndarray, bucket_size: float
+    volume: np.ndarray,
+    signs: np.ndarray,
+    bucket_size: float,
+    *,
+    expected_buckets: Optional[int] = None,
 ) -> "tuple[List[float], List[float], float]":
     """Fill equal-volume buckets bar by bar, splitting each bar's volume by
     the sign of its return: a positive sign is buying, a negative selling,
@@ -1094,6 +1100,12 @@ def _fill_volume_buckets(
                 sells.append(current_sell)
                 current_buy = current_sell = filled = 0.0
         i += 1
+    # Repeated subtraction can put the last bucket just outside the per-bar
+    # tolerance. Close it only when it completes the requested partition.
+    if expected_buckets == len(buys) + 1 and filled >= bucket_size * (1.0 - 1e-9):
+        buys.append(current_buy)
+        sells.append(current_sell)
+        filled = 0.0
     return buys, sells, filled
 
 
@@ -1141,6 +1153,8 @@ def estimate_vpin(
     volume = frame["volume"].to_numpy()
     total_volume = float(volume.sum())
     bucket_size = total_volume / n_buckets
+    if not np.isfinite(bucket_size) or bucket_size <= 0:
+        raise ValidationError("estimate_vpin: bucket size must be finite and positive.")
 
     # Walk the bars, filling equal-volume buckets and splitting each bar's
     # volume by the sign of its return.
@@ -1157,18 +1171,10 @@ def estimate_vpin(
     undirected_share = (
         float(volume[signs == 0].sum() / total_volume) if total_volume > 0 else 0.0
     )
-    buys, sells, filled = _fill_volume_buckets(volume, signs, bucket_size)
-    # The trailing partial bucket is NOT appended. It held a float residue
-    # of one bar, its VPIN was exactly 1.0 by construction, and it landed
-    # last -- dominating current_vpin, with 51 buckets reported for 50
-    # requested (findings).
-    # The last bucket closes on the last bar's volume to within rounding:
-    # the sum of the takes equals the total only in exact arithmetic, so
-    # a bucket short by a few ulps is full, not residue.
-    if filled >= bucket_size * (1.0 - 1e-9):
-        buys.append(current_buy)
-        sells.append(current_sell)
-        filled = 0.0
+    # Never count a trailing residue as an additional, one-sided bucket.
+    buys, sells, filled = _fill_volume_buckets(
+        volume, signs, bucket_size, expected_buckets=n_buckets
+    )
     residual_volume = float(filled)
 
     buys_a = np.asarray(buys)
@@ -1472,19 +1478,6 @@ def _clock(minute: float) -> str:
     """Minutes after midnight as HH:MM, truncated to the minute."""
     whole = int(minute)
     return f"{whole // 60:02d}:{whole % 60:02d}"
-
-
-def _session_bounds(session) -> "tuple[int, int]":
-    def _minutes(label: str) -> int:
-        hours, minutes = str(label).split(":")
-        return int(hours) * 60 + int(minutes)
-
-    lo, hi = _minutes(session[0]), _minutes(session[1])
-    if hi <= lo:
-        raise ValidationError(
-            f"session={tuple(session)!r} must end after it starts (HH:MM, HH:MM)."
-        )
-    return lo, hi
 
 
 def implementation_shortfall(

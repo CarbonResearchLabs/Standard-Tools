@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from ..features.base import LABEL_END_PREFIX, TARGET_PREFIX, reserved_panel_column
+
 
 def build_returns_panel(close_by_entity: Dict[str, pd.Series]) -> pd.DataFrame:
     """dates x entities panel of Close-to-Close returns, aligned on the
@@ -129,23 +131,17 @@ def _stack(
     if label_end_by_entity is not None:
         added.append((LABEL_END_COL, label_end_by_entity))
     for name, by_entity in (extra_targets or {}).items():
-        added.append((f"target__{name}", by_entity))
+        added.append((f"{TARGET_PREFIX}{name}", by_entity))
     for name, by_entity in (extra_label_ends or {}).items():
-        added.append((f"label_end_date__{name}", by_entity))
+        added.append((f"{LABEL_END_PREFIX}{name}", by_entity))
     stacked = _stack_columns(per_entity_features, added)
     if stacked is not None:
         return stacked
     frames = []
     for entity, feat_df in per_entity_features.items():
         frame = feat_df.copy()
-        if target_by_entity is not None:
-            frame["target"] = target_by_entity[entity]
-        if label_end_by_entity is not None:
-            frame[LABEL_END_COL] = label_end_by_entity[entity]
-        for name, by_entity in (extra_targets or {}).items():
-            frame[f"target__{name}"] = by_entity[entity]
-        for name, by_entity in (extra_label_ends or {}).items():
-            frame[f"label_end_date__{name}"] = by_entity[entity]
+        for column, by_entity in added:
+            frame[column] = by_entity[entity]
         frame["entity"] = entity
         frame["date"] = frame.index
         frames.append(frame.reset_index(drop=True))
@@ -292,15 +288,10 @@ def stack_long(
         extra_targets,
         extra_label_ends,
     )
-    reserved = ("date", "entity", "target", LABEL_END_COL)
     label_cols = [
-        c
-        for c in long_panel.columns
-        if c.startswith("target__") or c.startswith("label_end_date__")
+        c for c in long_panel.columns if c.startswith((TARGET_PREFIX, LABEL_END_PREFIX))
     ]
-    feature_cols = [
-        c for c in long_panel.columns if c not in reserved and c not in label_cols
-    ]
+    feature_cols = [c for c in long_panel.columns if not reserved_panel_column(c)]
 
     attribution = attribute_drops(long_panel, feature_cols, target_col="target")
 

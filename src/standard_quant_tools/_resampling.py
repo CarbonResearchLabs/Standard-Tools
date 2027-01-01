@@ -62,9 +62,15 @@ import math
 
 import numpy as np
 
+from standard_quant_tools.error import ValidationError
 from standard_quant_tools.numeric_contract import require_positive_int
 
-__all__ = ["block_indices", "circular_block_indices", "circular_block_scale"]
+__all__ = [
+    "block_indices",
+    "circular_block_indices",
+    "circular_block_scale",
+    "draw_block_resamples",
+]
 
 
 def block_indices(
@@ -155,6 +161,44 @@ def circular_block_indices(
     n_blocks = int(math.ceil(target / span))
     starts = rng.integers(0, n, n_blocks)
     return ((starts[:, None] + np.arange(span)) % n).ravel()[:target]
+
+
+def draw_block_resamples(
+    array: np.ndarray,
+    block_size: int,
+    count: int,
+    rng: np.random.Generator,
+    *,
+    circular: bool = False,
+    contiguous: bool = True,
+) -> np.ndarray:
+    """Draw a batch of same-length block resamples of a one-dimensional series.
+
+    Each row and the final RNG state match consecutive calls to
+    `block_indices` or `circular_block_indices`. NumPy fills the matrix of
+    starts in row order. Selecting windows directly avoids materializing an
+    index for each observation. Only the first `span - 1` values need to be
+    appended for the last possible circular window.
+
+    When the last block is cut short, a reduction along each row can read
+    the result with padding between rows. Pass `contiguous=False` in that
+    case to avoid copying the batch a second time.
+    """
+    where = "circular_block_indices" if circular else "block_indices"
+    n = require_positive_int(array.size, "n", where)
+    span = min(require_positive_int(block_size, "block_size", where), n)
+    count = require_positive_int(count, "count", "draw_block_resamples")
+    if array.ndim != 1:
+        raise ValidationError("draw_block_resamples requires a one-dimensional series")
+    n_blocks = -(-n // span)
+    high = n if circular else n - span + 1
+    starts = rng.integers(0, high, (count, n_blocks))
+    source = array
+    if circular and span > 1:
+        source = np.concatenate([array, array[: span - 1]])
+    windows = np.lib.stride_tricks.sliding_window_view(source, span)
+    rows = windows[starts].reshape(count, -1)[:, :n]
+    return np.ascontiguousarray(rows) if contiguous else rows
 
 
 def circular_block_scale(n: int, block_size: int) -> float:

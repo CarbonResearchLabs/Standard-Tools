@@ -35,6 +35,7 @@ than left to whatever a caller passes.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Dict, Iterable, List, Sequence
 
 import pandas as pd
@@ -155,7 +156,7 @@ def expanded_feature_ids(specs: Iterable) -> List[str]:
             "apply them to the features whose history you actually believe in "
             "rather than to all of them."
         )
-    duplicates = sorted({n for n in names if names.count(n) > 1})
+    duplicates = sorted(n for n, count in Counter(names).items() if count > 1)
     if duplicates:
         raise ValidationError(
             f"these panel columns are requested more than once: {duplicates}. "

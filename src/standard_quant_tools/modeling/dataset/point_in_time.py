@@ -120,6 +120,11 @@ def validate_pit_frame(
     return out
 
 
+def _date_only_mask(stamps: pd.Series) -> pd.Series:
+    """Compare in the source timezone. A UTC conversion could move midnight."""
+    return stamps == stamps.dt.normalize()
+
+
 def actionable_times(stamps: pd.Series, date_stamps: str) -> pd.Series:
     """Earliest usable instants under the source's date-only convention."""
     if date_stamps == "same_day":
@@ -128,7 +133,7 @@ def actionable_times(stamps: pd.Series, date_stamps: str) -> pd.Series:
         raise ValidationError(f"Unknown date_stamps policy {date_stamps!r}.")
     # Decide per record. A future timed release, even for another entity,
     # must never make an earlier dated filing visible sooner.
-    dated = stamps == stamps.dt.normalize()
+    dated = _date_only_mask(stamps)
     if not dated.any():
         return stamps
     result = stamps.copy()
@@ -292,10 +297,10 @@ def stamped_by_date(available: pd.Series) -> bool:
     whatever zone the column carries. An empty column is not."""
     stamps = available.dropna()
     if not pd.api.types.is_datetime64_any_dtype(stamps):
-        stamps = pd.to_datetime(stamps)
+        stamps = pd.to_datetime(stamps, format="mixed")
     if stamps.empty:
         return False
-    return bool((stamps == stamps.dt.normalize()).all())
+    return bool(_date_only_mask(stamps).all())
 
 
 def _one_timezone(left: pd.Series, right: pd.Series) -> Tuple[pd.Series, pd.Series]:

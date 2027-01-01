@@ -8,16 +8,20 @@ from standard_quant_tools.agent.models import (
     EstimateCovarianceInput,
     EstimateTradeCostInput,
     LiquidityAnalysisInput,
-    LiquidityEventsInput,
-    MicrostructureInput,
     PlanRebalanceInput,
     PortfolioOptimizationInput,
     PositionSizerInput,
     RiskAttributionInput,
-    SpreadProxyCheckInput,
     StressTestInput,
-    TradeProfileInput,
 )
+from standard_quant_tools.agent.models import (
+    LiquidityEventsInput as LiquidityEventsInput,
+)
+from standard_quant_tools.agent.models import MicrostructureInput as MicrostructureInput
+from standard_quant_tools.agent.models import (
+    SpreadProxyCheckInput as SpreadProxyCheckInput,
+)
+from standard_quant_tools.agent.models import TradeProfileInput as TradeProfileInput
 
 from .construction_tools import (  # noqa: F401
     CONSTRUCTION_TOOL_DEFS,
@@ -47,9 +51,11 @@ from .risk_decomposition_tools import (  # noqa: F401
     decompose_factor_risk,
     decompose_tail_risk,
 )
+
+# Keep the original tick-tool imports for callers. Only microstructure
+# registers and dispatches those functions, with the same implementation.
 from .tools import (
     check_spread_proxy,
-    detect_liquidity_events,
     estimate_covariance,
     estimate_trade_cost,
     get_capacity_report,
@@ -63,6 +69,7 @@ from .tools import (
     run_portfolio_optimization,
     run_stress_test,
 )
+from .tools import detect_liquidity_events as detect_liquidity_events
 from .weight_tools import (  # noqa: F401
     ConstructWeightsInput,
     construct_weights_from_scores,
@@ -217,4 +224,7 @@ __all__ = [
     "get_trade_profile",
     "run_portfolio_optimization",
     "run_stress_test",
+    "construct_weights_from_scores",
+    "estimate_covariance",
+    "plan_rebalance",
 ]

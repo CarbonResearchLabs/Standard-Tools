@@ -51,6 +51,7 @@ from standard_quant_tools.modeling.validation.metrics import (
     check_ic_method,
 )
 
+from ..features.base import require_predictor_columns, reserved_panel_column
 from ..features.transforms import _ranks_and_counts
 from ..specs import _parse_date
 from ..validation import metrics as _metrics
@@ -103,7 +104,7 @@ def _require_columns(panel: pd.DataFrame, feature_ids: Sequence[str]) -> None:
     if unknown:
         raise ValidationError(
             f"feature report: panel has no column(s) {unknown}. "
-            f"Available: {sorted(c for c in panel.columns if c not in ('date', 'entity', 'target'))}"
+            f"Available: {sorted(c for c in panel.columns if not reserved_panel_column(c))}"
         )
 
 
@@ -125,6 +126,10 @@ def _named_once(
     reaches the same lookup the same way. The tool doors refuse a repeated
     name in their schemas; this is the same rule for a direct caller.
     """
+    # Standalone redundancy reports also serve ordinary factor matrices,
+    # where a column such as "event" can be a genuine factor name.
+    if "target" in panel and "date" in panel and "entity" in panel:
+        require_predictor_columns(feature_ids, caller)
     counts = Counter(feature_ids)
     repeated = sorted(str(name) for name, n in counts.items() if n > 1)
     if repeated:
@@ -1140,6 +1145,7 @@ def lead_lag_ic_curve(
     and a uniformly shifted feature is just a different feature. It is a
     SCREEN, not a proof: it tells an agent where to look.
     """
+    require_predictor_columns([feature], "lead_lag_ic_curve")
     return _lead_lag_curves(panel, [feature], max_shift, method)[feature]
 
 

@@ -73,6 +73,7 @@ from typing import (
 )
 
 from standard_quant_tools._jsonsafe import sanitize_for_json
+from standard_quant_tools.agent._tool_definitions import tool_schemas
 from standard_quant_tools.audit.dispatch import (
     _forget_last_request_id,
     _run_and_record,
@@ -366,30 +367,18 @@ class Runtime:
         """
         from standard_quant_tools.agent.tools import TOOL_CATEGORY
 
-        wanted = (
-            set(categories) & set(self.categories)
-            if categories
-            else set(self.categories)
-        )
+        if categories is None:
+            return tool_schemas(self.tool_defs)
+        wanted = set(categories).intersection(self.categories)
 
         def _category_of(name: str) -> str:
-            # The modeling runtime has no entry in TOOL_CATEGORY -- it is
-            # one pipeline, not a taxonomy -- so its tools answer with the
-            # runtime's own name, which is the category it declares.
-            return TOOL_CATEGORY.get(name, self.name)
+            # Modeling and feature_lab each use their owning runtime as the
+            # category. A combined runtime's name is never that category.
+            return TOOL_CATEGORY.get(name) or owner_of(name) or self.name
 
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": description,
-                    "parameters": model.model_json_schema(),
-                },
-            }
-            for name, description, model in self.tool_defs
-            if _category_of(name) in wanted
-        ]
+        return tool_schemas(
+            entry for entry in self.tool_defs if _category_of(entry[0]) in wanted
+        )
 
     def dispatch(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Route a tool call, refusing anything this runtime does not own.
@@ -482,59 +471,29 @@ def _build() -> Dict[str, Runtime]:
             tool_defs=tuple(package.TOOL_DEFS),
         )
 
-    # The modeling runtime, wrapped rather than rebuilt. Its dispatch table
-    # is the SAME object modeling_dispatch routes through, so resolving it
-    # here cannot drift from calling it there.
-    from standard_quant_tools.modeling.agent import (
-        MODELING_TOOL_DISPATCH,
-        get_modeling_tools,
-    )
-
-    runtimes[MODELING_RUNTIME] = Runtime(
-        name=MODELING_RUNTIME,
-        label=RUNTIME_LABELS[MODELING_RUNTIME],
-        description=RUNTIME_DESCRIPTIONS[MODELING_RUNTIME],
-        categories=(MODELING_RUNTIME,),
-        dispatch_table=MODELING_TOOL_DISPATCH,
-        # Keyed by NAME, never zipped: get_modeling_tools() iterates its
-        # own ordered def list while MODELING_TOOL_DISPATCH is a separate
-        # dict, and the two orders do not match. Zipping them paired each
-        # description with another tool's input model -- schemas that
-        # looked plausible and described the wrong tool.
-        tool_defs=tuple(
-            (
-                tool["function"]["name"],
-                tool["function"]["description"],
-                MODELING_TOOL_DISPATCH[tool["function"]["name"]][1],
-            )
-            for tool in get_modeling_tools()
-        ),
-    )
-    # The feature_lab runtime, wrapped by reference exactly like modeling.
-    # Both live under modeling/agent because that is where the analysis they
-    # call lives; the RUNTIME boundary and the package layout answer
-    # different questions and do not have to agree.
+    # A runtime needs input classes here. Rendering every JSON schema to
+    # recover only its name and description would discard most of the work.
     from standard_quant_tools.modeling.agent.feature_tools import (
+        FEATURE_TOOL_DEFS,
         FEATURE_TOOL_DISPATCH,
-        get_feature_tools,
+    )
+    from standard_quant_tools.modeling.agent.tools import (
+        _MODELING_TOOL_DEFS,
+        MODELING_TOOL_DISPATCH,
     )
 
-    runtimes[FEATURE_LAB_RUNTIME] = Runtime(
-        name=FEATURE_LAB_RUNTIME,
-        label=RUNTIME_LABELS[FEATURE_LAB_RUNTIME],
-        description=RUNTIME_DESCRIPTIONS[FEATURE_LAB_RUNTIME],
-        categories=(FEATURE_LAB_RUNTIME,),
-        dispatch_table=FEATURE_TOOL_DISPATCH,
-        # Keyed by NAME rather than zipped, for the reason recorded above.
-        tool_defs=tuple(
-            (
-                tool["function"]["name"],
-                tool["function"]["description"],
-                FEATURE_TOOL_DISPATCH[tool["function"]["name"]][1],
-            )
-            for tool in get_feature_tools()
-        ),
-    )
+    for name, definitions, dispatch in (
+        (MODELING_RUNTIME, _MODELING_TOOL_DEFS, MODELING_TOOL_DISPATCH),
+        (FEATURE_LAB_RUNTIME, FEATURE_TOOL_DEFS, FEATURE_TOOL_DISPATCH),
+    ):
+        runtimes[name] = Runtime(
+            name=name,
+            label=RUNTIME_LABELS[name],
+            description=RUNTIME_DESCRIPTIONS[name],
+            categories=(name,),
+            dispatch_table=dispatch,
+            tool_defs=tuple(definitions),
+        )
     return runtimes
 
 
@@ -543,7 +502,7 @@ _RUNTIMES_LOCK = threading.Lock()
 
 
 def all_runtimes() -> Dict[str, Runtime]:
-    """Every non-modeling runtime, built once.
+    """Every runtime, built once.
 
     Built lazily rather than at import: this module is imported BY the
     package that defines the tools it indexes, and doing the work at import
@@ -593,7 +552,7 @@ def combine(names: Sequence[str], label: Optional[str] = None) -> Runtime:
     """
     if not names:
         raise ValueError("combine() needs at least one runtime name")
-    parts = [resolve(name) for name in names]
+    parts = [resolve(name) for name in dict.fromkeys(names)]
     table: Dict[str, Tuple[Callable[..., Any], type]] = {}
     categories: List[str] = []
     defs: List[Tuple[str, str, type]] = []

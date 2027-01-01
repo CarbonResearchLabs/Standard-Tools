@@ -19,14 +19,14 @@ import pandas as pd
 import pytest
 
 from standard_quant_tools.error import ValidationError
-from standard_quant_tools.modeling.agent import tools as modeling_tools
+from standard_quant_tools.modeling.agent import feature_tools
 from standard_quant_tools.modeling.agent.feature_models import CompareFeatureSetsInput
 from standard_quant_tools.modeling.agent.feature_tools import compare_feature_sets
 
 _PROBE = textwrap.dedent("""
     import pandas as pd
 
-    from standard_quant_tools.modeling.agent import tools as modeling_tools
+    from standard_quant_tools.modeling.agent import feature_tools
     from standard_quant_tools.modeling.agent.feature_models import (
         CompareFeatureSetsInput,
     )
@@ -42,7 +42,7 @@ _PROBE = textwrap.dedent("""
             "ret_1": [0.01, 0.02, -0.01, 0.0],
         }
     )
-    modeling_tools._load_dataset_panel = lambda dataset_id: (panel, {}, None)
+    feature_tools.load_dataset_panel = lambda dataset_id: (panel, {}, None)
     try:
         compare_feature_sets(
             CompareFeatureSetsInput(
@@ -92,7 +92,7 @@ def test_one_missing_feature_keeps_its_wording(monkeypatch):
     """Null: the single-feature message other tests and callers match on."""
     panel = _panel()
     monkeypatch.setattr(
-        modeling_tools, "_load_dataset_panel", lambda dataset_id: (panel, {}, None)
+        feature_tools, "load_dataset_panel", lambda dataset_id: (panel, {}, None)
     )
     with pytest.raises(ValidationError, match="has no feature 'ret_2'"):
         compare_feature_sets(
@@ -105,7 +105,7 @@ def test_one_missing_feature_keeps_its_wording(monkeypatch):
 def test_a_feature_named_on_both_sides_is_named_once(monkeypatch):
     panel = _panel()
     monkeypatch.setattr(
-        modeling_tools, "_load_dataset_panel", lambda dataset_id: (panel, {}, None)
+        feature_tools, "load_dataset_panel", lambda dataset_id: (panel, {}, None)
     )
     with pytest.raises(ValidationError) as excinfo:
         compare_feature_sets(

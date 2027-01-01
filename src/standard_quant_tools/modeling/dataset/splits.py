@@ -519,14 +519,25 @@ def _feature_reach(
     feature_specs: Sequence[Any],
     feature_defs: Sequence[Any],
     resolved_params: Sequence[Dict[str, Any]],
+    derived: Sequence[Any] = (),
 ) -> _Reach:
-    lags = lags_by_output_name(feature_specs)
+    lag_depth = {
+        name: max(lags)
+        for name, lags in lags_by_output_name([*feature_specs, *derived]).items()
+    }
+    # A lagged expression reads both inputs that far back. Propagate the
+    # greatest such distance to each source across the whole expression
+    # chain. Lags are separate output columns, so their depths do not add.
+    for expression in reversed(derived):
+        lag = lag_depth.get(expression.output_name, 0)
+        for name in expression.inputs:
+            lag_depth[name] = max(lag, lag_depth.get(name, 0))
     reach = _Reach()
     for fs, definition, params in zip(feature_specs, feature_defs, resolved_params):
         if definition.scope == FeatureScope.POINT_IN_TIME:
             continue
-        bars = int(resolved_warmup(definition, params)) + max(
-            lags.get(fs.output_name) or [0]
+        bars = int(resolved_warmup(definition, params)) + lag_depth.get(
+            fs.output_name, 0
         )
         reach.own = max(reach.own, bars)
         if definition.scope == FeatureScope.UNIVERSE:
@@ -584,12 +595,14 @@ def screen_price_jumps(
     resolved_params: Sequence[Dict[str, Any]],
     panel: pd.DataFrame,
     threshold: float = SPLIT_SCREEN_THRESHOLD,
+    *,
+    derived: Sequence[Any] = (),
 ) -> PriceJumpScreen:
     """
     Screen every entity's bars and the benchmark's, and count what reads
     each move. Reads the panel; never changes it.
     """
-    reach = _feature_reach(feature_specs, feature_defs, resolved_params)
+    reach = _feature_reach(feature_specs, feature_defs, resolved_params, derived)
     n = len(panel)
     screen = PriceJumpScreen(n_rows=n)
     label_columns = _label_columns(panel)

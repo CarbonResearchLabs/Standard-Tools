@@ -1,20 +1,12 @@
 """The `microstructure` runtime: what the market will charge you to trade.
 
-Eleven tools in two halves that answer the same question at two data
-fidelities. Four MEASURE spreads and order flow from ticks and refuse to run
-without a tick feed. Seven ESTIMATE the same quantities from OHLCV, which is
-the normal case, and each says what it is a proxy for and how it fails.
+The runtime covers tick and order book measurements, event studies,
+time series and estimates from OHLCV bars. Tools that require a tick feed
+refuse to run without one. Bar-based estimates describe their limitations.
 
-WHY IT LEFT `portfolio`. Four tools is not a runtime, it is overhead, so
-these sat inside `portfolio` while there were four of them. At eleven the
-grouping is worth its own boundary: `portfolio` turns a view into a
-position, while these price the road to it -- and an agent sizing a position
-rarely wants a tick-feed refusal in its listing. `portfolio_risk` keeps
-fourteen tools, so both sides clear the floor of eight.
-
-The four tick tools MOVED here, which breaks anything scoped to
-`portfolio`. MOVED_FROM turns that into an instruction rather than an
-"unknown tool" that reads like a hallucination.
+The tick tools originally belonged to portfolio. MOVED_FROM points
+callers using that scope to the new owner. The same functions remain
+importable at their original Python paths.
 """
 
 from standard_quant_tools.agent.models import (
@@ -168,4 +160,8 @@ __all__ = [
     "get_order_book_metrics",
     "get_order_flow_imbalance",
     "get_trade_profile",
+    "classify_trade_direction",
+    "get_effective_spread_series",
+    "get_order_event_metrics",
+    "get_quoted_spread_series",
 ]

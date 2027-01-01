@@ -31,10 +31,10 @@ A **category** narrows *within* a runtime. `--categories microstructure` is
 not the same as `--runtime microstructure`, and the difference matters when
 scoping an MCP session -- see [18_mcp.md](18_mcp.md).
 
-Two tools (`run_backtest_optimization`, `scan_pairs`) are long-running and
-are served only with `--enable-long-running`. A default MCP session is also
-scoped to four categories rather than all of them, so it advertises 61 of the
-283 below; `--runtime all --enable-long-running` serves every one.
+A default MCP session advertises 62 of the 285 tools.
+The default categories are `screener`, `analysis`, `quant_research`, `discovery`.
+Long-running tools (`run_backtest_optimization`, `scan_pairs`) require `--enable-long-running`.
+Use `--runtime all --enable-long-running` to serve the full catalog.
 
 
 ## The runtimes
@@ -42,7 +42,7 @@ scoped to four categories rather than all of them, so it advertises 61 of the
 | Runtime | Tools | Schema cost | Categories | Deep documentation |
 |---|---:|---:|---|---|
 | `research` | 46 | 75 KB | `screener`, `analysis`, `quant_research` | [08_analysis.md](08_analysis.md), [23_inference.md](23_inference.md) |
-| `modeling` | 39 | 236 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
+| `modeling` | 41 | 246 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
 | `backtest` | 35 | 103 KB | `backtest_execution`, `backtest_validation`, `custom_signal` | [04_backtesting.md](04_backtesting.md), [24_overfitting.md](24_overfitting.md) |
 | `meta` | 25 | 25 KB | `discovery`, `provenance` | [27_meta.md](27_meta.md), [10_auditability.md](10_auditability.md) |
 | `portfolio` | 23 | 57 KB | `portfolio_risk` | [05_portfolio.md](05_portfolio.md) |
@@ -54,7 +54,7 @@ scoped to four categories rather than all of them, so it advertises 61 of the
 | `allocation` | 11 | 56 KB | *(one surface)* | [31_allocation.md](31_allocation.md) |
 | `feature_lab` | 11 | 53 KB | *(one surface)* | [15_modeling.md](15_modeling.md) |
 | `finance` | 9 | 23 KB | *(one surface)* | [32_finance.md](32_finance.md) |
-| **Total** | **283** | | | |
+| **Total** | **285** | | | |
 
 ---
 
@@ -430,6 +430,13 @@ Turn a registered model's out-of-sample predictions into a tradeable signal pane
 **Required:** `model_id`, `run_id`, `name`\
 **Optional:** `score_direction`, `ranking_mode`, `deadband`, `proba_threshold`, `long_only`
 
+#### `build_execution_panel`
+
+Build a modeling dataset from submitted orders, fills and optional quotes. Choose fill_probability, censored time_to_fill, future_markout or adverse_selection. Returns a dataset_id for run_model_experiment and counts excluded orders by reason. Supply local CSV or Parquet files in the runs directory or SQT_EXTERNAL_DIRS and at least two distinct eligible submission times. Use register_external_panel if the labels are already computed.
+
+**Required:** `orders_path`, `fills_path`, `target_type`, `horizon`, `interval`\
+**Optional:** `horizon_bars`, `fill_rule`, `quotes_path`, `max_quote_age`, `markout_horizon`
+
 #### `build_model_dataset`
 
 Fetch OHLCV, compute requested features/target, persist the panel.
@@ -480,10 +487,10 @@ List the exchange calendars this installation knows, and resolve one into the nu
 
 #### `estimate_feature_warmup`
 
-How many bars of history a feature spec burns before its first usable row, at the parameters you are actually requesting. The catalog's lookback is a static number recorded against a feature's DEFAULT parameters, so it is simply wrong the moment a window is overridden: market.momentum is catalogued at 20 bars and consumes 900 when asked for lookback=900, and statistical.hurst is catalogued at 200 and consumes 500 at window=500. This reports declared beside resolved for every feature, names the one that BINDS (the only one worth shortening), adds the deepest lag on top -- lags are warm-up too, charged once at the deepest -- and converts the total into calendar days, which is the unit score_model's lookback_days is given in. That argument has no default that can be right for every spec: too small and scoring refuses with an empty panel, and nothing in the library derived it. Beside the total, bars_required_converged: the history after which a RECURSIVE feature (RSI, ATR, ADX, MACD, Parabolic SAR -- EMA and Wilder smoothers carry their start value forward) no longer depends on where the history started, 139 bars for RSI(14) against a first output at 14. That is what a scoring window must cover for the scored values to be the trained ones, given in calendar days as calendar_days_converged. Point-in-time features contribute nothing and are named, because their freshness is a staleness bound on records rather than a count of bars. This is the pre-build form of the question explain_dataset_row_loss answers afterwards, once a build has already been paid for. Pass dataset_id or model_id instead to price what a built dataset or a registered model records -- every column, or the ones named by column name -- at the parameters, interval and calendar it was built with, read from its verified spec without reading the panel. Unknown feature ids and invalid lags are refused here exactly as the dataset builder would refuse them. Fetches nothing.
+How many bars of history a feature spec burns before its first usable row, at the parameters you are actually requesting. The catalog's lookback is a static number recorded against a feature's DEFAULT parameters, so it is simply wrong the moment a window is overridden: market.momentum is catalogued at 20 bars and consumes 900 when asked for lookback=900, and statistical.hurst is catalogued at 200 and consumes 500 at window=500. This reports declared beside resolved for every feature, names the one that BINDS (the only one worth shortening), adds the deepest lag on top -- lags are warm-up too, charged once at the deepest -- and converts the total into calendar days, which is the unit score_model's lookback_days is given in. That argument has no default that can be right for every spec: too small and scoring refuses with an empty panel, and nothing in the library derived it. Beside the total, bars_required_converged: the history after which a RECURSIVE feature (RSI, ATR, ADX, MACD, Parabolic SAR -- EMA and Wilder smoothers carry their start value forward) no longer depends on where the history started, 139 bars for RSI(14) against a first output at 14. That is what a scoring window must cover for the scored values to be the trained ones, given in calendar days as calendar_days_converged. Point-in-time features contribute nothing and are named, because their freshness is a staleness bound on records rather than a count of bars. This is the pre-build form of the question explain_dataset_row_loss answers afterwards, once a build has already been paid for. Pass dataset_id or model_id instead to price what a built dataset or a registered model records -- every column, or the ones named by column name, including derived and lagged columns, at the parameters, interval and calendar it was built with, read from its verified spec without reading the panel. Unknown feature ids and invalid lags are refused here exactly as the dataset builder would refuse them. Fetches nothing.
 
 *No required arguments.*\
-**Optional:** `features`, `dataset_id`, `model_id`, `interval`, `calendar`
+**Optional:** `features`, `derived`, `dataset_id`, `model_id`, `interval`, `calendar`
 
 #### `evaluate_model_portfolio`
 
@@ -504,6 +511,13 @@ Evaluate ANY published predictions reference as a shared-cash portfolio: the pre
 Which column cost which training rows, and which are free to drop. Reports n_missing beside n_sole_missing, and the second is the actionable one: a 252-day feature sitting behind a 500-day one has n_missing in the hundreds of thousands and n_sole_missing of zero, so removing it gives back nothing. Reading only the first number produces a decision that feels informed and changes nothing, which is why "you lost 44% of the data" is not an answer.
 
 **Required:** `dataset_id`
+
+#### `implied_realized_variance_panel`
+
+Compare supplied option IV or European bid/ask prices with realized variance on an exact, timezone-aware underlying schedule. Read local CSV or Parquet tapes and return coverage and the panel path. Set horizon and interval to register mean squared one-bar log returns as future_realized_variance with publication-time purging for run_model_experiment.
+
+**Required:** `quotes_path`, `observations_path`, `observation_grid`\
+**Optional:** `as_of`, `year_days`, `horizon`, `interval`
 
 #### `inspect_dataset`
 
@@ -576,10 +590,10 @@ The schedule run_model_experiment would execute, on the real panel, before it ex
 
 #### `predict_survival_curve`
 
-Read a registered SURVIVAL model's curve S(t | x) for each entity as of a date: how likely each one is to still be waiting at t, plus the median time until its event. This is the question score_model cannot answer. score_model returns the survival model's risk score, which ranks the cross-section -- who fills first -- and has no units; this returns a probability at each time on a grid, which is what a deadline is read against and what a desk sizes on. Pass `times` to ask about specific horizons, or leave it unset for a grid of quantiles of the model's own baseline event times. median_survival is the first grid time where the curve falls to 0.5 or below, and is null when it never crosses inside the grid -- never the grid's last point. REFUSES: a model whose task is not survival (nothing but a duration-and-event label estimates a baseline hazard); an estimator that produces a risk and no survival function, with no fallback to the risk, because a ranking read as a probability is a number on the wrong scale; a `times` grid that is not strictly increasing and non-negative; a matrix over max_matrix_cells when include_matrix is set; and every gate score_model enforces (training-information cutoff, feature-implementation drift, universe pins, staleness). READ THE LEVEL CAREFULLY: under proportional hazards the ORDERING between these curves is what the model learned, while the LEVEL of any one of them belongs to the baseline hazard estimated on the training durations -- if the base rate has moved since training the ranking can still be right while every probability is off.
+Read a registered SURVIVAL model's curve S(t | x) for each entity as of a date: how likely each one is to still be waiting at t, plus the median time until its event. For models trained on external panels, pass scoring_dataset_id for the new window of decision features. This is the question score_model cannot answer. score_model returns the survival model's risk score, which ranks the cross-section -- who fills first -- and has no units; this returns a probability at each time on a grid, which is what a deadline is read against and what a desk sizes on. Pass `times` to ask about specific horizons, or leave it unset for a grid of quantiles of the model's own baseline event times. median_survival is the first grid time where the curve falls to 0.5 or below, and is null when it never crosses inside the grid -- never the grid's last point. REFUSES: a model whose task is not survival (nothing but a duration-and-event label estimates a baseline hazard); an estimator that produces a risk and no survival function, with no fallback to the risk, because a ranking read as a probability is a number on the wrong scale; a `times` grid that is not strictly increasing and non-negative; a matrix over max_matrix_cells when include_matrix is set; and every gate score_model enforces (training-information cutoff, feature-implementation drift, universe pins, staleness). READ THE LEVEL CAREFULLY: under proportional hazards the ORDERING between these curves is what the model learned, while the LEVEL of any one of them belongs to the baseline hazard estimated on the training durations -- if the base rate has moved since training the ranking can still be right while every probability is off.
 
 **Required:** `model_id`, `as_of`, `universe`\
-**Optional:** `lookback_days`, `max_staleness_days`, `universe_policy`, `times`, `n_times`, `include_matrix`, `max_matrix_cells`
+**Optional:** `scoring_dataset_id`, `lookback_days`, `max_staleness_days`, `universe_policy`, `times`, `n_times`, `include_matrix`, `max_matrix_cells`
 
 #### `preview_preprocessing`
 
@@ -611,7 +625,7 @@ Register a model package from an artifact store into THIS runs directory, verifi
 
 #### `register_external_panel`
 
-Register a feature matrix computed OUTSIDE this library -- by a C++ pipeline over an L2 feed, a warehouse query, another system -- as a modeling dataset, without copying it. Use this when the features already exist and build_model_dataset has nothing to fetch or compute. `horizon` is required and is the one thing not inferable from the file: the engine purges training rows whose label window overlaps the test fold, and a missing horizon disables that purge silently rather than failing. The panel's content hash is recorded and verified on every load, so an edited file fails loudly; a moved one stops loading. A file holding an (entity, date) pair more than once is refused with the count, before anything is registered. score_model cannot run on a model trained this way, because rebuilding features needs definitions this library does not have. The path must lie in the runs directory or a directory listed in SQT_EXTERNAL_DIRS.
+Register a feature matrix computed OUTSIDE this library -- by a C++ pipeline over an L2 feed, a warehouse query, another system -- as a modeling dataset, without copying it. Use this when the features already exist and build_model_dataset has nothing to fetch or compute. `horizon` is required and is the one thing not inferable from the file: the engine purges training rows whose label window overlaps the test fold, and a missing horizon disables that purge silently rather than failing. The panel's content hash is recorded and verified on every load, so an edited file fails loudly; a moved one stops loading. A file holding an (entity, date) pair more than once is refused with the count, before anything is registered. To score a model trained this way, register the scoring panel and pass its id to score_model as scoring_dataset_id. The path must lie in the runs directory or a directory listed in SQT_EXTERNAL_DIRS.
 
 **Required:** `path`\
 **Optional:** `horizon`, `targets`, `target_type`, `event_column`, `interval`, `date_column`, `entity_column`, `target_column`, `label_end_column`, `feature_columns`, `source`, `file_format`
@@ -632,10 +646,10 @@ Run a model that learns as its labels close, on a built dataset. The dates are w
 
 #### `score_model`
 
-Run a registered model forward and get its predictions for a universe as of a date. The step that turns a fitted model into something a backtest can consume, and the one where point-in-time discipline matters most: the `as_of` date is what stops the model seeing features that did not exist yet. It fetches bars for every name in `universe` through `as_of`, so it costs a data fetch; a registered model's out-of-sample metrics need none and are in inspect_model. Raw probabilities from a tree ensemble are NOT calibrated, so a 0.9 threshold may select no rows at all -- check the distribution before thresholding.
+Run a registered model forward and get its predictions for a universe as of a date. The step that turns a fitted model into something a backtest can consume, and the one where point-in-time discipline matters most: the `as_of` date is what stops the model seeing features that did not exist yet. For external models pass scoring_dataset_id for a panel with matching features and interval. Bar models fetch data for every name through as_of. A registered model's out-of-sample metrics need none and are in inspect_model. Raw probabilities from a tree ensemble are NOT calibrated, so a 0.9 threshold may select no rows at all -- check the distribution before thresholding.
 
 **Required:** `model_id`, `as_of`, `universe`\
-**Optional:** `lookback_days`, `max_staleness_days`, `universe_policy`
+**Optional:** `scoring_dataset_id`, `lookback_days`, `max_staleness_days`, `universe_policy`
 
 #### `score_prediction_intervals`
 

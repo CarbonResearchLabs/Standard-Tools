@@ -44,7 +44,9 @@ logger = logging.getLogger(__name__)
 PREDICT_SURVIVAL_CURVE_DESCRIPTION = (
     "Read a registered SURVIVAL model's curve S(t | x) for each entity as "
     "of a date: how likely each one is to still be waiting at t, plus the "
-    "median time until its event. This is the question score_model cannot "
+    "median time until its event. For models trained on external panels, "
+    "pass scoring_dataset_id for the new window of decision features. "
+    "This is the question score_model cannot "
     "answer. score_model returns the survival model's risk score, which "
     "ranks the cross-section -- who fills first -- and has no units; this "
     "returns a probability at each time on a grid, which is what a "
@@ -81,6 +83,7 @@ def predict_survival_curve(
         lookback_days=input_data.lookback_days,
         max_staleness_days=input_data.max_staleness_days,
         universe_policy=input_data.universe_policy,
+        scoring_dataset_id=input_data.scoring_dataset_id,
         times=input_data.times,
         n_times=input_data.n_times,
     )

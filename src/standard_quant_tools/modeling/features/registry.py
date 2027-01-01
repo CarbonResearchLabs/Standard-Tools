@@ -9,7 +9,7 @@ from typing import Dict, List, Optional
 
 from standard_quant_tools.error import ValidationError
 
-from .base import RESERVED_PANEL_COLUMNS, FeatureDefinition
+from .base import FeatureDefinition, reserved_panel_column
 
 FEATURE_REGISTRY: Dict[str, FeatureDefinition] = {}
 
@@ -31,13 +31,10 @@ def register_feature(definition: FeatureDefinition, *, overwrite: bool = False) 
     # registered as id="target" produced a column that collided with the
     # panel's own supervised target. Validate the name wherever it comes
     # from, not only on the path that happened to be noticed first.
-    if definition.id in RESERVED_PANEL_COLUMNS:
+    if reserved_panel_column(definition.id):
         raise ValidationError(
-            f"feature id {definition.id!r} is reserved by the panel schema "
-            f"({sorted(RESERVED_PANEL_COLUMNS)}) — a feature with no alias uses "
-            "its id as the output column name, so this would collide with a "
-            "column the panel builds itself. Choose a different id, or set an "
-            "alias on the FeatureSpec."
+            f"feature id {definition.id!r} is reserved by the panel schema. "
+            "Choose an id distinct from the panel keys and label columns."
         )
     if definition.id in FEATURE_REGISTRY and not overwrite:
         raise ValidationError(

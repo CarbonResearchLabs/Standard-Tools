@@ -53,6 +53,8 @@ from scipy.optimize import brentq
 
 from standard_quant_tools.error import ValidationError
 
+from .cash_flows import _total
+
 __all__ = [
     "MAX_GRID",
     "MAX_YEARS",
@@ -137,16 +139,6 @@ def _gordon_room(growth: float, rate: float) -> None:
 
 
 # ── the value ────────────────────────────────────────────────────────────
-
-
-def _total(values: Any) -> float:
-    """The correctly rounded sum; infinite or NaN, rather than the
-    ValueError `math.fsum` raises, when a discount factor overflowed."""
-    array = np.asarray(values, dtype=float)
-    if np.isfinite(array).all():
-        return math.fsum(array)
-    with np.errstate(invalid="ignore"):
-        return float(np.sum(array))
 
 
 def _discount_factors(rate: float, n_years: int) -> np.ndarray:

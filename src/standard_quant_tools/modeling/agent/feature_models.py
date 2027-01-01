@@ -25,7 +25,6 @@ is reviewable and one that is a diff of the whole package.
 
 from __future__ import annotations
 
-import math
 from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import (
@@ -38,36 +37,12 @@ from pydantic import (
 )
 from typing_extensions import Annotated
 
+from standard_quant_tools._jsonsafe import finite_float as _finite_or_none
 from standard_quant_tools.agent.models import Seed
 
 from ..analysis.feature_stability import PSI_MODERATE, PSI_SIGNIFICANT
 from ..limits import MAX_PERMUTATION_DRAWS
 from ..specs import ModelSpec, _parse_date
-
-
-def _finite_or_none(value: Any) -> Optional[float]:
-    """
-    A statistic, or None when it could not be computed.
-
-    Every number in this module comes from a cross-sectional calculation
-    that is undefined on some legal inputs -- a single entity per date has
-    no cross-section, a constant feature has no rank correlation. The
-    library represents those as NaN, which is fine in numpy and fatal at the
-    protocol boundary: `json.dumps(float("nan"))` emits a bare `NaN` token
-    that is not valid JSON and that a strict JSON-RPC client rejects.
-
-    So non-finite becomes `null`. That also happens to be the more truthful
-    encoding: `0.0` for an IC that was never calculable reads as "no signal"
-    when the answer is "no measurement".
-    """
-    if value is None:
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
-
 
 #: A float statistic that may legitimately be absent. See `_finite_or_none`.
 Stat = Annotated[Optional[float], BeforeValidator(_finite_or_none)]

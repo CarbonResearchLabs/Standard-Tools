@@ -51,9 +51,9 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import List, Optional
 
-from standard_quant_tools._containment import require_within
+from standard_quant_tools._containment import _comparable, require_within
 from standard_quant_tools._env import env_path
 from standard_quant_tools.error import ValidationError
 
@@ -74,8 +74,6 @@ DEVICE_NAMES = frozenset(
     {"con", "prn", "aux", "nul", "conin$", "conout$"}
     | {f"{port}{digit}" for port in ("com", "lpt") for digit in "0123456789¹²³"}
 )
-
-_EXTENDED_LENGTH_PREFIX = "\\\\?\\"
 
 
 def _default_runs_dir() -> Path:
@@ -123,10 +121,6 @@ def validate_identifier(value: str, field_name: str) -> None:
             "platform so what is stored here can be copied anywhere; choose "
             "another name."
         )
-
-
-def _comparable(path: Path) -> Path:
-    return Path(str(path).removeprefix(_EXTENDED_LENGTH_PREFIX))
 
 
 def _spelled_differently(requested: str, on_disk: str) -> bool:

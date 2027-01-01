@@ -17,9 +17,9 @@ hardcoded count to go stale here). Calling one spins up a fresh,
 independently-scoped run_agent() session for that worker and returns its
 final answer as the tool result.
 
-The workers span THREE registries. Seventeen draw from the 232-tool analysis
+The workers span THREE registries. Seventeen draw from the 233-tool analysis
 surface; two — Model Research and Model Builder — draw from the separate
-39-tool modeling runtime (standard_quant_tools.modeling.agent), and one from
+41-tool modeling runtime (standard_quant_tools.modeling.agent), and one from
 the 11-tool feature_lab runtime beside it, which the library never merges
 into the first. The orchestrator does not
 need to know that: a delegate call looks the same either way, and each

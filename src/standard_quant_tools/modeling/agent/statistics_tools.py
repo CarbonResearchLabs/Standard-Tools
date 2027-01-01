@@ -46,12 +46,12 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
-from standard_quant_tools.agent.runtimes._json_safe import finite_or_none
+from standard_quant_tools._jsonsafe import sanitize_for_json as _json_safe
 from standard_quant_tools.error import ValidationError
 
 from ..validation.comparison import (
@@ -75,24 +75,6 @@ from .statistics_models import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _json_safe(value: Any) -> Any:
-    """Every non-finite float in a nested structure turned into a null.
-
-    `NaN` is not valid JSON and several clients reject the whole response
-    at the transport layer rather than the one field that could not be
-    computed. The comparison blocks below are dictionaries the validation
-    layer built for a Python caller, so they are sanitized on the way out
-    rather than field by field.
-    """
-    if isinstance(value, dict):
-        return {key: _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, np.generic):
-        value = value.item()
-    return finite_or_none(value)
 
 
 # ── score_prediction_intervals ─────────────────────────────────────────

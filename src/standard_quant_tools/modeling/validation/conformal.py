@@ -45,6 +45,50 @@ MIN_CALIBRATION_ROWS = 10
 FitPredict = Callable[[np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray]]
 
 
+def calibration_masks(
+    row_dates: np.ndarray,
+    label_end: Optional[np.ndarray],
+    *,
+    folds: int,
+    embargo: int,
+    scheme: str,
+):
+    """Shared blocked and forward calibration on whole dates after purging."""
+    if scheme not in ("blocked", "forward"):
+        raise ValidationError(f"Unknown calibration scheme {scheme!r}.")
+    if folds < 1 or (scheme == "blocked" and folds < 2) or embargo < 0:
+        raise ValidationError("Invalid calibration folds or embargo.")
+    count = folds + int(scheme == "forward")
+    dates = np.asarray(row_dates)
+    if len(np.unique(dates)) < count:
+        raise ValidationError(
+            f"conformal calibration needs at least {count} distinct dates in "
+            f"the training window for {folds} {scheme} folds."
+        )
+    for train, test in date_block_splits(
+        dates, label_end, n_folds=count, embargo=embargo
+    ):
+        if scheme == "forward":
+            train &= dates < dates[test].min()
+        if train.any():
+            yield train, test
+
+
+def pool_calibration_scores(blocks: list[np.ndarray]) -> np.ndarray:
+    """Check the minimum sample on the pooled observations, once per fit."""
+    if not blocks:
+        raise ValidationError(
+            "conformal calibration held out no rows after the embargo and the purge."
+        )
+    pooled = np.concatenate(blocks)
+    if pooled.size < MIN_CALIBRATION_ROWS:
+        raise ValidationError(
+            f"conformal calibration has {pooled.size} held-out residual(s), fewer "
+            f"than the {MIN_CALIBRATION_ROWS} required. Widen train_window."
+        )
+    return pooled
+
+
 def held_out_residuals(
     fit_predict: FitPredict,
     row_dates: np.ndarray,
@@ -63,39 +107,24 @@ def held_out_residuals(
     refit is the engine's own -- same estimator, same parameters, same
     weights.
     """
-    n_dates = len(set(np.asarray(row_dates).tolist()))
-    if n_dates < n_folds:
-        raise ValidationError(
-            f"conformal calibration needs at least {n_folds} distinct dates in "
-            f"the training window for {n_folds} calibration folds; this window "
-            f"has {n_dates}."
-        )
     residuals = []
-    # The blocks, the embargo band and the label purge are
-    # `date_block_splits`; this loop used to hold that logic and the
-    # probability calibration held a weaker copy of nothing. See its
-    # docstring.
-    for train_mask, test_mask in date_block_splits(
-        row_dates, label_end, n_folds=n_folds, embargo=embargo
+    for train_mask, test_mask in calibration_masks(
+        row_dates, label_end, folds=n_folds, embargo=embargo, scheme="blocked"
     ):
-        y_true, y_pred = fit_predict(train_mask, test_mask)
-        residuals.append(
-            np.abs(np.asarray(y_true, dtype=float) - np.asarray(y_pred, dtype=float))
-        )
-    if not residuals:
-        raise ValidationError(
-            "conformal calibration held out no rows: every block left an empty "
-            "refit or an empty block after the embargo and the purge."
-        )
-    out = np.concatenate(residuals)
-    out = out[np.isfinite(out)]
-    if out.size < MIN_CALIBRATION_ROWS:
-        raise ValidationError(
-            f"conformal calibration has {out.size} held-out residual(s), fewer "
-            f"than the {MIN_CALIBRATION_ROWS} a quantile can be read from. Widen "
-            "train_window or lower intervals.calibration_folds."
-        )
-    return out
+        truth, prediction = fit_predict(train_mask, test_mask)
+        # A vector and a one-column matrix would broadcast to an n by n
+        # array. Each held-out observation contributes exactly one score.
+        expected = int(test_mask.sum())
+        y = np.asarray(truth, dtype=float)
+        pred = np.asarray(prediction, dtype=float)
+        allowed = ((expected,), (expected, 1))
+        if y.shape not in allowed or pred.shape not in allowed:
+            raise ValidationError(
+                f"Expected one outcome and prediction per held-out row ({expected})."
+            )
+        block = np.abs(y.ravel() - pred.ravel())
+        residuals.append(block[np.isfinite(block)])
+    return pool_calibration_scores(residuals)
 
 
 def conformal_radius(residuals: np.ndarray, alpha: float) -> float:
@@ -105,13 +134,17 @@ def conformal_radius(residuals: np.ndarray, alpha: float) -> float:
     the level asked -- the largest residual stands, which is the honest
     (wide) answer rather than a narrower one the sample cannot support.
     """
-    values = np.sort(np.asarray(residuals, dtype=float))
+    if not 0 < alpha < 1:
+        raise ValidationError("conformal_radius: alpha must be between zero and one.")
+    values = np.asarray(residuals, dtype=float).ravel()
     n = values.size
     if n == 0:
         raise ValidationError("conformal_radius: no residuals")
+    if not np.isfinite(values).all() or (values < 0).any():
+        raise ValidationError("conformal_radius requires finite nonnegative scores.")
     rank = int(math.ceil((n + 1) * (1.0 - alpha)))
     rank = min(max(rank, 1), n)
-    return float(values[rank - 1])
+    return float(np.partition(values, rank - 1)[rank - 1])
 
 
 __all__ = ["MIN_CALIBRATION_ROWS", "conformal_radius", "held_out_residuals"]

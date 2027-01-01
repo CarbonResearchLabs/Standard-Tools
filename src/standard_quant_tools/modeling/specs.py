@@ -9,6 +9,7 @@ tool surface.
 
 import math
 import os
+from collections import Counter
 from typing import Annotated, ClassVar, Dict, List, Literal, Optional, Union
 
 import pandas as pd
@@ -25,7 +26,7 @@ from pydantic import (
 
 from standard_quant_tools.backtest.financing import FinancingSpecInput
 
-from .features.base import RESERVED_PANEL_COLUMNS
+from .features.base import reserved_panel_column
 from .limits import (
     DEFAULT_MAX_FITS,
     MAX_FITS_CEILING,
@@ -190,20 +191,15 @@ class FeatureSpec(BaseModel):
 
         return validate_lags(v)
 
-    @field_validator("alias")
+    @field_validator("id", "alias")
     @classmethod
-    def _alias_is_a_usable_column_name(cls, v: Optional[str]) -> Optional[str]:
+    def _usable_column_name(cls, v: Optional[str], info) -> Optional[str]:
         if v is None:
             return v
         if not v.strip():
-            raise ValueError("alias must be a non-empty string")
-        # These are reserved by the long panel's own schema; an alias
-        # colliding with one would overwrite the column rather than add to it.
-        if v in RESERVED_PANEL_COLUMNS:
-            raise ValueError(
-                f"alias={v!r} is reserved by the panel schema "
-                "(date/entity/target/label_end_date)"
-            )
+            raise ValueError(f"{info.field_name} must be a non-empty string")
+        if reserved_panel_column(v):
+            raise ValueError(f"{info.field_name}={v!r} is reserved by the panel schema")
         return v
 
     @property
@@ -247,6 +243,16 @@ class DerivedFeatureSpec(BaseModel):
             "feature's `output_name` or another derived name."
         ),
     )
+
+    @field_validator("name")
+    @classmethod
+    def _usable_output_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("derived feature name must be a non-empty string")
+        if reserved_panel_column(value):
+            raise ValueError(f"derived name={value!r} is reserved by the panel schema")
+        return value
+
     op: Literal["ratio", "difference", "product", "sum"] = Field(
         ...,
         description=(
@@ -947,16 +953,15 @@ class DatasetSpec(BaseModel):
         collide is the panel column name, so that is what is checked; an
         `alias` distinguishes repeated uses of one feature.
         """
-        names = [f.output_name for f in v]
-        dupes = sorted({n for n in names if names.count(n) > 1})
+        names = Counter(f.output_name for f in v)
+        dupes = sorted(n for n, count in names.items() if count > 1)
         if not dupes:
             return v
 
         # Distinguish the two causes: a genuine alias collision is a
         # different mistake from repeating a feature without aliasing it.
-        repeated_ids = sorted(
-            {f.id for f in v if [s.id for s in v].count(f.id) > 1 and f.alias is None}
-        )
+        ids = Counter(f.id for f in v)
+        repeated_ids = sorted({f.id for f in v if ids[f.id] > 1 and f.alias is None})
         if repeated_ids:
             raise ValueError(
                 f"features would produce duplicate panel column(s): {dupes}. "

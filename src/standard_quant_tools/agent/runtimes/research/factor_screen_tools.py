@@ -29,11 +29,9 @@ from __future__ import annotations
 from typing import Annotated, Any, Dict, List, Optional
 
 from pydantic import (
-    BaseModel,
     BeforeValidator,
     ConfigDict,
     Field,
-    field_validator,
     model_validator,
 )
 
@@ -42,48 +40,26 @@ from standard_quant_tools.agent.runtimes._json_safe import (
     ExplainsNulls,
     finite_or_none,
 )
-from standard_quant_tools.agent.runtimes.streams import (
-    StreamAlignment,
-    aligned_streams,
-    columns_only_with_ref,
-    dated_streams,
-    exactly_one_source,
-    finite_dated_streams,
-    returns_ref_streams,
-)
+from standard_quant_tools.agent.runtimes.streams import StreamAlignment, aligned_streams
 from standard_quant_tools.analysis import factor_screen as screen_lib
-from standard_quant_tools.error import ValidationError
+
+from ._factor_sources import MAX_ASSETS as MAX_ASSETS
+from ._factor_sources import MAX_FACTORS as MAX_FACTORS
+from ._factor_sources import FactorSources
 
 Stat = Annotated[Optional[float], BeforeValidator(finite_or_none)]
-
-#: The most assets and factors one call takes, as `estimate_factor_model`
-#: takes them. Held in the validators, not advertised.
-MAX_ASSETS = 1000
-MAX_FACTORS = 50
 
 _WHO = "screen_factor_candidates"
 
 
-class FactorScreenInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class FactorScreenInput(FactorSources):
+    _tool = _WHO
 
     returns: Optional[Dict[str, Dict[str, float]]] = Field(
         None, description="{asset: {ISO date: return}}, two or more assets."
     )
-    returns_ref: Optional[str] = Field(
-        None, description="A returns_panel reference in place of returns."
-    )
-    columns: Optional[List[str]] = Field(
-        None, min_length=1, description="returns_ref's assets; default all."
-    )
     factors: Optional[Dict[str, Dict[str, float]]] = Field(
         None, description="{factor: {ISO date: return}}: base and candidates."
-    )
-    factors_ref: Optional[str] = Field(
-        None, description="A returns_panel reference in place of factors."
-    )
-    factor_columns: Optional[List[str]] = Field(
-        None, min_length=1, description="factors_ref's factors; default all."
     )
     base_factors: List[str] = Field(
         default_factory=list,
@@ -110,20 +86,8 @@ class FactorScreenInput(BaseModel):
         0.1, gt=0, le=0.5, description="Benjamini-Hochberg level to pass."
     )
 
-    @field_validator("returns", "factors")
-    @classmethod
-    def _finite_values(cls, v: Optional[Dict], info) -> Optional[Dict]:
-        most = MAX_ASSETS if info.field_name == "returns" else MAX_FACTORS
-        return finite_dated_streams(v, info.field_name, most=most)
-
     @model_validator(mode="after")
-    def _one_source_each(self) -> "FactorScreenInput":
-        for inline, ref, columns in (
-            ("returns", "returns_ref", "columns"),
-            ("factors", "factors_ref", "factor_columns"),
-        ):
-            exactly_one_source(self, inline, ref, _WHO)
-            columns_only_with_ref(self, columns, ref)
+    def _distinct_base_factors(self) -> "FactorScreenInput":
         repeated = sorted(
             {b for b in self.base_factors if self.base_factors.count(b) > 1}
         )
@@ -230,20 +194,6 @@ class FactorScreenResult(ExplainsNulls):
     warnings: List[str] = Field(default_factory=list)
 
 
-def _side(
-    inline: Optional[Dict[str, Dict[str, float]]],
-    ref: Optional[str],
-    columns: Optional[List[str]],
-    inline_field: str,
-    ref_field: str,
-) -> Dict[str, Any]:
-    """One side's series, as dated Series by name."""
-    if ref is None:
-        assert inline is not None  # one of the two, by the model
-        return dated_streams(inline, what=_WHO, field=inline_field)
-    return returns_ref_streams(ref, what=_WHO, columns=columns, field=ref_field)
-
-
 def _iso(stamp: Any) -> str:
     import pandas as pd
 
@@ -256,37 +206,7 @@ def screen_factor_candidates(input_data: FactorScreenInput) -> FactorScreenResul
     The candidates that pass significance, stability, redundancy and the
     risk model's out-of-sample minimum-variance test, and why the rest fail.
     """
-    assets = _side(
-        input_data.returns,
-        input_data.returns_ref,
-        input_data.columns,
-        "returns",
-        "returns_ref",
-    )
-    factors = _side(
-        input_data.factors,
-        input_data.factors_ref,
-        input_data.factor_columns,
-        "factors",
-        "factors_ref",
-    )
-    for side, values, most in (
-        ("asset", assets, MAX_ASSETS),
-        ("factor", factors, MAX_FACTORS),
-    ):
-        if len(values) > most:
-            raise ValidationError(
-                f"{_WHO}: {len(values)} {side} series, more than the {most} one "
-                "call takes. Name the ones you want in columns or "
-                "factor_columns."
-            )
-    both = [name for name in assets if name in factors]
-    if both:
-        raise ValidationError(
-            f"{_WHO}: {both[:5]} named both as an asset and as a factor. Each "
-            "name is one series on the common calendar, and an asset regressed "
-            "on itself is an identity; rename one side's series or leave it out."
-        )
+    assets, factors = input_data.resolve_sources()
     frame, alignment, notes = aligned_streams(
         {**assets, **factors},
         what=_WHO,

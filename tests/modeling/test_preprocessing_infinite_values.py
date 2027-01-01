@@ -53,6 +53,24 @@ def _message(call):
     [("winsorize", {"lower": 0.05, "upper": 0.95}), ("zscore", {})],
 )
 class TestTheStepsRefuseAnInfinity:
+    def test_numbers_in_object_columns_are_checked_on_both_paths(
+        self, monkeypatch, step_type, params
+    ):
+        from standard_quant_tools.modeling.features import transforms
+
+        train = _frame()
+        bad = _frame(inf_at=[(3, 1, -1)]).astype({"b": object})
+        step = build_step(step_type, params)
+        state = step.fit(train, CTX)
+        for native in (transforms.HAS_CPP, False):
+            monkeypatch.setattr(transforms, "HAS_CPP", native)
+            for call in (
+                lambda: fit_preprocessing(bad),
+                lambda: step.fit(bad, CTX),
+                lambda: step.transform(bad, state, CTX),
+            ):
+                assert "'b' (1)" in _message(call)
+
     def test_at_fit_with_the_default_fits_own_words(self, step_type, params):
         """Everything after the function name is the default fit's message,
         word for word: the columns, their counts, and the remedy."""
@@ -102,6 +120,22 @@ class TestTheStepsRefuseAnInfinity:
 
 
 class TestTheDefaultPipelineIsUnchanged:
+    def test_the_fallback_checks_training_rows_once(self, monkeypatch):
+        from standard_quant_tools.modeling.features import transforms
+
+        checked = []
+        original = transforms._infinite_columns
+
+        def counted(frame, matrix):
+            checked.append(frame.shape)
+            return original(frame, matrix)
+
+        monkeypatch.setattr(transforms, "HAS_CPP", False)
+        monkeypatch.setattr(transforms, "_infinite_columns", counted)
+        train = _frame()
+        transforms.fit_and_apply_preprocessing(train, _frame(20))
+        assert checked == [train.shape]
+
     def test_it_refuses_an_infinity_in_the_training_rows_as_before(self):
         """The default pair runs the fused fit, whose refusal names its own
         function, not a step."""

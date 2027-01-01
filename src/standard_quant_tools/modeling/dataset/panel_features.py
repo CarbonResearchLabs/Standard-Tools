@@ -55,6 +55,7 @@ import pandas as pd
 from standard_quant_tools.error import ValidationError
 from standard_quant_tools.indicators.panel import HAS_CPP, technical_indicators_panel
 
+from ..features import _is_builtin_feature
 from ..features.risk import atr_pct_from_atr, pct_b_from_bands
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,41 @@ _PANEL_FEATURES: Dict[str, Tuple[str, Dict[str, str], Optional[str]]] = {
 }
 
 _REQUIRED_COLUMNS = ("High", "Low", "Close")
+
+
+def shared_feature_outputs(
+    specs: Sequence[Any],
+    definitions: Sequence[Any],
+    params: Sequence[Dict[str, Any]],
+) -> dict[str, str]:
+    """Map repeated aliases to the first identical built-in computation.
+
+    Only the raw feature values are shared within one build. Fills and lags
+    still operate on each output independently. Keep extensions, mutable
+    options and non-scalar values on the original per-request path.
+    """
+    if len({fs.id for fs in specs}) == len(specs):
+        return {}
+    first = {}
+    shared = {}
+    for spec, definition, options in zip(specs, definitions, params):
+        if not _is_builtin_feature(definition) or any(
+            type(v) not in (int, float, bool, str, type(None)) for v in options.values()
+        ):
+            continue
+        # Preserve distinctions Python's numeric equality would erase,
+        # including True vs 1 and the sign of floating point zero.
+        key = (
+            definition.id,
+            tuple(
+                (k, type(v), v.hex() if type(v) is float else v)
+                for k, v in sorted(options.items())
+            ),
+        )
+        origin = first.setdefault(key, spec.output_name)
+        if origin != spec.output_name:
+            shared[spec.output_name] = origin
+    return shared
 
 
 def _aligned_groups(ohlcv_by_entity: Mapping[str, pd.DataFrame]) -> List[List[str]]:
@@ -216,6 +252,8 @@ def compute_panel_features(
     feature_defs: Sequence[Any],
     resolved_params: Sequence[Dict[str, Any]],
     ohlcv_by_entity: Mapping[str, pd.DataFrame],
+    *,
+    shared: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Dict[str, pd.Series]]:
     """
     Compute every panel-eligible feature for the whole universe at once.
@@ -240,8 +278,10 @@ def compute_panel_features(
 
     requests: List[Tuple[str, str, Dict[str, Any], Optional[str]]] = []
     for fs, definition, params in zip(feature_specs, feature_defs, resolved_params):
+        if shared and fs.output_name in shared:
+            continue
         mapping = _PANEL_FEATURES.get(definition.id)
-        if mapping is None:
+        if mapping is None or not _is_builtin_feature(definition):
             continue
         indicator, param_map, field = mapping
         # An unrecognized parameter would silently be dropped from the

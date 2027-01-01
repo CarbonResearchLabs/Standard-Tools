@@ -53,7 +53,6 @@ question, and a probe that could hang has no place in the default run.
 
 from __future__ import annotations
 
-import copy
 import json
 import math
 import re
@@ -76,7 +75,7 @@ pytestmark = pytest.mark.slow
 from standard_quant_tools.error import QuantError
 
 from . import hermetic, synth
-from .synth import is_finite_json, synthesize_surface
+from .synth import is_finite_json, synthesize_surface, unwrap_optional
 
 #: A refusal. Anything outside this set is a defect -- a bare ValueError
 #: included, for the reason in the module docstring.
@@ -142,9 +141,6 @@ EXPECTED_BASELINE_REFUSAL: dict[str, str] = {
     "check_spread_proxy": "reads from Polygon, which needs a key",
     "list_remote_models": "needs a remote model store",
     "pull_model_package": "needs a remote model store",
-    "predict_survival_curve": "needs a survival model; the fixtures train ridge",
-    "score_prediction_intervals": "needs interval predictions; the fixtures make points",
-    "monitor_model": "outcomes_ref is read as a path, not a published reference",
 }
 
 
@@ -549,23 +545,9 @@ _PAIRS = [
 ]
 
 
-def _unwrap(annotation: Any) -> Any:
-    while True:
-        origin = typing.get_origin(annotation)
-        if origin is typing.Annotated:
-            annotation = typing.get_args(annotation)[0]
-            continue
-        if origin is typing.Union:
-            options = [a for a in typing.get_args(annotation) if a is not type(None)]
-            if len(options) == 1:
-                annotation = options[0]
-                continue
-        return annotation
-
-
 def _shape(annotation: Any) -> str:
     """'int', 'float', 'str', 'list[str]', 'dict[float]', 'model', ..."""
-    ann = _unwrap(annotation)
+    ann = unwrap_optional(annotation)
     origin = typing.get_origin(ann)
     if ann is bool or origin is typing.Literal:
         return "fixed"
@@ -700,7 +682,7 @@ def _schema_probes(
                     )
                 )
         elif shape == "model" and isinstance(value, dict):
-            inner = _unwrap(info.annotation)
+            inner = unwrap_optional(info.annotation)
             for label, nested in _nested_probes(name, inner, value):
                 out.append((label, {**arguments, name: nested}))
         elif (
@@ -709,7 +691,9 @@ def _schema_probes(
             and value
             and isinstance(value[0], dict)
         ):
-            inner = _unwrap(typing.get_args(_unwrap(info.annotation))[0])
+            inner = unwrap_optional(
+                typing.get_args(unwrap_optional(info.annotation))[0]
+            )
             out.append((f"{name}=[] (empty)", {**arguments, name: []}))
             if len(value) > 1:
                 out.append((f"{name}=[first] (single)", {**arguments, name: value[:1]}))

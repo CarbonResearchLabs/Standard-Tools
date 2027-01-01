@@ -72,7 +72,9 @@ def apply_derived(frame: pd.DataFrame, derived: Sequence[Any]) -> pd.DataFrame:
     """
     if not derived:
         return frame
-    out = frame
+    # A single private frame lets later expressions read earlier results.
+    # Repeated DataFrame.assign copied every existing column at each step.
+    out = frame.copy()
     for spec in derived:
         operator = OPERATORS.get(spec.op)
         if operator is None:
@@ -93,10 +95,7 @@ def apply_derived(frame: pd.DataFrame, derived: Sequence[Any]) -> pd.DataFrame:
             )
         left = out[spec.inputs[0]].to_numpy(dtype=float)
         right = out[spec.inputs[1]].to_numpy(dtype=float)
-        # Assigned into a copy rather than in place: `out` is the caller's
-        # frame on the first pass, and a derived feature must not mutate
-        # the columns another entity's pass will read.
-        out = out.assign(**{spec.name: operator(left, right)})
+        out[spec.name] = operator(left, right)
     return out
 
 
@@ -105,14 +104,37 @@ def derived_output_names(derived: Sequence[Any]) -> list:
     return [spec.name for spec in derived]
 
 
+def recorded_expressions(spec: dict[str, Any]) -> list:
+    """Reconstruct the ordered expressions from a verified dataset spec."""
+    from ..specs import DerivedFeatureSpec
+
+    return [DerivedFeatureSpec(**d) for d in spec.get("derived") or []]
+
+
+def feature_source_ids(
+    features: Sequence[Any], derived: Sequence[Any]
+) -> dict[str, tuple[str, ...]]:
+    """Catalog declarations behind each output, traversing chains in order."""
+    sources = {feature.output_name: (feature.id,) for feature in features}
+    for expression in derived:
+        sources[expression.name] = tuple(
+            dict.fromkeys(
+                feature_id
+                for column in expression.inputs
+                for feature_id in sources[column]
+            )
+        )
+    return sources
+
+
 def derived_warmup_note(derived: Sequence[Any]) -> Dict[str, str]:
     """Why a derived feature adds no warm-up, for the reports that say
     where a panel can start."""
     return {
         spec.name: (
             f"{spec.op} of {spec.inputs[0]} and {spec.inputs[1]}, on the same "
-            "row — so it first has a value exactly where both inputs do, and "
-            "costs no warm-up of its own."
+            "row. It inherits both inputs' history requirements. Missing values "
+            "or a zero divisor can delay the first usable result."
         )
         for spec in derived
     }
@@ -124,4 +146,6 @@ __all__ = [
     "apply_derived",
     "derived_output_names",
     "derived_warmup_note",
+    "feature_source_ids",
+    "recorded_expressions",
 ]

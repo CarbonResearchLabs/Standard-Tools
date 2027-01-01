@@ -188,6 +188,9 @@ class TestJsonSafety:
         """np.float64 subclasses float and was already handled; np.float32
         is not and previously survived to the encoder."""
         assert sanitize_for_json(np.float32("nan")) is None
+        values = np.array([1.5, np.inf, np.nan], dtype=np.longdouble)
+        assert sanitize_for_json(values) == [1.5, None, None]
+        assert sanitize_for_json(10**400) == 10**400
 
     def test_nested_containers_walked(self):
         out = sanitize_for_json({"t": (float("inf"), 2.0)})
@@ -197,8 +200,11 @@ class TestJsonSafety:
         """Duplicated sanitizers drift; agent.tools re-exports the shared
         one rather than keeping its own copy."""
         from standard_quant_tools.agent.tools import _sanitize_for_json
+        from standard_quant_tools.modeling.agent import statistics_tools, tools
 
         assert _sanitize_for_json is sanitize_for_json
+        assert tools._json_safe is sanitize_for_json
+        assert statistics_tools._json_safe is sanitize_for_json
 
     def test_classification_metrics_survive_strict_json(self, patched_multi_factory):
         built = build_dataset(_spec(TargetSpec(type="forward_direction", horizon=5)))

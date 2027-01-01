@@ -20,6 +20,22 @@ The agent module exposes every major library capability as **Pydantic-typed, LLM
 
 ---
 
+## Python imports
+
+Import analysis tools and their input and result classes from
+`standard_quant_tools.agent`. The names also distinguish five classes
+that have different meanings in different runtimes.
+
+| Original class | Runtime-specific class | What the second class describes |
+|---|---|---|
+| `TailRiskInput`, `TailRiskResult` | `PortfolioTailRiskInput`, `PortfolioTailRiskResult` | Portfolio scenario losses |
+| `FundamentalsInput`, `FundamentalsResult` | `EquityFundamentalsInput`, `EquityFundamentalsResult` | Financial statements by reporting period |
+| `TemporalContractResult` | `DataTemporalContractResult` | Time coverage of a published dataset |
+
+Import the [modeling and feature-lab tools](15_modeling.md) and their types
+from `standard_quant_tools.modeling.agent`. The [tool index](20_tool_index.md)
+lists each tool under the runtime that executes it.
+
 ## Quick Start
 
 ```python
@@ -63,7 +79,7 @@ print(result)  # plain dict, JSON-ready
 
 ## Tool Registry
 
-`get_agent_tools()` returns **233 tool definitions** in the format both OpenAI and Anthropic expect. (That is the analysis surface; the separate `modeling` and `feature_lab` runtimes add 39 and 11 more, for 283 in total — see [15_modeling.md](15_modeling.md) and [19_runtimes.md](19_runtimes.md).) The schemas are derived automatically from Pydantic — no manual JSON authoring.
+`get_agent_tools()` returns **233 tool definitions** in the format both OpenAI and Anthropic expect. (That is the analysis surface; the separate `modeling` and `feature_lab` runtimes add 41 and 11 more, for 285 in total — see [15_modeling.md](15_modeling.md) and [19_runtimes.md](19_runtimes.md).) The schemas are derived automatically from Pydantic — no manual JSON authoring.
 
 ```python
 from standard_quant_tools.agent import get_agent_tools

@@ -1,6 +1,25 @@
 # Changelog
 
-## 2026-12-31 ? Decision-time modeling, risk inputs and shared-account replay
+## 2026-12-31 — Tool coverage, panel scoring and shared calculations
+
+- Restored modeling and feature-lab listings in combined runtimes. The
+  catalog now includes 285 tools. Both panel builders are available
+  through the modeling runtime, MCP and the dataset worker.
+- Completed Python exports for the analysis tools and their input and
+  result types. Kept distinct names for portfolio and single-stock risk.
+  Model lists leave undefined scores unranked. VPIN now closes a final
+  bucket that falls short by rounding without losing its signed volume.
+- Added [order and option workflows](Documentation/15_modeling.md#order-and-option-tapes),
+  external scoring for risk and survival curves, and monitoring from
+  published outcomes. Local series now support bounded previews.
+- Protected predictors from outcome names and metadata collisions. Shared
+  label end times and censor indicators follow each selected label.
+  Feature inspection and warm-up estimates include derived columns.
+- Reused matching feature calculations, multi-horizon targets, bootstrap
+  batches, factor inputs and preprocessing checks. Registry assembly now
+  reads input classes directly and defers schema rendering to listing.
+
+## 2026-12-31 — Decision-time modeling, risk inputs and shared-account replay
 
 - Added ListNet, log-link variance, reduced-rank joint forecasts, two-regime
   regression, regression and classification splines, causal convolution

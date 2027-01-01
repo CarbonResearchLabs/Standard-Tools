@@ -15,9 +15,7 @@ from standard_quant_tools.agent.models import (
     GarchVolatilityForecastInput,
     GrangerInput,
     HurstInput,
-    ImpliedVolatilityInput,
     KalmanHedgeRatioInput,
-    OptionPricingInput,
     PairScannerInput,
     PartialCorrelationInput,
     PCAInput,
@@ -33,6 +31,10 @@ from standard_quant_tools.agent.models import (
     TechnicalPanelInput,
     VolatilityEstimatorsInput,
 )
+from standard_quant_tools.agent.models import (
+    ImpliedVolatilityInput as ImpliedVolatilityInput,
+)
+from standard_quant_tools.agent.models import OptionPricingInput as OptionPricingInput
 
 from .diagnostic_tools import (  # noqa: F401
     DIAGNOSTIC_TOOL_DEFS,
@@ -407,4 +409,12 @@ __all__ = [
     "run_pca_analysis",
     "run_screener",
     "scan_pairs",
+    "analyze_tail_dependence",
+    "calculate_series_metrics",
+    "compute_indicator_panel",
+    "detect_change_points",
+    "detect_regimes",
+    "get_partial_correlation",
+    "run_stationarity_tests",
+    "test_granger_causality",
 ]

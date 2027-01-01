@@ -267,20 +267,8 @@ class TestNoNewTools:
 
         assert "calibrate_model" not in MODELING_TOOL_DISPATCH
         assert "fit_huber" not in MODELING_TOOL_DISPATCH
-        # The count moves when a genuine DECISION is added -- it went to 17
-        # for explain_dataset_row_loss, which is a question an agent asks
-        # rather than a capability the registry already reports, and to 18
-        # for register_external_panel, which is the choice to model on a
-        # feature matrix this library did not build, to 19 for
-        # build_model_ensemble, which is the choice to combine, and to
-        # 20 for analyze_model_errors, which is where a model is wrong
-        # rather than how wrong on average, and to 24 with
-        # attach_model_outcomes (which realized outcome these predictions
-        # are answerable to) and backtest_model_signal (the verified route
-        # from a model to a backtest), and to 38 with inspect_dataset
-        # (what one dataset holds, the counterpart of inspect_model), and to
-        # 39 with run_prequential_model (the choice to learn as labels close
-        # rather than fold by fold). What this test guards is the two names
-        # above: a phase-4 capability must still arrive through the registry
-        # and the spec, never as a tool.
-        assert len(MODELING_TOOL_DISPATCH) == 39
+        # The exact tool set is pinned in test_agent_tools. Check the
+        # intended way to reach these options, even as other tools are added.
+        assert {"list_modeling_capabilities", "run_model_experiment"} <= set(
+            MODELING_TOOL_DISPATCH
+        )

@@ -33,6 +33,7 @@ from standard_quant_tools._resampling import (
     block_indices,
     circular_block_indices,
     circular_block_scale,
+    draw_block_resamples,
 )
 from standard_quant_tools._special import (
     norm_cdf,
@@ -46,7 +47,6 @@ from standard_quant_tools.metrics.risk_metrics import (
     has_no_dispersion,
     sharpe_ratio,
 )
-from standard_quant_tools.numeric_contract import require_positive_int
 
 logger = logging.getLogger(__name__)
 
@@ -78,11 +78,8 @@ def _bootstrap_sharpes(
     `sharpe_ratio` of each of `n_iterations` block resamples of finite
     `values`, equal bit for bit to calling it on each resample as a Series.
 
-    THE SAME DRAWS. Each resample's block starts come from one
-    `rng.integers` call with the arguments `circular_block_indices` (or
-    `block_indices`) passes it, in the same order, so the stream and the
-    indices are the per-draw loop's; only the index arithmetic is done for
-    a chunk of draws at once.
+    THE SAME DRAWS. `draw_block_resamples` draws one chunk of starts in
+    the same order as the per-draw loop and gathers the windows directly.
 
     THE SAME BITS. A chunk of resamples is reduced as the columns of one
     DataFrame: pandas' column mean and sample std run the same reduction
@@ -92,11 +89,6 @@ def _bootstrap_sharpes(
     flat (`has_no_dispersion`) is handed to it, for its NaN and its warning.
     """
     n = len(values)
-    where = "circular_block_indices" if circular else "block_indices"
-    span = min(require_positive_int(block_size, "block_size", where), n)
-    n_blocks = int(math.ceil(n / span))
-    high = n if circular else n - span + 1
-    offsets = np.arange(span)
     # A resample is flat only if its std is at most its range times the
     # tolerance, and its range is at most the largest magnitude in `values`;
     # only resamples under twice that bound are tested exactly.
@@ -107,11 +99,9 @@ def _bootstrap_sharpes(
     annualize = np.sqrt(252)
     for lo in range(0, n_iterations, chunk):
         rows = min(chunk, n_iterations - lo)
-        starts = np.stack([rng.integers(0, high, n_blocks) for _ in range(rows)])
-        index = (starts[:, :, None] + offsets).reshape(rows, -1)[:, :n]
-        if circular:
-            index %= n
-        resampled = values[index]
+        resampled = draw_block_resamples(
+            values, block_size, rows, rng, circular=circular, contiguous=False
+        )
         columns = pd.DataFrame(resampled.T, copy=False)
         means = columns.mean().to_numpy()
         stds = columns.std().to_numpy()

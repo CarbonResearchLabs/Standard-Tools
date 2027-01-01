@@ -4,9 +4,10 @@ it, rebuild the same features as of a given date for a (possibly new)
 universe, predict, and write predictions to a Parquet artifact via
 modeling.artifacts.save_artifact.
 
-Reuses dataset.builder.build_dataset(include_target=False) — the scoring
-path deliberately skips target construction, since a forward-return
-target needs `horizon` bars of future data that don't exist for "today".
+Bar models use dataset.builder.build_dataset(include_target=False).
+Models trained on external panels take a verified scoring dataset and
+read the training feature columns at or before the requested instant.
+Neither path needs an observed target for the scoring window.
 Applies the SAME fitted pipeline the registered model's final refit used
 (persisted by registry.model_registry.save_model). For a POOLED model
 that is a set of statistics, so the same input row scores the same
@@ -272,7 +273,7 @@ def _unconverged_window_warning(
         first_output = max(first_output, resolved_lookback(definition, params))
         if converged > needed:
             needed, binding = converged, spec.output_name
-    lag = int(deepest_lag(scoring_spec.features))
+    lag = int(deepest_lag([*scoring_spec.features, *scoring_spec.derived]))
     needed += lag
     if needed <= first_output + lag:
         return None
@@ -384,6 +385,93 @@ def _refuse_feed_change(
     )
 
 
+def _external_scoring_panel(
+    dataset_id: str,
+    manifest: Any,
+    scoring_spec: DatasetSpec,
+    start: pd.Timestamp,
+    as_of: pd.Timestamp,
+    caller: str,
+) -> pd.DataFrame:
+    """Load a verified external dataset and keep only decision-time inputs.
+
+    External registration carries no feature recipe. Use the model's own
+    feature list as the allowlist, independent of the new panel's target
+    declaration. A scoring window may include future rows and a completely
+    unobserved outcome column. Neither can influence row selection.
+    """
+    from .dataset.records import (
+        load_dataset_panel,
+        recorded_features,
+        verified_dataset_spec,
+    )
+    from .engine import refuse_duplicate_entity_dates
+    from .features.base import reserved_panel_column
+
+    if dataset_id == manifest.dataset_id:
+        raise ValidationError(
+            f"{caller}: scoring_dataset_id names the training dataset. "
+            "Register a new window of decision-time features after training."
+        )
+    panel, meta, directory = load_dataset_panel(dataset_id)
+    if not meta.get("data_hash") or not meta.get("spec_hash"):
+        raise ValidationError(
+            f"{caller}: scoring dataset {dataset_id!r} needs both a recorded "
+            "data hash and a spec hash. Register the panel again."
+        )
+    spec = verified_dataset_spec(dataset_id, meta, directory)
+    if meta.get("storage") != "external" or spec.get("provider") != "external":
+        raise ValidationError(
+            f"{caller}: scoring_dataset_id must identify a registered external "
+            "panel with the same features and interval as training."
+        )
+    if spec["interval"] != scoring_spec.interval:
+        raise ValidationError(
+            f"{caller}: scoring interval {spec['interval']!r} differs from the "
+            f"training interval {scoring_spec.interval!r}."
+        )
+    expected = list(manifest.feature_ids)
+    offered = [f.output_name for f in recorded_features(spec)]
+    if (
+        not expected
+        or len(set(expected)) != len(expected)
+        or any(reserved_panel_column(name) for name in expected)
+        or sorted(offered) != sorted(expected)
+        or sorted(meta.get("feature_ids") or []) != sorted(expected)
+        or not set(expected).issubset(panel.columns)
+    ):
+        raise ValidationError(
+            f"{caller}: scoring dataset features must match training features. "
+            f"Missing {sorted(set(expected) - set(offered))}, unexpected "
+            f"{sorted(set(offered) - set(expected))}. Supply the same feature "
+            "columns without keys, targets, event indicators or label ends."
+        )
+
+    # Canonicalize once per name rather than once per row. Only columns
+    # that the estimator consumed reach FoldContext or the saved features.
+    names = panel["entity"].unique().tolist()
+    entities = panel["entity"].map(dict(zip(names, canonical_universe(names))))
+    clock = pd.DatetimeIndex(panel["date"])
+    date_only = len(scoring_spec.end.strip()) == 10
+    if not date_only and (clock.tz is None) != (as_of.tzinfo is None):
+        raise ValidationError(
+            f"{caller}: use the same timezone awareness for as_of and the "
+            "scoring panel's decision timestamps."
+        )
+    if clock.tz is not None:
+        clock = clock.tz_convert(None)
+    end_clock = clock.normalize() if date_only else clock
+    eligible = (
+        entities.isin(scoring_spec.universe)
+        & (clock >= _utc_clock(start))
+        & (end_clock <= _utc_clock(as_of))
+    )
+    inputs = panel.loc[eligible, ["date", "entity", *expected]].copy()
+    inputs["entity"] = entities.loc[eligible]
+    refuse_duplicate_entity_dates(inputs, caller)
+    return inputs
+
+
 def _scoring_context(
     model_id: str,
     as_of: str,
@@ -392,6 +480,8 @@ def _scoring_context(
     max_staleness_days: Optional[int] = None,
     universe_policy: str = "strict",
     caller: str = "score_model",
+    scoring_dataset_id: Optional[str] = None,
+    manifest: Any = None,
 ) -> _ScoringContext:
     """
     Run every gate and build the feature matrix the registered estimator
@@ -419,7 +509,8 @@ def _scoring_context(
         # module's own established error type instead of leaking a raw
         # ValueError inconsistent with every other score_model failure.
         raise ValidationError(str(exc)) from exc
-    manifest = load_manifest(model_id)
+    if manifest is None:
+        manifest = load_manifest(model_id)
 
     # ── Future-trained-model guard ────────────────────────────────────────
     # The registered estimator is refit on the ENTIRE training panel, so it
@@ -491,21 +582,18 @@ def _scoring_context(
     # no change in model_id.
     original_spec_dict = load_dataset_spec(model_id)
 
-    # A panel registered from outside carries no recipe. Every column in it
-    # was computed by something this library has never seen, so the feature
-    # rebuild below has nothing to rebuild FROM -- it would look up ids like
-    # "ofi_100ms" in FEATURE_REGISTRY, find nothing, and fail several frames
-    # deeper with a message about an unknown feature rather than about the
-    # actual situation. Refused here, by name, with the thing to do instead.
-    if original_spec_dict.get("provider") == "external":
+    external = original_spec_dict.get("provider") == "external"
+    if external and scoring_dataset_id is None:
         raise ValidationError(
             f"model {model_id!r} was trained on an externally registered "
-            f"panel, so {caller} cannot run: scoring rebuilds features "
-            "from the model's bundled spec, and these features were "
-            "computed outside this library. Register a panel covering the "
-            "scoring window with register_external_panel, predict with the "
-            "estimator directly, and use score_predictions -- which was "
-            "built for predictions this library never produced."
+            f"panel, so {caller} cannot run without scoring_dataset_id. "
+            "Use register_external_panel for a new window with the same "
+            "features and interval. The target may be entirely null."
+        )
+    if not external and scoring_dataset_id is not None:
+        raise ValidationError(
+            f"{caller}: scoring_dataset_id applies only to external models. "
+            "Omit it to rebuild this model's features from its bundled spec."
         )
 
     # ── Feature implementations must still be the trained ones ────────────
@@ -653,16 +741,35 @@ def _scoring_context(
             )
         overrides["membership"] = membership
     scoring_spec = DatasetSpec(**{**original_spec_dict, **overrides})
-    short_window = _unconverged_window_warning(scoring_spec, lookback_days, caller)
-    if short_window:
-        warnings.append(short_window)
+    if scoring_dataset_id is not None:
+        panel = _external_scoring_panel(
+            scoring_dataset_id, manifest, scoring_spec, start_date, as_of_ts, caller
+        )
+        built: Dict[str, Any] = {}
+        warnings.append(
+            f"Scored external features from dataset {scoring_dataset_id!r}. "
+            "The panel and spec hashes, feature names and interval were checked. "
+            "Confirm the features used the training definitions and were available "
+            "at each decision time. Labels and event indicators were excluded."
+        )
+    else:
+        short_window = _unconverged_window_warning(scoring_spec, lookback_days, caller)
+        if short_window:
+            warnings.append(short_window)
 
-    training_feeds = dict(getattr(manifest, "data_sources", None) or {})
-    pin = _training_bar_feed(
-        original_spec_dict.get("provider"), training_feeds, universe, model_id, caller
-    )
-    if pin is None and original_spec_dict.get("provider") == "databento":
-        if not training_feeds:
+        training_feeds = dict(getattr(manifest, "data_sources", None) or {})
+        pin = _training_bar_feed(
+            original_spec_dict.get("provider"),
+            training_feeds,
+            universe,
+            model_id,
+            caller,
+        )
+        if (
+            pin is None
+            and original_spec_dict.get("provider") == "databento"
+            and not training_feeds
+        ):
             warnings.append(
                 f"model {model_id!r} records no data feed for its training bars "
                 "(registered before feeds were recorded), so the scoring bars "
@@ -672,15 +779,15 @@ def _scoring_context(
                 "volume features arrive at a different scale than the model "
                 "was fitted on. Re-run the experiment to record the feed."
             )
-    with _bar_feed_pinned(pin):
-        built = build_dataset(scoring_spec, include_target=False)
-    _refuse_feed_change(
-        training_feeds, built.get("data_sources") or {}, model_id, caller
-    )
-    panel = built["panel"]
+        with _bar_feed_pinned(pin):
+            built = build_dataset(scoring_spec, include_target=False)
+        _refuse_feed_change(
+            training_feeds, built.get("data_sources") or {}, model_id, caller
+        )
+        panel = built["panel"]
     # Providers differ on whether a request ending on a date includes
     # its whole session. Enforce the requested instant for timed queries.
-    if (
+    if not external and (
         as_of_ts.tzinfo is not None
         or as_of_ts != as_of_ts.normalize()
         or len(as_of.strip()) > 10
@@ -831,6 +938,34 @@ def _scoring_context(
     missing_entities = sorted(
         set(universe) - set(latest["entity"]) - set(stale_entities)
     )
+    if external:
+        if cross_sectional and (missing_entities or stale_entities):
+            if universe_policy == "strict":
+                raise ValidationError(
+                    f"{caller}: the external scoring panel lacks contemporaneous "
+                    "rows for the complete training universe. Supply a complete "
+                    "cross-section or set universe_policy='allow'."
+                )
+            warnings.append(
+                "The external cross-section excludes missing or stale entities. "
+                "The remaining entities are transformed together."
+            )
+        # Null values can be intentional when the deployed pipeline imputes.
+        # Reject infinities and non-numeric columns before entering sklearn.
+        try:
+            values = latest[manifest.feature_ids].to_numpy(
+                dtype=np.float64, na_value=np.nan
+            )
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValidationError(
+                f"{caller}: all external scoring features must be numeric."
+            ) from exc
+        if np.isinf(values).any():
+            raise ValidationError(
+                f"{caller}: the external scoring features contain infinity."
+            )
+        latest = latest.copy()
+        latest[manifest.feature_ids] = values
 
     # The transform the deployed estimator was validated and refit under.
     # A cross-sectional model standardizes within the scoring date's own
@@ -944,9 +1079,13 @@ def score_model(
     lookback_days: int = 400,
     max_staleness_days: Optional[int] = None,
     universe_policy: str = "strict",
+    scoring_dataset_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Args:
+        scoring_dataset_id: required for models trained on external panels.
+            Supply a registered scoring window with matching feature names
+            and interval. Only decision-time features enter predictions.
         universe_policy: 'strict' (default) refuses to score a
             cross-sectional model on a universe that is not the one it
             was trained on; 'allow' scores it and returns a warning
@@ -969,6 +1108,7 @@ def score_model(
         lookback_days=lookback_days,
         max_staleness_days=max_staleness_days,
         universe_policy=universe_policy,
+        scoring_dataset_id=scoring_dataset_id,
     )
     manifest = context.manifest
     estimator = context.estimator
@@ -1023,19 +1163,17 @@ def score_model(
             **extra_columns,
         }
     )
-    # The artifact name includes a digest of the scored universe, not just
-    # the date. With `predictions_YYYYMMDD` alone, scoring [AAPL, MSFT] and
-    # then [AAPL, NVDA] for the same as_of overwrote the first file, so an
-    # audit record written by the earlier call pointed at contents produced
-    # by the later one -- a silently wrong provenance trail rather than a
-    # missing one. overwrite=True is kept so re-scoring the SAME universe
-    # on the same date is idempotent.
-    # 16 hex chars, matching the digest length used everywhere else in this
-    # package (audit/hashing.py, artifacts.hash_file). The previous 8 was
-    # only 32 bits -- fine for making a filename unique-ish, too short to
-    # lean on when it is part of an artifact's identity.
-    universe_digest = hashlib.sha256(
-        json.dumps(sorted(universe)).encode("utf-8")
+    # Distinct inputs can produce identical predictions, e.g. two rows in
+    # the same tree leaf. Include the actual feature rows and the requested
+    # universe in the digest shared by both files. This keeps monitoring's
+    # sibling lookup intact and protects earlier raw rows from overwrites.
+    features_df = latest[["entity", "date", *manifest.feature_ids]].reset_index(
+        drop=True
+    )
+    input_digest = hashlib.sha256(
+        json.dumps([sorted(universe), canonical_frame_hash(features_df)]).encode(
+            "utf-8"
+        )
     ).hexdigest()[:16]
     # Content-addressed, so a written artifact is IMMUTABLE.
     #
@@ -1062,16 +1200,10 @@ def score_model(
         predictions_df.attrs["prediction_contract"] = dict(manifest.prediction_contract)
     content_digest = canonical_frame_hash(predictions_df)
     run_name = (
-        f"predictions_{as_of_ts.strftime('%Y%m%d')}_{universe_digest}_{content_digest}"
+        f"predictions_{as_of_ts.strftime('%Y%m%d')}_{input_digest}_{content_digest}"
     )
     predictions_uri = _artifacts.save_artifact(
         predictions_df, run_id=model_id, name=run_name, overwrite=True
-    )
-    # The RAW feature rows these predictions were made from, beside them
-    # under the same suffix, so `monitor_model` can ask whether the inputs
-    # the model was handed today look like the inputs it was trained on.
-    features_df = latest[["entity", "date", *manifest.feature_ids]].reset_index(
-        drop=True
     )
     features_uri = _artifacts.save_artifact(
         features_df,
@@ -1223,12 +1355,16 @@ def survival_curves(
     lookback_days: int = 400,
     max_staleness_days: Optional[int] = None,
     universe_policy: str = "strict",
+    scoring_dataset_id: Optional[str] = None,
     times: Optional[Sequence[float]] = None,
     n_times: int = 32,
 ) -> Dict[str, Any]:
     """
     S(t | x) for each entity as of a date: how likely each one is to still
     be waiting at t, beside the risk score that only ranks them.
+
+    For an external training panel, pass the registered scoring window as
+    scoring_dataset_id. Target and event values may be unknown.
 
     Everything up to the feature matrix is `score_model`'s, gate for gate
     (`_scoring_context`). What is different is the question asked of the
@@ -1267,6 +1403,8 @@ def survival_curves(
         max_staleness_days=max_staleness_days,
         universe_policy=universe_policy,
         caller="survival_curves",
+        scoring_dataset_id=scoring_dataset_id,
+        manifest=manifest,
     )
     estimator = context.estimator
     if not hasattr(estimator, "predict_survival_function"):

@@ -71,6 +71,7 @@ from standard_quant_tools.agent.models import (
     VerifyAuditIntegrityInput,
     VerifyAuditIntegrityResult,
 )
+from standard_quant_tools.agent.runtimes._json_safe import preview_cell
 from standard_quant_tools.audit.export import export_bundle as _export_bundle
 from standard_quant_tools.audit.paths import (
     _INDEX_FILENAME,
@@ -1365,10 +1366,12 @@ def read_reference(input_data: ReadReferenceInput) -> ReadReferenceResult:
     reference = handoff.parse(input_data.ref)
     frame = handoff.resolve(input_data.ref)
 
-    # `resolve` returns whatever the kind carries. Only a table has rows to
-    # read; say so by name rather than failing on a missing attribute three
-    # frames down.
-    if not hasattr(frame, "index") or not hasattr(frame, "columns"):
+    # A stored curve resolves as a Series. Present the same one column
+    # describe_reference lists without re-reading the file. In particular
+    # never materialize an external dataset handle for this preview.
+    if isinstance(frame, pd.Series):
+        frame = frame.to_frame(name=frame.name if frame.name is not None else "value")
+    if not isinstance(frame, pd.DataFrame):
         raise ValueError(
             f"{input_data.ref} carries kind '{reference.kind}', which is not "
             "tabular — there are no rows to read. Use describe_reference."
@@ -1376,16 +1379,31 @@ def read_reference(input_data: ReadReferenceInput) -> ReadReferenceResult:
 
     total = int(len(frame))
     columns = [str(c) for c in frame.columns]
+    lookup = {column: i for i, column in enumerate(columns)}
+    if len(lookup) != len(columns):
+        raise ValidationError(
+            f"{input_data.ref} has duplicate column names after conversion to "
+            "text. Give each column a distinct name before publishing."
+        )
+    # The row label owns 'index'. A data column with the same name can be
+    # requested by its original name or by the collision-free output alias.
+    if "index" in lookup:
+        alias = "index_value"
+        suffix = 2
+        while alias in lookup:
+            alias = f"index_value_{suffix}"
+            suffix += 1
+        columns[lookup["index"]] = alias
+        lookup[alias] = lookup["index"]
     missing_columns: list[str] = []
     if input_data.columns:
-        wanted = [c for c in input_data.columns if c in columns]
-        missing_columns = [c for c in input_data.columns if c not in columns]
-        frame = frame[wanted]
-        columns = wanted
+        wanted = [columns[lookup[c]] for c in input_data.columns if c in lookup]
+        missing_columns = [c for c in input_data.columns if c not in lookup]
+        columns = list(dict.fromkeys(wanted))
 
-    labels = [str(label) for label in frame.index]
     missing: list[str] = []
     if input_data.dates:
+        labels = [str(label) for label in frame.index]
         # Match on the rendered label so a caller can pass "2026-06-04"
         # against a timestamp index without knowing its dtype.
         by_label = {label: position for position, label in enumerate(labels)}
@@ -1395,38 +1413,38 @@ def read_reference(input_data: ReadReferenceInput) -> ReadReferenceResult:
             if position is None:
                 # A date index renders as "2026-06-04 00:00:00"; accept the
                 # date alone, which is how anyone would ask for it.
-                matches = [
-                    i for i, label in enumerate(labels) if label.startswith(wanted_date)
-                ]
-                position = matches[0] if matches else None
+                position = next(
+                    (
+                        i
+                        for i, label in enumerate(labels)
+                        if label.startswith(wanted_date)
+                    ),
+                    None,
+                )
             if position is None:
                 missing.append(wanted_date)
             else:
                 positions.append(position)
+        positions = sorted(set(positions))
+        truncated = len(positions) > _READ_REFERENCE_MAX_ROWS
+        positions = positions[:_READ_REFERENCE_MAX_ROWS]
     else:
-        positions = list(range(min(input_data.head, total)))
-        if input_data.tail:
-            positions += list(
-                range(max(total - input_data.tail, len(positions)), total)
-            )
-
-    positions = sorted(set(positions))
-    truncated = len(positions) > _READ_REFERENCE_MAX_ROWS
-    positions = positions[:_READ_REFERENCE_MAX_ROWS]
+        # Bound the work as well as the response. A preview of a long tape
+        # needs neither millions of labels nor millions of row positions.
+        head = min(input_data.head, total)
+        tail_start = max(total - input_data.tail, head)
+        truncated = head + total - tail_start > _READ_REFERENCE_MAX_ROWS
+        positions = list(range(min(head, _READ_REFERENCE_MAX_ROWS)))
+        remaining = _READ_REFERENCE_MAX_ROWS - len(positions)
+        positions.extend(range(tail_start, min(total, tail_start + remaining)))
 
     rows: list[dict] = []
     for position in positions:
-        row: dict = {"index": labels[position]}
+        row: dict = {"index": str(frame.index[position])}
         for column in columns:
-            value = frame.iloc[position][column]
-            # A JSON result must not carry numpy scalars or NaN.
-            try:
-                value = value.item()
-            except AttributeError:
-                pass
-            if isinstance(value, float) and value != value:
-                value = None
-            row[column] = value
+            # Selecting an entire row first can coerce int64 identifiers
+            # to float and silently round them when prices share the row.
+            row[column] = preview_cell(frame.iat[position, lookup[column]])
         rows.append(row)
 
     return ReadReferenceResult(

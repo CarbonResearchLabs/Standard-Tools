@@ -93,7 +93,7 @@ The pass above timed a few workflows end to end. This one profiled every
 runtime the same way and removed work that one call repeated: a covariance
 re-estimated for each candidate rule on the same window, a quoted spread
 computed three times in one summary, a column list rebuilt once per asset,
-output schemas built for all 283 tools to describe one. Most of the changes
+output schemas built for all 285 tools to describe one. Most of the changes
 are in Python. One is native: Engle–Granger lag selection now runs four
 pairs at a time, one per AVX2 lane, each lane in the scalar order.
 

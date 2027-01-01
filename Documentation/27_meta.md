@@ -151,7 +151,9 @@ out of the conversation, and every reference tool honoured that so
 completely that an agent could fetch a price series, confirm its anchor
 dates and hand it to an analysis tool while never being able to state a
 close. The window is bounded on purpose — ask for the rows you intend to
-cite.
+cite. Local `analytic_series` and `equity_curve` references can also be
+read this way. An unnamed series has one column called `value`. The
+preview returns at most 64 rows.
 
 **`convert_reference`** turns one kind of published value into another —
 raw model predictions into a signal panel, scores into weights. Only

@@ -8,8 +8,7 @@ single backtest run), and adding it there would make the tool-selection
 ambiguity problem TOOL_CATEGORY already exists to mitigate worse, not
 better.
 
-    list_features        — the feature catalog, not semantic search
-                            (21 entries doesn't need ranking).
+    list_features        — the available features and their input requirements.
     build_model_dataset  — DatasetSpec -> persisted panel + dataset_id.
     run_model_experiment — dataset_id + ModelSpec -> fit + walk-forward
                             validate + register, one call. Structurally
@@ -40,6 +39,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from standard_quant_tools._jsonsafe import finite_float
+from standard_quant_tools._jsonsafe import sanitize_for_json as _json_safe
+from standard_quant_tools.agent._tool_definitions import tool_registry, tool_schemas
 from standard_quant_tools.error import ValidationError
 
 from .. import artifacts as _artifacts
@@ -47,17 +49,23 @@ from ..adapters import available_tasks, headline_metrics
 from ..analysis import build_feature_report
 from ..assets import fetch_plan
 from ..capabilities import modeling_capabilities
-from ..dataset.builder import SPEC_HASH_VERSION
+from ..dataset.builder import SPEC_HASH_VERSION, dataset_spec_hash
 from ..dataset.builder import build_dataset as _build_dataset
-from ..dataset.builder import dataset_spec_hash
+from ..dataset.derived import feature_source_ids, recorded_expressions
 from ..dataset.integrity import (
     DATA_HASH_VERSION,
     build_environment,
     panel_data_hash,
     panel_file_stats,
-    verify_panel_hash,
 )
-from ..dataset.lags import parse_lag_column
+from ..dataset.lags import lag_column_name, parse_lag_column
+from ..dataset.records import (
+    is_external,
+    read_dataset_meta,
+    recorded_features,
+    verified_dataset_spec,
+)
+from ..dataset.records import load_dataset_panel as _load_dataset_panel
 from ..engine import refuse_duplicate_entity_dates
 from ..engine import run_experiment as _run_experiment
 from ..features.registry import list_features as _list_features
@@ -75,12 +83,6 @@ from ..registry.model_registry import load_manifest, load_monitoring_reference
 from ..registry.package import PackageVerification, verify_model_package
 from ..scoring import score_model as _score_model
 from ..specs import TASKS, DatasetSpec, FeatureSpec, TargetSpec, targets_for_task
-from .dataset_records import (
-    is_external,
-    read_dataset_meta,
-    recorded_features,
-    verified_dataset_spec,
-)
 from .dataset_tools import (  # noqa: F401
     ExplainRowLossInput,
     explain_dataset_row_loss,
@@ -95,6 +97,11 @@ from .discovery_tools import (  # noqa: F401
     describe_estimator,
     describe_exchange_calendar,
     estimate_feature_warmup,
+)
+from .execution_tools import (
+    BUILD_EXECUTION_PANEL_DESCRIPTION,
+    BuildExecutionPanelInput,
+    build_execution_panel,
 )
 from .models import (
     AnalyzeFeaturesInput,
@@ -199,6 +206,11 @@ from .survival_tools import (  # noqa: F401
     PREDICT_SURVIVAL_CURVE_DESCRIPTION,
     PredictSurvivalCurveInput,
     predict_survival_curve,
+)
+from .variance_tools import (
+    IMPLIED_REALIZED_VARIANCE_PANEL_DESCRIPTION,
+    ImpliedRealizedVariancePanelInput,
+    implied_realized_variance_panel,
 )
 
 logger = logging.getLogger(__name__)
@@ -525,6 +537,15 @@ def register_external_panel(
     input_data: RegisterExternalPanelInput,
 ) -> RegisterExternalPanelResult:
     """Register a feature matrix computed elsewhere as a modeling dataset."""
+    return _register_external_panel(
+        input_data, dataset_id=f"ds_{uuid.uuid4().hex[:12]}"
+    )
+
+
+def _register_external_panel(
+    input_data: RegisterExternalPanelInput, *, dataset_id: str
+) -> RegisterExternalPanelResult:
+    """A generated panel can live alongside its own dataset record."""
     from ..dataset.external_panel import load_external_panel
 
     if input_data.targets:
@@ -582,24 +603,20 @@ def register_external_panel(
         interval=input_data.interval,
     )
 
-    dataset_id = f"ds_{uuid.uuid4().hex[:12]}"
     directory = _artifacts.run_dir(dataset_id)
     directory.mkdir(parents=True, exist_ok=True)
     _artifacts.save_json(directory, "dataset_spec", spec.model_dump())
 
     warnings = list(loaded["warnings"])
     warnings.append(
-        "REGISTERED BY REFERENCE. No copy of this panel was written -- the "
-        f"dataset reads {handle.path} on every load. Its CONTENT hash is "
-        "recorded and verified each time, so an edit fails loudly; but if "
-        "the file is moved or deleted the dataset stops loading."
+        f"REGISTERED BY REFERENCE. The dataset reads {handle.path} on every "
+        "load and verifies its content hash. Moving, editing or deleting "
+        "the panel will prevent the dataset from loading."
     )
     warnings.append(
-        "score_model cannot run on a model trained from this dataset. "
-        "Scoring rebuilds features from the bundled spec, and these "
-        "features were computed outside this library, so there is nothing "
-        "to rebuild them from. Score by registering a new panel for the "
-        "scoring window and calling score_predictions."
+        "score_model cannot run on this model without a scoring_dataset_id. "
+        "Register a panel for the scoring window with the same feature "
+        "columns and interval, then pass its dataset id."
     )
 
     if len(declared) > 1:
@@ -776,38 +793,6 @@ def _select_target(panel, meta, requested, dataset_id: str):
     )
 
 
-def _load_external_panel_for(meta, dataset_id: str):
-    """Re-read a referenced panel through the path that registered it."""
-    from ..dataset.external_panel import load_external_panel
-
-    columns = meta.get("panel_columns") or {}
-    path = meta.get("panel_path")
-    if not path:
-        raise ValidationError(
-            f"dataset {dataset_id!r} is recorded as external but names no "
-            "panel_path. The registration is unusable; register the panel "
-            "again."
-        )
-    try:
-        return load_external_panel(
-            str(path),
-            date_column=columns.get("date_column", "date"),
-            entity_column=columns.get("entity_column", "entity"),
-            targets=meta.get("targets"),
-            target_column=columns.get("target_column", "target"),
-            label_end_column=columns.get("label_end_column"),
-            feature_columns=columns.get("feature_columns"),
-            fmt=meta.get("panel_format"),
-        )["panel"]
-    except ValidationError as exc:
-        raise ValidationError(
-            f"dataset {dataset_id!r} points at {path}, which cannot be read "
-            f"now -- {exc} Nothing was copied when it was registered, so an "
-            "externally referenced dataset is only as good as the file it "
-            "names."
-        ) from exc
-
-
 def _load_dataset_meta(dataset_id: str):
     """
     A dataset's recorded metadata, WITHOUT reading or hashing its panel.
@@ -829,64 +814,6 @@ def _load_dataset_meta(dataset_id: str):
     that tool keeps paying for it.
     """
     return read_dataset_meta(dataset_id)
-
-
-def _load_dataset_panel(dataset_id: str):
-    """
-    Load a persisted dataset panel, verifying it is the one that was built.
-
-    Extracted so every consumer of a dataset_id gets the integrity check,
-    not just the training path. The check matters as much for analysis as
-    for fitting: a feature report computed from an edited panel.parquet
-    would describe data that no recorded dataset hash covers, which is a
-    quieter failure than a wrong model but the same kind.
-
-    Returns (panel, meta, directory). The directory comes back because
-    callers need it for the sibling artifacts written next to the panel --
-    run_model_experiment reads dataset_spec.json from it to verify the spec
-    hash as well as the data hash.
-    """
-    directory = _artifacts.run_dir(dataset_id)
-    meta_path = directory / "dataset_meta.json"
-    if not meta_path.exists():
-        raise ValidationError(
-            f"no dataset with dataset_id={dataset_id!r} — "
-            "dataset_meta.json is written last, so its absence also means a "
-            "previous build_model_dataset call did not complete."
-        )
-    meta = _artifacts.load_json(str(meta_path))
-    # An externally registered panel has no panel.parquet -- the whole point
-    # is that nothing was copied. The hash check below is UNCHANGED and runs
-    # on both, because it hashes the loaded frame rather than the file: the
-    # engine reads the panel whole either way, so integrity costs one pass
-    # over data already in memory.
-    if meta.get("storage") == "external":
-        panel = _load_external_panel_for(meta, dataset_id)
-        panel_path = meta.get("panel_path")
-        written_parquet = None
-    else:
-        panel_path = directory / "panel.parquet"
-        panel = _artifacts.load_artifact(str(panel_path))
-        written_parquet = panel_path
-
-    # The panel is reloaded from disk and its hash was recorded at build
-    # time, but nothing previously re-derived it -- so an edited
-    # panel.parquet trained a model whose manifest recorded the ORIGINAL
-    # panel's hash, making the lineage actively misleading rather than
-    # merely incomplete. The hash is checked in the form the dataset
-    # recorded it: version 2 does not depend on the pandas version, and a
-    # version-1 hash is also tried under the other pandas's dtype names and
-    # datetime resolutions, so a dataset built under pandas 3 loads under
-    # pandas 2 and the reverse. The recorded value is never rewritten:
-    # manifests and fold node hashes already carry it.
-    verify_panel_hash(
-        panel,
-        meta,
-        dataset_id=dataset_id,
-        panel_path=panel_path,
-        written_parquet=written_parquet,
-    )
-    return panel, meta, directory
 
 
 def run_model_experiment(
@@ -976,6 +903,7 @@ def run_model_experiment(
 def score_model(input_data: ScoreModelInput) -> ScoreModelResult:
     result = _score_model(
         model_id=input_data.model_id,
+        scoring_dataset_id=input_data.scoring_dataset_id,
         as_of=input_data.as_of,
         universe=input_data.universe,
         lookback_days=input_data.lookback_days,
@@ -1514,11 +1442,11 @@ def _beats_null(manifest) -> Optional[bool]:
 
 
 def _headline(task: str, metrics: dict, preferred=None):
-    """(metric name, value) for one model, or (None, None)."""
+    """Keep an undefined metric unranked without switching its meaning."""
     candidates = (preferred,) if preferred else _HEADLINE_METRIC.get(task, ())
     for name in candidates:
         if name and name in metrics:
-            return name, float(metrics[name])
+            return name, finite_float(metrics[name])
     return None, None
 
 
@@ -1858,7 +1786,18 @@ def monitor_model(input_data: MonitorModelInput) -> MonitorModelResult:
 
     realized = None
     if input_data.outcomes_ref:
-        outcomes = _artifacts.load_artifact(str(input_data.outcomes_ref))
+        from standard_quant_tools.agent.runtimes import handoff
+
+        ref = input_data.outcomes_ref
+        if ref.startswith(f"{handoff.SCHEME}://"):
+            outcomes = handoff.resolve_frame(
+                ref,
+                expect="predictions",
+                who="monitor_model",
+                produced_by="attach_model_outcomes",
+            )
+        else:
+            outcomes = _artifacts.load_artifact(ref)
         realized = realized_ic(
             predictions_df,
             outcomes,
@@ -2129,24 +2068,20 @@ def _check_leakage_on_dataset(input_data: CheckLeakageInput) -> CheckLeakageResu
     external = is_external(meta)
     columns = [f for f in (meta.get("feature_ids") or []) if f in panel.columns]
 
-    # Output name -> its recorded FeatureSpec. A lag column belongs to the
-    # feature it lags. An external panel records no catalog definitions.
-    spec_of: Dict[str, FeatureSpec] = {}
+    # A derived output inherits the declarations of every source, including
+    # through earlier expressions. Its lag columns inherit those same sources.
+    sources: Dict[str, tuple] = {}
+    column_sources: Dict[str, tuple] = {}
     if not external:
-        spec_of = {
-            feature.output_name: feature
-            for feature in recorded_features(
-                verified_dataset_spec(dataset_id, meta, directory)
-            )
-        }
-
-    def spec_for(column: str) -> Optional[FeatureSpec]:
-        if column in spec_of:
-            return spec_of[column]
-        lagged = parse_lag_column(column)
-        return spec_of.get(lagged[0]) if lagged else None
-
-    id_of = {c: spec.id for c in columns if (spec := spec_for(c)) is not None}
+        recorded = verified_dataset_spec(dataset_id, meta, directory)
+        base = recorded_features(recorded)
+        derived = recorded_expressions(recorded)
+        sources = feature_source_ids(base, derived)
+        column_sources.update(sources)
+        for feature in [*base, *derived]:
+            name = feature.output_name
+            for lag in feature.lags:
+                column_sources[lag_column_name(name, lag)] = sources[name]
 
     findings: List[LeakageFinding] = []
     notes: List[str] = []
@@ -2157,10 +2092,9 @@ def _check_leakage_on_dataset(input_data: CheckLeakageInput) -> CheckLeakageResu
     resolved: List[str] = []
     declared_only: List[str] = []
     if requested is None:
-        names = list(spec_of) if not external else list(columns)
-        for name in names:
-            if not external:
-                declared.append((name, spec_of[name].id))
+        names = list(sources) if not external else list(columns)
+        for name, ids in sources.items():
+            declared.extend((name, feature_id) for feature_id in ids)
         to_screen = list(columns)
         notes.append(
             f"No feature_ids: checked the {len(names)} feature(s) dataset "
@@ -2169,24 +2103,26 @@ def _check_leakage_on_dataset(input_data: CheckLeakageInput) -> CheckLeakageResu
     else:
         names = list(requested)
         for name in names:
-            if name in columns or name in spec_of:
+            if name in columns or name in sources:
                 # A column name: declared under the catalog id its spec
                 # records, screened as itself.
-                spec = spec_for(name)
-                if spec is not None:
-                    declared.append((name, spec.id))
-                    if spec.id != name:
-                        resolved.append(f"{name} -> {spec.id}")
+                ids = column_sources.get(name)
+                if ids:
+                    declared.extend((name, feature_id) for feature_id in ids)
+                    if ids != (name,):
+                        resolved.append(f"{name} -> {', '.join(ids)}")
                 elif not external:
                     declared.append((name, name))
                 if name in columns:
                     to_screen.append(name)
                 continue
-            built = [c for c in columns if id_of.get(c) == name]
+            built = [c for c in columns if name in column_sources.get(c, ())]
             if built:
-                # A catalog id: declared once, screened through every column
-                # built from it.
-                declared.append((name, name))
+                # Every other input to a derived output must be safe too.
+                for column in built:
+                    declared.extend(
+                        (column, source) for source in column_sources[column]
+                    )
                 to_screen.extend(built)
                 resolved.append(f"{name} -> {built}")
                 continue
@@ -2218,7 +2154,7 @@ def _check_leakage_on_dataset(input_data: CheckLeakageInput) -> CheckLeakageResu
                 declared_only.remove(name)
                 problem = (
                     f"not a column of dataset {dataset_id!r} (its columns are "
-                    f"{list(spec_of)}) and not in the feature registry: {exc}"
+                    f"{columns}) and not in the feature registry: {exc}"
                 )
             findings.append(
                 LeakageFinding(
@@ -2367,21 +2303,22 @@ def inspect_dataset(input_data: InspectDatasetInput) -> InspectDatasetResult:
     spec = verified_dataset_spec(dataset_id, meta, directory)
     external = is_external(meta)
 
-    panel_columns = list(meta.get("feature_ids") or [])
+    panel_columns = set(meta.get("feature_ids") or [])
     columns = []
-    for feature in recorded_features(spec):
+    for feature in [*recorded_features(spec), *recorded_expressions(spec)]:
         name = feature.output_name
         lag_columns = [
             column
-            for column in panel_columns
-            if (parse_lag_column(column) or (None,))[0] == name
+            for lag in feature.lags
+            if (column := lag_column_name(name, lag)) in panel_columns
         ]
+        base = isinstance(feature, FeatureSpec)
         columns.append(
             DatasetColumn(
                 name=name,
-                id=feature.id,
-                params=dict(feature.params),
-                alias=feature.alias,
+                id=feature.id if base else f"derived.{feature.op}",
+                params=dict(feature.params) if base else {"inputs": feature.inputs},
+                alias=feature.alias if base else None,
                 lags=list(feature.lags),
                 lag_columns=lag_columns,
             )
@@ -2404,11 +2341,10 @@ def inspect_dataset(input_data: InspectDatasetInput) -> InspectDatasetResult:
             "label": meta.get("source"),
         }
         notes.append(
-            "An external panel: its columns were computed outside this "
-            "library, so each column's id is its own name with no catalog "
-            "definition behind it. estimate_feature_warmup does not apply, "
-            "check_leakage screens it without a declared check, and "
-            "score_model cannot rebuild its features."
+            "An external panel identifies its feature columns by name. "
+            "estimate_feature_warmup does not apply, check_leakage screens "
+            "without a declared check, and score_model needs a matching "
+            "scoring_dataset_id to read new feature values."
         )
 
     return InspectDatasetResult(
@@ -3588,7 +3524,10 @@ def analyze_model_errors(
 
     from .. import diagnostics as _diag
     from ..ensemble import load_oos_predictions
+    from ..features.base import require_predictor_columns, reserved_panel_column
 
+    if input_data.feature is not None:
+        require_predictor_columns([input_data.feature], "analyze_model_errors")
     manifest = load_manifest(input_data.model_id)
     predictions = load_oos_predictions(input_data.model_id)
     panel, meta, notes = _panel_with_selected_target(manifest, "Residuals")
@@ -3597,11 +3536,9 @@ def analyze_model_errors(
     actuals = panel[["date", "entity", "target"]].copy()
     actuals["date"] = pd.to_datetime(actuals["date"])
     actuals["entity"] = actuals["entity"].astype(str)
-    features = [
-        c for c in panel.columns if c not in {"date", "entity", "label_end_date"}
-    ]
     if input_data.feature is not None:
         if input_data.feature not in panel.columns:
+            features = [c for c in panel.columns if not reserved_panel_column(c)]
             # Lag columns are named, not listed raw: a refusal offering
             # `technical.rsi__lag3` among forty near-identical strings is a
             # list a caller has to decode a naming convention to use, and
@@ -3753,407 +3690,6 @@ def analyze_model_errors(
     )
 
 
-_MODELING_TOOL_DEFS: List[tuple] = [
-    (
-        "analyze_model_errors",
-        "WHERE a registered model is wrong, not merely how wrong on average. "
-        "An R2 cannot separate a broadly mediocre model from one that is "
-        "excellent except in the conditions you trade -- those have the same "
-        "headline number and opposite consequences. Breaks the out-of-sample "
-        "errors down by entity, by period, by the model's OWN prediction "
-        "decile, and optionally by the decile of any feature in its panel, "
-        "which is the breakdown that turns 'the model is mediocre' into 'the "
-        "model fails when the spread is wide'. Also reports CALIBRATION, a "
-        "separate question from accuracy: a model can rank perfectly and "
-        "still be systematically too confident, which is invisible in an R2 "
-        "or an IC and changes every position size computed from it. "
-        "Residual autocorrelation is reported and is EXPECTED to be positive "
-        "for an overlapping label rather than being a defect.",
-        AnalyzeModelErrorsInput,
-    ),
-    (
-        "explain_dataset_row_loss",
-        'Which column cost which training rows, and which are free to drop. Reports n_missing beside n_sole_missing, and the second is the actionable one: a 252-day feature sitting behind a 500-day one has n_missing in the hundreds of thousands and n_sole_missing of zero, so removing it gives back nothing. Reading only the first number produces a decision that feels informed and changes nothing, which is why "you lost 44% of the data" is not an answer.',
-        ExplainRowLossInput,
-    ),
-    (
-        "validate_pit_records",
-        "Check point-in-time records BEFORE joining them onto anything. The error worth catching is the two timestamps the wrong way round: event_time is when a fact is ABOUT, available_time is when it could first be ACTED ON, and swapped they make every model look prescient. Also reports median_publication_lag_days -- exactly how much hindsight a naive join on event_time would have handed you. Fetches nothing.",
-        PitRecordsInput,
-    ),
-    (
-        "join_point_in_time",
-        "Attach point-in-time records to a built dataset, each panel row getting the most recent record AVAILABLE by then. Strictly backward and inclusive: a filing released before a bar's close is usable on it, one released after is not, and a row with nothing available yet gets NaN rather than zero or the eventual value. A restatement is a second row with the same event_time and a later available_time, and the join returns whichever version was current at each date.",
-        JoinPointInTimeInput,
-    ),
-    (
-        "build_model_ensemble",
-        "Combine several registered models into one prediction series, and "
-        "publish it as an `sqt://predictions` reference the backtest bridge "
-        "reads like any other. The published frame carries date, entity and "
-        "prediction and NO realized outcome, which is what a backtest does "
-        "not need and scoring cannot do without: score_predictions requires "
-        "a 'target' column and refuses this reference as it stands. "
-        "attach_model_outcomes(predictions_ref=<this ref>, dataset_id=<the "
-        "dataset the base models were fit on>) joins the realized label and "
-        "publishes the reference that scores, which is how you find out "
-        "whether the combination was worth building. What gets combined is "
-        "each model's OUT-OF-SAMPLE predictions -- rows predicted by a fold "
-        "that did not train on them -- so the combination cannot inherit the "
-        "optimism that makes naive stacking look excellent until it meets a "
-        "new day. The default is rank_mean rather than mean, because two "
-        "models on different scales average into a number dominated by "
-        "whichever has the wider spread, which is its units and not its "
-        "skill. Reports the pairwise correlation between the base models: "
-        "two agreeing at 0.98 combine into approximately either of them, and "
-        "the ensemble's own score cannot show you that.",
-        BuildEnsembleInput,
-    ),
-    (
-        "attach_model_outcomes",
-        "Join predictions to the outcome they were predicting and publish "
-        "the result -- the step that makes this library's own output "
-        "scoreable. run_model_experiment's reference and "
-        "build_model_ensemble's both carry date, entity and prediction and "
-        "no realized label, so score_predictions refuses them for having no "
-        "'target' column; this publishes the same rows with the outcome "
-        "attached. Takes a model_id (preferred: the manifest resolves the "
-        "predictions, the dataset and the label the model was actually fit "
-        "on together, and the predictions artifact is verified against the "
-        "digest recorded at registration) or any predictions_ref plus the "
-        "dataset_id whose realized label to join -- an ensemble, a scored "
-        "universe, predictions this library never produced. Also reports "
-        "the `horizon` score_predictions wants for the overlapping-label "
-        "sample-size correction, which an agent otherwise has to remember "
-        "from dataset-build time. REFUSES rather than guesses when a "
-        "dataset declares several horizons and none was named: a 30-bar "
-        "forecast judged against a 1-bar outcome reads as a bad model "
-        "rather than a wrong join. Refuses a combinatorial-CV model by "
-        "name, whose several predictions per row would multiply the sample.",
-        AttachModelOutcomesInput,
-    ),
-    (
-        "register_external_panel",
-        "Register a feature matrix computed OUTSIDE this library -- by a C++ "
-        "pipeline over an L2 feed, a warehouse query, another system -- as a "
-        "modeling dataset, without copying it. Use this when the features "
-        "already exist and build_model_dataset has nothing to fetch or "
-        "compute. `horizon` is required and is the one thing not inferable "
-        "from the file: the engine purges training rows whose label window "
-        "overlaps the test fold, and a missing horizon disables that purge "
-        "silently rather than failing. The panel's content hash is recorded "
-        "and verified on every load, so an edited file fails loudly; a moved "
-        "one stops loading. A file holding an (entity, date) pair more than "
-        "once is refused with the count, before anything is registered. "
-        "score_model cannot run on a model trained this "
-        "way, because rebuilding features needs definitions this library "
-        "does not have. The path must lie in the runs directory or a "
-        "directory listed in SQT_EXTERNAL_DIRS.",
-        RegisterExternalPanelInput,
-    ),
-    (
-        "validate_model_spec",
-        "Check a ModelSpec before spending an experiment on it: that the "
-        "estimator exists for the task, that its parameters are accepted, "
-        "and how many fits the spec implies. That count multiplies a search "
-        "grid through every fold. Given a dataset_id it also checks that dataset's "
-        "entity keys resolve to distinct provider symbols and reports a "
-        "calendar it adopted from its universe's venue. Fetches nothing and "
-        "fits nothing.",
-        ValidateModelSpecInput,
-    ),
-    (
-        "score_predictions",
-        "Score a predictions reference against its realized outcome — "
-        "accuracy metrics, cross-sectional IC and ICIR, a predict-the-mean "
-        "baseline and the headline test (`beats_null`). That test, the one "
-        "a run makes, is the mean per-date rank IC against zero with a "
-        "long-run-variance t at the label's horizon, or an AUC or "
-        "concordance against 0.5. It also reports an effective "
-        "sample size adjusted for overlapping forward returns and for "
-        "outcomes that move together across entities, with the two bounds "
-        "it lies between. `beats_baseline` compares r2 only. Works on "
-        "predictions this library never produced.",
-        ScorePredictionsInput,
-    ),
-    (
-        "list_features",
-        "Which features this library can build, what each one measures, and "
-        "what it costs to compute. Call it BEFORE build_model_dataset rather "
-        "than guessing names -- a feature name that does not exist is a "
-        "failed call and an error round trip, which costs more than reading "
-        "the catalogue does. The feature_lab runtime then answers what each "
-        "one is worth once the dataset exists.",
-        ListFeaturesInput,
-    ),
-    (
-        "build_model_dataset",
-        "Fetch OHLCV, compute requested features/target, persist the panel.",
-        BuildModelDatasetInput,
-    ),
-    (
-        "run_model_experiment",
-        "Fit + walk-forward validate + register a model from a persisted "
-        "dataset. Returns `warnings` (including when the headline metric does "
-        "not beat its null) and `notes` (what an r2 below baseline or a null "
-        "importance block means).",
-        RunModelExperimentInput,
-    ),
-    (
-        "score_model",
-        "Run a registered model forward and get its predictions for a "
-        "universe as of a date. The step that turns a fitted model into "
-        "something a backtest can consume, and the one where point-in-time "
-        "discipline matters most: the `as_of` date is what stops the model "
-        "seeing features that did not exist yet. It fetches bars for every "
-        "name in `universe` through `as_of`, so it costs a data fetch; a "
-        "registered model's out-of-sample metrics need none and are in "
-        "inspect_model. Raw probabilities from a "
-        "tree ensemble are NOT calibrated, so a 0.9 threshold may select no "
-        "rows at all -- check the distribution before thresholding.",
-        ScoreModelInput,
-    ),
-    (
-        "inspect_model",
-        "Inspect a registered model's summary/importance/validation/lineage/"
-        "provenance. The provenance view is the one to read BEFORE scoring or "
-        "sizing: it reports the training information cutoff score_model gates "
-        "`as_of` on (the earliest legal scoring date), whether a conformal band "
-        "was deployed (the precondition for the uncertainty_scaled transform), "
-        "the per-column feature provenance scoring re-checks, and how the "
-        "environment that fitted the model differs from this one.",
-        InspectModelInput,
-    ),
-    (
-        "list_modeling_capabilities",
-        "What this modeling runtime can do: tasks, estimators and their "
-        "capabilities, features, target types, validation schemes, "
-        "preprocessing and weighting options. An estimator's capabilities "
-        "are sample weights, probabilities, query groups, coefficients and "
-        "feature importance. It also says which optional libraries are "
-        "installed, what one fit of each estimator "
-        "costs (`fit_cost`) and what sets its cores (`threads`). Call this "
-        "before choosing a model rather than assuming an estimator is "
-        "available.",
-        ListModelingCapabilitiesInput,
-    ),
-    (
-        "analyze_features",
-        "Score a built dataset's FEATURES before fitting anything: coverage, "
-        "turnover, cross-sectional IC and ICIR, decile spread and "
-        "monotonicity, and near-duplicate features. "
-        "A lead-lag causality screen flags features whose information "
-        "arrives too early. "
-        "Use this to choose features; use inspect_model(view='feature_importance') "
-        "to see what one fitted model then leaned on.",
-        AnalyzeFeaturesInput,
-    ),
-    (
-        "list_models",
-        "Every registered model, newest first, with its task, estimator, "
-        "headline out-of-sample metric and source dataset. Call this when "
-        "you need a model_id you do not already hold.",
-        ListModelsInput,
-    ),
-    (
-        "promote_model",
-        "Record a lifecycle decision for a registered model, with a reason "
-        "and the evidence it rests on. Stages run candidate -> validated -> "
-        "staging -> production one at a time, or archived from anywhere. The "
-        "manifest is untouched; the stage is read off an append-only log. "
-        "The package is re-verified first and a promotion of a model whose "
-        "artifacts no longer match their registered hashes is REFUSED, "
-        "because a stage is a statement that somebody read the evidence and "
-        "the evidence has to be the one that was registered; the manifest "
-        "digest the decision rested on is written into its evidence. Pass "
-        "require_verified_package=False to record the decision anyway, and "
-        "require_signature=True where a signed manifest is the bar.",
-        PromoteModelInput,
-    ),
-    (
-        "attest_model_package",
-        "Is a registered package still the one that was registered, and did "
-        "a key anybody trusts say so. Re-hashes every artifact the manifest "
-        "covers, names what no longer matches, what is missing and what the "
-        "hashes do not cover at all, and checks the Ed25519 signature over "
-        "the manifest. The hashes alone cannot catch a manifest rewritten "
-        "together with the artifact it describes -- the manifest is the root "
-        "of those hashes and cannot contain its own -- and deleting "
-        "manifest.sig is strictly easier than forging one, which is why this "
-        "tool requires a signature by DEFAULT where the library call behind "
-        "it does not: an attestation that returns ok on an unsigned package "
-        "answers a weaker question than the one it was asked. Pass "
-        "require_signature=False to attest the hashes alone, and "
-        "public_key_path to pin the key -- unpinned, a valid signature "
-        "proves only that the manifest and the signature were written "
-        "together. inspect_model(view='lineage') reports the same check "
-        "beside the rest of a model's provenance; this is the one that can "
-        "insist on it.",
-        AttestModelPackageInput,
-    ),
-    (
-        "monitor_model",
-        "Feature and prediction drift of a scored universe against the "
-        "model's training reference (PSI and KS per feature). Given "
-        "outcomes, also the realized cross-sectional IC beside the "
-        "validation's. "
-        "Statuses come with the thresholds they were read against.",
-        MonitorModelInput,
-    ),
-    (
-        "list_datasets",
-        "Every built dataset panel, newest first, with row/entity/feature "
-        "counts and date span.",
-        ListDatasetsInput,
-    ),
-    (
-        "inspect_dataset",
-        "Describe one dataset built by build_model_dataset or registered by "
-        "register_external_panel -- the counterpart of inspect_model. "
-        "Returns each column's FeatureSpec (catalog id, parameters, alias, "
-        "lags), the target and its horizon, the requested universe beside "
-        "the entities the panel holds and the feed that answered for each, "
-        "the requested and realised span, rows and dates, provider, "
-        "interval, calendar, missing-data policy, the rows each column cost, "
-        "and the warnings recorded at build. Reads the two JSON files the "
-        "build wrote, with the spec checked against its recorded hash; the "
-        "panel is not read or hashed, so the cost does not grow with it "
-        "(1.9 ms on a 31,680-row dataset whose panel takes 16 ms to read and "
-        "hash). "
-        "list_datasets lists dataset ids; get_dataset_metadata describes a "
-        "data provider, not a dataset.",
-        InspectDatasetInput,
-    ),
-    (
-        "compare_models",
-        "Rank registered models side by side on their out-of-sample "
-        "metrics, or -- with method='paired' -- test whether one is actually "
-        "better than a reference. The headline ranking says which number is "
-        "larger and nothing about whether the gap exceeds the noise in one "
-        "OOS sample, which on a few hundred dates it routinely does not; the "
-        "paired method measures the per-date IC difference on the rows both "
-        "models predicted, puts a block-bootstrap interval on it, runs a "
-        "Diebold-Mariano loss test where the task has a loss, and "
-        "Holm-adjusts across candidates. Models are ranked within their own "
-        "task, never across tasks, because those metrics are not on a common "
-        "scale.",
-        CompareModelsInput,
-    ),
-    (
-        "check_leakage",
-        "Ask whether a set of features is temporally safe to fit on — "
-        "before building a dataset with them. Optionally reports a built "
-        "dataset's recorded point-in-time coverage too, and runs an "
-        "empirical lead-lag screen on its columns. With a dataset_id, a "
-        "column name such as an alias is checked under the catalog id it "
-        "was built from, and omitting feature_ids checks that dataset's "
-        "own features.",
-        CheckLeakageInput,
-    ),
-    (
-        "evaluate_model_portfolio",
-        "Evaluate a model's out-of-sample predictions as a shared-cash "
-        "portfolio: predictions become target weights, simulated with costs. "
-        "Returns Sharpe, drawdown, turnover and exposure.",
-        EvaluateModelPortfolioInput,
-    ),
-    (
-        "evaluate_predictions_portfolio",
-        EVALUATE_PREDICTIONS_PORTFOLIO_DESCRIPTION,
-        EvaluatePredictionsPortfolioInput,
-    ),
-    (
-        "run_prequential_model",
-        RUN_PREQUENTIAL_MODEL_DESCRIPTION,
-        RunPrequentialModelInput,
-    ),
-    (
-        "backtest_model_signal",
-        "Turn a registered model's out-of-sample predictions into a "
-        "tradeable signal panel and publish it. Price it with "
-        "run_signal_panel_backtest(signal_panel_ref=..., "
-        "signal_type='direction', fill_price='next_open'). THE VERIFIED "
-        "ROUTE from a model to a backtest, and the reason to prefer it over "
-        "publishing the predictions and calling convert_reference: the task "
-        "is read from the model's own manifest -- there is no `task` "
-        "argument to get wrong -- and the predictions file is checked "
-        "against the digest recorded when the model was registered. The "
-        "other route reads a COPY with no manifest behind it, so a "
-        "regression model's predictions handed to classification handling "
-        "produce an all-zero panel that backtests to sharpe nan with no "
-        "error anywhere, and a copy with every prediction's sign flipped is "
-        "accepted without complaint. Refuses by name: a combinatorial-CV "
-        "model (several predictions per date, so no single trading path -- "
-        "retrain with validation.method='walk_forward'), entities carrying "
-        "a venue or asset class (the backtest runtime addresses prices by "
-        "bare symbol -- use evaluate_model_portfolio), a predictions file "
-        "that has changed since it was registered, and an out-of-sample "
-        "calendar with a hole in it. Runs no backtest itself: the fill "
-        "price, the costs, the tickers and the date range are backtest "
-        "decisions. Note that the target horizon and the holding period are "
-        "different objects -- a 20-day forecast turned into a daily "
-        "direction signal is re-evaluated every bar, which is a valid "
-        "strategy but not the same thing as holding for 20 days.",
-        BacktestModelSignalInput,
-    ),
-    (
-        "estimate_feature_warmup",
-        ESTIMATE_FEATURE_WARMUP_DESCRIPTION,
-        EstimateFeatureWarmupInput,
-    ),
-    (
-        "plan_model_experiment",
-        PLAN_MODEL_EXPERIMENT_DESCRIPTION,
-        PlanModelExperimentInput,
-    ),
-    (
-        "preview_sample_weights",
-        PREVIEW_SAMPLE_WEIGHTS_DESCRIPTION,
-        PreviewSampleWeightsInput,
-    ),
-    (
-        "preview_preprocessing",
-        PREVIEW_PREPROCESSING_DESCRIPTION,
-        PreviewPreprocessingInput,
-    ),
-    (
-        "describe_estimator",
-        DESCRIBE_ESTIMATOR_DESCRIPTION,
-        DescribeEstimatorInput,
-    ),
-    (
-        "describe_exchange_calendar",
-        DESCRIBE_EXCHANGE_CALENDAR_DESCRIPTION,
-        DescribeExchangeCalendarInput,
-    ),
-    (
-        "score_prediction_intervals",
-        SCORE_PREDICTION_INTERVALS_DESCRIPTION,
-        ScorePredictionIntervalsInput,
-    ),
-    (
-        "compare_signals",
-        COMPARE_SIGNALS_DESCRIPTION,
-        CompareSignalsInput,
-    ),
-    (
-        "predict_survival_curve",
-        PREDICT_SURVIVAL_CURVE_DESCRIPTION,
-        PredictSurvivalCurveInput,
-    ),
-    (
-        "list_remote_models",
-        LIST_REMOTE_MODELS_DESCRIPTION,
-        ListRemoteModelsInput,
-    ),
-    (
-        "pull_model_package",
-        PULL_MODEL_PACKAGE_DESCRIPTION,
-        PullModelPackageInput,
-    ),
-]
-
-
 def list_modeling_capabilities(
     input_data: ListModelingCapabilitiesInput,
 ) -> ListModelingCapabilitiesResult:
@@ -4176,37 +3712,6 @@ def list_modeling_capabilities(
             key: value for key, value in capabilities.items() if key != "estimators"
         }
     return ListModelingCapabilitiesResult(capabilities=capabilities)
-
-
-def _json_safe(value):
-    """
-    Recursively replace non-finite floats with None.
-
-    `analyze_features` returns the report dict verbatim, and that dict
-    carries NaN wherever a cross-sectional statistic was undefined -- a
-    single entity per date, a constant feature. `json.dumps` writes those as
-    a bare `NaN` token, which is not valid JSON per RFC 8259 and is rejected
-    by strict parsers, including JSON-RPC clients. Measured on a legal
-    panel: twelve of them in one report.
-
-    `null` is both valid and more truthful. A consumer that reads 0.0 for a
-    monotonicity that was never calculable concludes "no relationship" when
-    the answer is "no measurement".
-
-    Done here, at the tool boundary, rather than in `feature_report.py`:
-    NaN is the right in-memory representation for a numpy pipeline, and
-    Python callers of `build_feature_report` should keep getting it. It is
-    only wrong once it has to cross a wire.
-    """
-    import math
-
-    if isinstance(value, dict):
-        return {k: _json_safe(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_json_safe(v) for v in value]
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    return value
 
 
 def analyze_features(input_data: AnalyzeFeaturesInput) -> AnalyzeFeaturesResult:
@@ -4502,74 +4007,417 @@ def _register_joined_panel(uri: str, meta: Dict[str, Any], joined: Any):
     ]
 
 
-MODELING_TOOL_DISPATCH = {
-    "analyze_model_errors": (analyze_model_errors, AnalyzeModelErrorsInput),
-    "explain_dataset_row_loss": (
+_MODELING_ENTRIES = [
+    (
+        analyze_model_errors,
+        "WHERE a registered model is wrong, not merely how wrong on average. "
+        "An R2 cannot separate a broadly mediocre model from one that is "
+        "excellent except in the conditions you trade -- those have the same "
+        "headline number and opposite consequences. Breaks the out-of-sample "
+        "errors down by entity, by period, by the model's OWN prediction "
+        "decile, and optionally by the decile of any feature in its panel, "
+        "which is the breakdown that turns 'the model is mediocre' into 'the "
+        "model fails when the spread is wide'. Also reports CALIBRATION, a "
+        "separate question from accuracy: a model can rank perfectly and "
+        "still be systematically too confident, which is invisible in an R2 "
+        "or an IC and changes every position size computed from it. "
+        "Residual autocorrelation is reported and is EXPECTED to be positive "
+        "for an overlapping label rather than being a defect.",
+        AnalyzeModelErrorsInput,
+    ),
+    (
         explain_dataset_row_loss,
+        'Which column cost which training rows, and which are free to drop. Reports n_missing beside n_sole_missing, and the second is the actionable one: a 252-day feature sitting behind a 500-day one has n_missing in the hundreds of thousands and n_sole_missing of zero, so removing it gives back nothing. Reading only the first number produces a decision that feels informed and changes nothing, which is why "you lost 44% of the data" is not an answer.',
         ExplainRowLossInput,
     ),
-    "validate_pit_records": (validate_pit_records, PitRecordsInput),
-    "join_point_in_time": (join_point_in_time, JoinPointInTimeInput),
-    "build_model_ensemble": (build_model_ensemble, BuildEnsembleInput),
-    "attach_model_outcomes": (
+    (
+        validate_pit_records,
+        "Check point-in-time records BEFORE joining them onto anything. The error worth catching is the two timestamps the wrong way round: event_time is when a fact is ABOUT, available_time is when it could first be ACTED ON, and swapped they make every model look prescient. Also reports median_publication_lag_days -- exactly how much hindsight a naive join on event_time would have handed you. Fetches nothing.",
+        PitRecordsInput,
+    ),
+    (
+        join_point_in_time,
+        "Attach point-in-time records to a built dataset, each panel row getting the most recent record AVAILABLE by then. Strictly backward and inclusive: a filing released before a bar's close is usable on it, one released after is not, and a row with nothing available yet gets NaN rather than zero or the eventual value. A restatement is a second row with the same event_time and a later available_time, and the join returns whichever version was current at each date.",
+        JoinPointInTimeInput,
+    ),
+    (
+        build_model_ensemble,
+        "Combine several registered models into one prediction series, and "
+        "publish it as an `sqt://predictions` reference the backtest bridge "
+        "reads like any other. The published frame carries date, entity and "
+        "prediction and NO realized outcome, which is what a backtest does "
+        "not need and scoring cannot do without: score_predictions requires "
+        "a 'target' column and refuses this reference as it stands. "
+        "attach_model_outcomes(predictions_ref=<this ref>, dataset_id=<the "
+        "dataset the base models were fit on>) joins the realized label and "
+        "publishes the reference that scores, which is how you find out "
+        "whether the combination was worth building. What gets combined is "
+        "each model's OUT-OF-SAMPLE predictions -- rows predicted by a fold "
+        "that did not train on them -- so the combination cannot inherit the "
+        "optimism that makes naive stacking look excellent until it meets a "
+        "new day. The default is rank_mean rather than mean, because two "
+        "models on different scales average into a number dominated by "
+        "whichever has the wider spread, which is its units and not its "
+        "skill. Reports the pairwise correlation between the base models: "
+        "two agreeing at 0.98 combine into approximately either of them, and "
+        "the ensemble's own score cannot show you that.",
+        BuildEnsembleInput,
+    ),
+    (
         attach_model_outcomes,
+        "Join predictions to the outcome they were predicting and publish "
+        "the result -- the step that makes this library's own output "
+        "scoreable. run_model_experiment's reference and "
+        "build_model_ensemble's both carry date, entity and prediction and "
+        "no realized label, so score_predictions refuses them for having no "
+        "'target' column; this publishes the same rows with the outcome "
+        "attached. Takes a model_id (preferred: the manifest resolves the "
+        "predictions, the dataset and the label the model was actually fit "
+        "on together, and the predictions artifact is verified against the "
+        "digest recorded at registration) or any predictions_ref plus the "
+        "dataset_id whose realized label to join -- an ensemble, a scored "
+        "universe, predictions this library never produced. Also reports "
+        "the `horizon` score_predictions wants for the overlapping-label "
+        "sample-size correction, which an agent otherwise has to remember "
+        "from dataset-build time. REFUSES rather than guesses when a "
+        "dataset declares several horizons and none was named: a 30-bar "
+        "forecast judged against a 1-bar outcome reads as a bad model "
+        "rather than a wrong join. Refuses a combinatorial-CV model by "
+        "name, whose several predictions per row would multiply the sample.",
         AttachModelOutcomesInput,
     ),
-    "backtest_model_signal": (
-        backtest_model_signal,
-        BacktestModelSignalInput,
+    (
+        build_execution_panel,
+        BUILD_EXECUTION_PANEL_DESCRIPTION,
+        BuildExecutionPanelInput,
     ),
-    "register_external_panel": (
+    (
+        implied_realized_variance_panel,
+        IMPLIED_REALIZED_VARIANCE_PANEL_DESCRIPTION,
+        ImpliedRealizedVariancePanelInput,
+    ),
+    (
         register_external_panel,
+        "Register a feature matrix computed OUTSIDE this library -- by a C++ "
+        "pipeline over an L2 feed, a warehouse query, another system -- as a "
+        "modeling dataset, without copying it. Use this when the features "
+        "already exist and build_model_dataset has nothing to fetch or "
+        "compute. `horizon` is required and is the one thing not inferable "
+        "from the file: the engine purges training rows whose label window "
+        "overlaps the test fold, and a missing horizon disables that purge "
+        "silently rather than failing. The panel's content hash is recorded "
+        "and verified on every load, so an edited file fails loudly; a moved "
+        "one stops loading. A file holding an (entity, date) pair more than "
+        "once is refused with the count, before anything is registered. "
+        "To score a model trained this way, register the scoring panel and "
+        "pass its id to score_model as scoring_dataset_id. The path must "
+        "lie in the runs directory or a "
+        "directory listed in SQT_EXTERNAL_DIRS.",
         RegisterExternalPanelInput,
     ),
-    "validate_model_spec": (validate_model_spec, ValidateModelSpecInput),
-    "score_predictions": (score_predictions, ScorePredictionsInput),
-    "list_features": (list_features, ListFeaturesInput),
-    "build_model_dataset": (build_model_dataset, BuildModelDatasetInput),
-    "run_model_experiment": (run_model_experiment, RunModelExperimentInput),
-    "score_model": (score_model, ScoreModelInput),
-    "inspect_model": (inspect_model, InspectModelInput),
-    "evaluate_model_portfolio": (
-        evaluate_model_portfolio,
-        EvaluateModelPortfolioInput,
+    (
+        validate_model_spec,
+        "Check a ModelSpec before spending an experiment on it: that the "
+        "estimator exists for the task, that its parameters are accepted, "
+        "and how many fits the spec implies. That count multiplies a search "
+        "grid through every fold. Given a dataset_id it also checks that dataset's "
+        "entity keys resolve to distinct provider symbols and reports a "
+        "calendar it adopted from its universe's venue. Fetches nothing and "
+        "fits nothing.",
+        ValidateModelSpecInput,
     ),
-    "evaluate_predictions_portfolio": (
-        evaluate_predictions_portfolio,
-        EvaluatePredictionsPortfolioInput,
+    (
+        score_predictions,
+        "Score a predictions reference against its realized outcome — "
+        "accuracy metrics, cross-sectional IC and ICIR, a predict-the-mean "
+        "baseline and the headline test (`beats_null`). That test, the one "
+        "a run makes, is the mean per-date rank IC against zero with a "
+        "long-run-variance t at the label's horizon, or an AUC or "
+        "concordance against 0.5. It also reports an effective "
+        "sample size adjusted for overlapping forward returns and for "
+        "outcomes that move together across entities, with the two bounds "
+        "it lies between. `beats_baseline` compares r2 only. Works on "
+        "predictions this library never produced.",
+        ScorePredictionsInput,
     ),
-    "run_prequential_model": (run_prequential_model, RunPrequentialModelInput),
-    "list_models": (list_models, ListModelsInput),
-    "promote_model": (promote_model, PromoteModelInput),
-    "attest_model_package": (attest_model_package, AttestModelPackageInput),
-    "monitor_model": (monitor_model, MonitorModelInput),
-    "list_datasets": (list_datasets, ListDatasetsInput),
-    "inspect_dataset": (inspect_dataset, InspectDatasetInput),
-    "compare_models": (compare_models, CompareModelsInput),
-    "check_leakage": (check_leakage, CheckLeakageInput),
-    "analyze_features": (analyze_features, AnalyzeFeaturesInput),
-    "list_modeling_capabilities": (
+    (
+        list_features,
+        "Which features this library can build, what each one measures, and "
+        "what it costs to compute. Call it BEFORE build_model_dataset rather "
+        "than guessing names -- a feature name that does not exist is a "
+        "failed call and an error round trip, which costs more than reading "
+        "the catalogue does. The feature_lab runtime then answers what each "
+        "one is worth once the dataset exists.",
+        ListFeaturesInput,
+    ),
+    (
+        build_model_dataset,
+        "Fetch OHLCV, compute requested features/target, persist the panel.",
+        BuildModelDatasetInput,
+    ),
+    (
+        run_model_experiment,
+        "Fit + walk-forward validate + register a model from a persisted "
+        "dataset. Returns `warnings` (including when the headline metric does "
+        "not beat its null) and `notes` (what an r2 below baseline or a null "
+        "importance block means).",
+        RunModelExperimentInput,
+    ),
+    (
+        score_model,
+        "Run a registered model forward and get its predictions for a "
+        "universe as of a date. The step that turns a fitted model into "
+        "something a backtest can consume, and the one where point-in-time "
+        "discipline matters most: the `as_of` date is what stops the model "
+        "seeing features that did not exist yet. For external models pass "
+        "scoring_dataset_id for a panel with matching features and interval. "
+        "Bar models fetch data for every name through as_of. A "
+        "registered model's out-of-sample metrics need none and are in "
+        "inspect_model. Raw probabilities from a "
+        "tree ensemble are NOT calibrated, so a 0.9 threshold may select no "
+        "rows at all -- check the distribution before thresholding.",
+        ScoreModelInput,
+    ),
+    (
+        inspect_model,
+        "Inspect a registered model's summary/importance/validation/lineage/"
+        "provenance. The provenance view is the one to read BEFORE scoring or "
+        "sizing: it reports the training information cutoff score_model gates "
+        "`as_of` on (the earliest legal scoring date), whether a conformal band "
+        "was deployed (the precondition for the uncertainty_scaled transform), "
+        "the per-column feature provenance scoring re-checks, and how the "
+        "environment that fitted the model differs from this one.",
+        InspectModelInput,
+    ),
+    (
         list_modeling_capabilities,
+        "What this modeling runtime can do: tasks, estimators and their "
+        "capabilities, features, target types, validation schemes, "
+        "preprocessing and weighting options. An estimator's capabilities "
+        "are sample weights, probabilities, query groups, coefficients and "
+        "feature importance. It also says which optional libraries are "
+        "installed, what one fit of each estimator "
+        "costs (`fit_cost`) and what sets its cores (`threads`). Call this "
+        "before choosing a model rather than assuming an estimator is "
+        "available.",
         ListModelingCapabilitiesInput,
     ),
-    "estimate_feature_warmup": (estimate_feature_warmup, EstimateFeatureWarmupInput),
-    "plan_model_experiment": (plan_model_experiment, PlanModelExperimentInput),
-    "preview_sample_weights": (preview_sample_weights, PreviewSampleWeightsInput),
-    "preview_preprocessing": (preview_preprocessing, PreviewPreprocessingInput),
-    "describe_estimator": (describe_estimator, DescribeEstimatorInput),
-    "describe_exchange_calendar": (
+    (
+        analyze_features,
+        "Score a built dataset's FEATURES before fitting anything: coverage, "
+        "turnover, cross-sectional IC and ICIR, decile spread and "
+        "monotonicity, and near-duplicate features. "
+        "A lead-lag causality screen flags features whose information "
+        "arrives too early. "
+        "Use this to choose features; use inspect_model(view='feature_importance') "
+        "to see what one fitted model then leaned on.",
+        AnalyzeFeaturesInput,
+    ),
+    (
+        list_models,
+        "Every registered model, newest first, with its task, estimator, "
+        "headline out-of-sample metric and source dataset. Call this when "
+        "you need a model_id you do not already hold.",
+        ListModelsInput,
+    ),
+    (
+        promote_model,
+        "Record a lifecycle decision for a registered model, with a reason "
+        "and the evidence it rests on. Stages run candidate -> validated -> "
+        "staging -> production one at a time, or archived from anywhere. The "
+        "manifest is untouched; the stage is read off an append-only log. "
+        "The package is re-verified first and a promotion of a model whose "
+        "artifacts no longer match their registered hashes is REFUSED, "
+        "because a stage is a statement that somebody read the evidence and "
+        "the evidence has to be the one that was registered; the manifest "
+        "digest the decision rested on is written into its evidence. Pass "
+        "require_verified_package=False to record the decision anyway, and "
+        "require_signature=True where a signed manifest is the bar.",
+        PromoteModelInput,
+    ),
+    (
+        attest_model_package,
+        "Is a registered package still the one that was registered, and did "
+        "a key anybody trusts say so. Re-hashes every artifact the manifest "
+        "covers, names what no longer matches, what is missing and what the "
+        "hashes do not cover at all, and checks the Ed25519 signature over "
+        "the manifest. The hashes alone cannot catch a manifest rewritten "
+        "together with the artifact it describes -- the manifest is the root "
+        "of those hashes and cannot contain its own -- and deleting "
+        "manifest.sig is strictly easier than forging one, which is why this "
+        "tool requires a signature by DEFAULT where the library call behind "
+        "it does not: an attestation that returns ok on an unsigned package "
+        "answers a weaker question than the one it was asked. Pass "
+        "require_signature=False to attest the hashes alone, and "
+        "public_key_path to pin the key -- unpinned, a valid signature "
+        "proves only that the manifest and the signature were written "
+        "together. inspect_model(view='lineage') reports the same check "
+        "beside the rest of a model's provenance; this is the one that can "
+        "insist on it.",
+        AttestModelPackageInput,
+    ),
+    (
+        monitor_model,
+        "Feature and prediction drift of a scored universe against the "
+        "model's training reference (PSI and KS per feature). Given "
+        "outcomes, also the realized cross-sectional IC beside the "
+        "validation's. "
+        "Statuses come with the thresholds they were read against.",
+        MonitorModelInput,
+    ),
+    (
+        list_datasets,
+        "Every built dataset panel, newest first, with row/entity/feature "
+        "counts and date span.",
+        ListDatasetsInput,
+    ),
+    (
+        inspect_dataset,
+        "Describe one dataset built by build_model_dataset or registered by "
+        "register_external_panel -- the counterpart of inspect_model. "
+        "Returns each column's FeatureSpec (catalog id, parameters, alias, "
+        "lags), the target and its horizon, the requested universe beside "
+        "the entities the panel holds and the feed that answered for each, "
+        "the requested and realised span, rows and dates, provider, "
+        "interval, calendar, missing-data policy, the rows each column cost, "
+        "and the warnings recorded at build. Reads the two JSON files the "
+        "build wrote, with the spec checked against its recorded hash; the "
+        "panel is not read or hashed, so the cost does not grow with it "
+        "(1.9 ms on a 31,680-row dataset whose panel takes 16 ms to read and "
+        "hash). "
+        "list_datasets lists dataset ids; get_dataset_metadata describes a "
+        "data provider, not a dataset.",
+        InspectDatasetInput,
+    ),
+    (
+        compare_models,
+        "Rank registered models side by side on their out-of-sample "
+        "metrics, or -- with method='paired' -- test whether one is actually "
+        "better than a reference. The headline ranking says which number is "
+        "larger and nothing about whether the gap exceeds the noise in one "
+        "OOS sample, which on a few hundred dates it routinely does not; the "
+        "paired method measures the per-date IC difference on the rows both "
+        "models predicted, puts a block-bootstrap interval on it, runs a "
+        "Diebold-Mariano loss test where the task has a loss, and "
+        "Holm-adjusts across candidates. Models are ranked within their own "
+        "task, never across tasks, because those metrics are not on a common "
+        "scale.",
+        CompareModelsInput,
+    ),
+    (
+        check_leakage,
+        "Ask whether a set of features is temporally safe to fit on — "
+        "before building a dataset with them. Optionally reports a built "
+        "dataset's recorded point-in-time coverage too, and runs an "
+        "empirical lead-lag screen on its columns. With a dataset_id, a "
+        "column name such as an alias is checked under the catalog id it "
+        "was built from, and omitting feature_ids checks that dataset's "
+        "own features.",
+        CheckLeakageInput,
+    ),
+    (
+        evaluate_model_portfolio,
+        "Evaluate a model's out-of-sample predictions as a shared-cash "
+        "portfolio: predictions become target weights, simulated with costs. "
+        "Returns Sharpe, drawdown, turnover and exposure.",
+        EvaluateModelPortfolioInput,
+    ),
+    (
+        evaluate_predictions_portfolio,
+        EVALUATE_PREDICTIONS_PORTFOLIO_DESCRIPTION,
+        EvaluatePredictionsPortfolioInput,
+    ),
+    (
+        run_prequential_model,
+        RUN_PREQUENTIAL_MODEL_DESCRIPTION,
+        RunPrequentialModelInput,
+    ),
+    (
+        backtest_model_signal,
+        "Turn a registered model's out-of-sample predictions into a "
+        "tradeable signal panel and publish it. Price it with "
+        "run_signal_panel_backtest(signal_panel_ref=..., "
+        "signal_type='direction', fill_price='next_open'). THE VERIFIED "
+        "ROUTE from a model to a backtest, and the reason to prefer it over "
+        "publishing the predictions and calling convert_reference: the task "
+        "is read from the model's own manifest -- there is no `task` "
+        "argument to get wrong -- and the predictions file is checked "
+        "against the digest recorded when the model was registered. The "
+        "other route reads a COPY with no manifest behind it, so a "
+        "regression model's predictions handed to classification handling "
+        "produce an all-zero panel that backtests to sharpe nan with no "
+        "error anywhere, and a copy with every prediction's sign flipped is "
+        "accepted without complaint. Refuses by name: a combinatorial-CV "
+        "model (several predictions per date, so no single trading path -- "
+        "retrain with validation.method='walk_forward'), entities carrying "
+        "a venue or asset class (the backtest runtime addresses prices by "
+        "bare symbol -- use evaluate_model_portfolio), a predictions file "
+        "that has changed since it was registered, and an out-of-sample "
+        "calendar with a hole in it. Runs no backtest itself: the fill "
+        "price, the costs, the tickers and the date range are backtest "
+        "decisions. Note that the target horizon and the holding period are "
+        "different objects -- a 20-day forecast turned into a daily "
+        "direction signal is re-evaluated every bar, which is a valid "
+        "strategy but not the same thing as holding for 20 days.",
+        BacktestModelSignalInput,
+    ),
+    (
+        estimate_feature_warmup,
+        ESTIMATE_FEATURE_WARMUP_DESCRIPTION,
+        EstimateFeatureWarmupInput,
+    ),
+    (
+        plan_model_experiment,
+        PLAN_MODEL_EXPERIMENT_DESCRIPTION,
+        PlanModelExperimentInput,
+    ),
+    (
+        preview_sample_weights,
+        PREVIEW_SAMPLE_WEIGHTS_DESCRIPTION,
+        PreviewSampleWeightsInput,
+    ),
+    (
+        preview_preprocessing,
+        PREVIEW_PREPROCESSING_DESCRIPTION,
+        PreviewPreprocessingInput,
+    ),
+    (
+        describe_estimator,
+        DESCRIBE_ESTIMATOR_DESCRIPTION,
+        DescribeEstimatorInput,
+    ),
+    (
         describe_exchange_calendar,
+        DESCRIBE_EXCHANGE_CALENDAR_DESCRIPTION,
         DescribeExchangeCalendarInput,
     ),
-    "score_prediction_intervals": (
+    (
         score_prediction_intervals,
+        SCORE_PREDICTION_INTERVALS_DESCRIPTION,
         ScorePredictionIntervalsInput,
     ),
-    "compare_signals": (compare_signals, CompareSignalsInput),
-    "predict_survival_curve": (predict_survival_curve, PredictSurvivalCurveInput),
-    "list_remote_models": (list_remote_models, ListRemoteModelsInput),
-    "pull_model_package": (pull_model_package, PullModelPackageInput),
-}
+    (
+        compare_signals,
+        COMPARE_SIGNALS_DESCRIPTION,
+        CompareSignalsInput,
+    ),
+    (
+        predict_survival_curve,
+        PREDICT_SURVIVAL_CURVE_DESCRIPTION,
+        PredictSurvivalCurveInput,
+    ),
+    (
+        list_remote_models,
+        LIST_REMOTE_MODELS_DESCRIPTION,
+        ListRemoteModelsInput,
+    ),
+    (
+        pull_model_package,
+        PULL_MODEL_PACKAGE_DESCRIPTION,
+        PullModelPackageInput,
+    ),
+]
+_MODELING_TOOL_DEFS, MODELING_TOOL_DISPATCH = tool_registry(_MODELING_ENTRIES)
 
 
 def get_modeling_tools() -> List[Dict[str, Any]]:
@@ -4581,14 +4429,4 @@ def get_modeling_tools() -> List[Dict[str, Any]]:
     generated Documentation/20_tool_index.md, not here: it was quoted in
     this docstring and rotted from six to twenty without anything
     noticing."""
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": description,
-                "parameters": input_model.model_json_schema(),
-            },
-        }
-        for name, description, input_model in _MODELING_TOOL_DEFS
-    ]
+    return tool_schemas(_MODELING_TOOL_DEFS)

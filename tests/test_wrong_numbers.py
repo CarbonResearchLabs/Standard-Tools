@@ -649,7 +649,6 @@ class TestArgumentsAreEitherHonouredOrRefused:
 
         from pydantic import BaseModel
 
-        from standard_quant_tools import modeling
         from standard_quant_tools.agent import models as agent_models
         from standard_quant_tools.modeling import specs
 
@@ -1949,9 +1948,9 @@ class TestUserVisibleCountsAreReal:
 
         runtimes = _build()
         assert len(runtimes) == 13
-        assert sum(len(r.tool_names) for r in runtimes.values()) == 283
-        assert len(build_catalog()) == 283
-        # 283 minus the 39 modeling and 11 feature_lab tools, which are
+        assert sum(len(r.tool_names) for r in runtimes.values()) == 285
+        assert len(build_catalog()) == 285
+        # 285 minus the 41 modeling and 11 feature_lab tools, which are
         # deliberately outside the analysis facade.
         assert len(TOOL_CATEGORY) == 233
 

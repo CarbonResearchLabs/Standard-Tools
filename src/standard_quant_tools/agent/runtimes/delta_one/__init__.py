@@ -353,4 +353,5 @@ __all__ = [
     "price_total_return_swap",
     "size_futures_hedge",
     "solve_forward_carry",
+    "scan_basis_dislocations",
 ]

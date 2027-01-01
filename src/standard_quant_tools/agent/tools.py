@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional
 
 from standard_quant_tools import audit
 from standard_quant_tools._jsonsafe import sanitize_for_json
+from standard_quant_tools.agent._tool_definitions import tool_schemas
 from standard_quant_tools.agent.runtimes import allocation as _allocation
 from standard_quant_tools.agent.runtimes import backtest as _backtest
 from standard_quant_tools.agent.runtimes import data as _data
@@ -363,17 +364,7 @@ def get_agent_tools(
         allowed = set(categories)
         tool_defs = [t for t in tool_defs if TOOL_CATEGORY.get(t[0]) in allowed]
 
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": desc,
-                "parameters": model.model_json_schema(),
-            },
-        }
-        for name, desc, model in tool_defs
-    ]
+    return tool_schemas(tool_defs)
 
 
 def dispatch(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -446,12 +437,12 @@ def dispatch(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
 # agent.tools._sanitize_for_json keep working. The implementation now lives
 # in standard_quant_tools._jsonsafe because BOTH agent surfaces need it and
 # neither should import the other — the modeling runtime is deliberately
-# independent of this 46-tool registry. See that module for why non-finite
+# independent of the analysis registry. See that module for why non-finite
 # metrics are real here and why None is the right JSON representation.
 _sanitize_for_json = sanitize_for_json
 
 # An explicit __all__ is what makes the imports above RE-exports rather
-# than unused ones. Without it a linter prunes all 62 names and this
+# than unused ones. Without it a linter can prune those names and this
 # module silently stops being a facade -- which is exactly what happened
 # the first time this file was generated.
 __all__ = [
@@ -545,4 +536,151 @@ __all__ = [
     "run_walk_forward_backtest",
     "scan_pairs",
     "verify_audit_integrity",
+    "aggregate_option_book",
+    "allocate_across_sleeves",
+    "analyze_basis_history",
+    "analyze_book_carry",
+    "analyze_cash_flows",
+    "analyze_cash_futures_basis",
+    "analyze_concentration",
+    "analyze_dividend_points",
+    "analyze_etf_fair_value",
+    "analyze_fundamentals",
+    "analyze_futures_curve",
+    "analyze_hedge_effectiveness",
+    "analyze_index_basket",
+    "analyze_index_rebalance",
+    "analyze_margin_runway",
+    "analyze_option_strategy",
+    "analyze_parameter_decay",
+    "analyze_roll",
+    "analyze_total_return_future",
+    "analyze_trade_clustering",
+    "analyze_vol_term_structure",
+    "apply_risk_overlay",
+    "attribute_returns_brinson",
+    "backtest_var_forecasts",
+    "build_continuous_futures_series",
+    "build_data_bundle",
+    "build_model_sleeves",
+    "build_purged_cv_splits",
+    "build_stock_tearsheet",
+    "calculate_series_metrics",
+    "check_put_call_parity",
+    "classify_trade_direction",
+    "combine_factor_scores",
+    "combine_return_streams",
+    "compare_against_random",
+    "compare_artifacts",
+    "compare_delta_one_expressions",
+    "compare_distributions",
+    "compare_peer_fundamentals",
+    "compare_ratio_frames",
+    "compute_indicator_panel",
+    "compute_margin_requirement",
+    "compute_price_factors",
+    "construct_weights_from_scores",
+    "decompose_factor_risk",
+    "decompose_returns",
+    "decompose_tail_risk",
+    "describe_data_bundle",
+    "describe_external_dataset",
+    "describe_runtime",
+    "detect_basis_dislocation",
+    "estimate_backtest_overfitting",
+    "estimate_break_even_cost",
+    "estimate_corwin_schultz_spread",
+    "estimate_cost_of_capital",
+    "estimate_factor_model",
+    "estimate_financing_cost",
+    "estimate_kyle_lambda",
+    "estimate_roll_spread",
+    "estimate_tail_index",
+    "estimate_tool_cost",
+    "estimate_vpin",
+    "evaluate_allocation_rule",
+    "evaluate_factor_panel",
+    "fetch_financial_ratios",
+    "fetch_ohlcv",
+    "fetch_ohlcv_panel",
+    "fetch_order_book",
+    "fetch_order_events",
+    "fetch_quote_panel",
+    "fetch_returns_panel",
+    "fetch_tick_tape",
+    "fit_volatility_smile",
+    "forecast_var_series",
+    "get_amihud_illiquidity",
+    "get_bootstrap_interval",
+    "get_corporate_actions",
+    "get_correlation_stability",
+    "get_currency_exposure",
+    "get_dataset_metadata",
+    "get_deflated_sharpe_ratio",
+    "get_drawdown_profile",
+    "get_earnings_dates",
+    "get_effective_spread_series",
+    "get_entropy_measures",
+    "get_expected_move",
+    "get_exposure_attribution",
+    "get_factor_exposure_budget",
+    "get_financial_statements",
+    "get_implementation_shortfall",
+    "get_implied_forward",
+    "get_intraday_volume_profile",
+    "get_kelly_report",
+    "get_lead_lag_matrix",
+    "get_liquidity_adjusted_var",
+    "get_marginal_risk_contribution",
+    "get_option_greeks",
+    "get_option_risk_scenarios",
+    "get_order_book_metrics",
+    "get_order_event_metrics",
+    "get_order_flow_imbalance",
+    "get_quoted_spread_series",
+    "get_regime_stratified_performance",
+    "get_sharpe_stability",
+    "get_strategy_capacity_curve",
+    "get_volatility_cone",
+    "infer_temporal_contract",
+    "map_ticker_sectors",
+    "measure_book_returns",
+    "monitor_spread_stream",
+    "normalize_score_panel",
+    "optimize_hierarchical_risk_parity",
+    "optimize_max_diversification",
+    "optimize_portfolio",
+    "optimize_rebalance",
+    "optimize_replication_basket",
+    "optimize_risk_parity",
+    "preflight_vendor_request",
+    "prepare_vendor_extract",
+    "price_fx_forward_hedge",
+    "price_total_return_swap",
+    "rank_relative_strength",
+    "register_external_dataset",
+    "replay_model_sleeves",
+    "run_event_study",
+    "run_fama_macbeth",
+    "run_futures_backtest",
+    "run_futures_hedge_backtest",
+    "run_monte_carlo_trade_paths",
+    "run_portfolio_scenarios",
+    "run_reality_check",
+    "run_seasonality_analysis",
+    "run_terminal_monte_carlo",
+    "scan_basis_dislocations",
+    "score_accounting_quality",
+    "screen_factor_candidates",
+    "select_allocation_rule",
+    "simulate_delta_hedge",
+    "size_futures_hedge",
+    "solve_forward_carry",
+    "test_autocorrelation",
+    "test_normality",
+    "test_structural_break",
+    "validate_data_bundle",
+    "validate_external_dataset",
+    "validate_financial_ratios",
+    "value_cash_flows",
 ]

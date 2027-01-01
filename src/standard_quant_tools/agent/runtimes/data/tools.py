@@ -43,10 +43,8 @@ row cap, is what the vendor bills.
 
 from __future__ import annotations
 
-import datetime
 import inspect
 import logging
-import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -72,11 +70,11 @@ from standard_quant_tools.portfolio.portfolio import (
     fetch_returns_sync,
 )
 
+from .._json_safe import preview_cell
 from .._shared import parse_date_keys, parse_iso_date
-from ..handoff import _vendor_provenance
+from ..handoff import _vendor_provenance, publish, publish_external, resolve
 from ..handoff import describe as _handoff_describe
 from ..handoff import parse as _parse_ref
-from ..handoff import publish, publish_external, resolve
 from .models import (
     BuildDataBundleInput,
     CompareRatioFramesInput,
@@ -1537,36 +1535,12 @@ def build_continuous_futures_series(
 # ---------------------------------------------------------------------------
 
 
-def _json_safe(value: Any) -> Any:
-    """One preview cell, in a form `json.dumps(allow_nan=False)` accepts."""
-    if value is None:
-        return None
-    if isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, (pd.Timestamp, datetime.datetime, datetime.date)):
-        return str(value)
-    try:
-        if pd.isna(value):
-            return None
-    except (TypeError, ValueError):
-        pass
-    item = getattr(value, "item", None)
-    if callable(item):
-        try:
-            return _json_safe(item())
-        except (TypeError, ValueError):  # pragma: no cover - exotic dtypes
-            pass
-    return str(value)
-
-
 def _preview(handle: Any, rows: int) -> List[Dict[str, Any]]:
     if rows <= 0:
         return []
     frame = handle.head(rows)
     return [
-        {str(k): _json_safe(v) for k, v in record.items()}
+        {str(k): preview_cell(v) for k, v in record.items()}
         for record in frame.to_dict(orient="records")
     ]
 
@@ -1680,7 +1654,6 @@ def prepare_vendor_extract(
     real run would. The output appears whole or not at all, and never over
     an existing file, even when two conversions race to one name.
     """
-    import pandas as pd
 
     from standard_quant_tools.data import external
     from standard_quant_tools.data.databento import (

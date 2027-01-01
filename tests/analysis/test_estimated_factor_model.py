@@ -418,13 +418,23 @@ class TestTheSeriesAreAlignedAndReported:
             out["factor_loadings"] == estimate_factor_model(assets, factors)["loadings"]
         )
 
-    def test_columns_pick_the_assets_and_the_factors_out_of_one_panel(self, research):
+    def test_columns_pick_the_assets_and_the_factors_out_of_one_panel(
+        self, research, monkeypatch
+    ):
         """One published panel holding both sides: `columns` names the
         assets and `factor_columns` the factors, in the order given, and
         the answer is the regression of those columns on those."""
         assets, factors = _random_panel(n=150, seed=4)
         both = pd.concat([assets, factors], axis=1)
         ref = handoff.publish(both, kind="returns_panel", run_id=_run_id(), name="all")
+        reads = []
+        resolve_frame = handoff.resolve_frame
+
+        def read_once(reference, **kwargs):
+            reads.append(reference)
+            return resolve_frame(reference, **kwargs)
+
+        monkeypatch.setattr(handoff, "resolve_frame", read_once)
         out = research.dispatch(
             "estimate_factor_model",
             {
@@ -434,6 +444,7 @@ class TestTheSeriesAreAlignedAndReported:
                 "factor_columns": ["F2", "F1"],
             },
         )
+        assert reads == [ref]
         assert out["assets"] == ["Y", "W"]
         assert out["factors"] == ["F2", "F1"]
         direct = estimate_factor_model(assets[["Y", "W"]], factors[["F2", "F1"]])

@@ -34,6 +34,7 @@ import math
 import numbers
 from typing import Any, ClassVar, Dict, Iterator, Optional, Tuple, Union
 
+import pandas as pd
 from pydantic import BaseModel, BeforeValidator, PrivateAttr, model_validator
 
 
@@ -66,6 +67,30 @@ def finite_or_none(value: Any) -> Any:
     ):
         return None
     return value
+
+
+def preview_cell(value: Any) -> Any:
+    """A scalar from a reference or external file, safe for strict JSON."""
+    if value is None or value is pd.NA or value is pd.NaT:
+        return None
+    if isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return finite_or_none(float(value))
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    item = getattr(value, "item", None)
+    if callable(item):
+        try:
+            scalar = item()
+            if type(scalar) is not type(value):
+                return preview_cell(scalar)
+        except (TypeError, ValueError):
+            pass
+    return str(value)
 
 
 #: How a number came to be null. It arrived as NaN (undefined), as an

@@ -31,6 +31,7 @@ import tempfile
 import typing
 from itertools import combinations
 from pathlib import Path
+from types import UnionType
 from typing import (
     Annotated,
     Any,
@@ -166,6 +167,25 @@ FIXTURE_REFERENCES = frozenset({"returns_ref", "covariance_ref", "forecasts_ref"
 def names_a_path(model: Any) -> bool:
     """Whether any of this model's fields names a file on disk."""
     return any(PATH_FIELD.search(f) for f in model.model_fields)
+
+
+def unwrap_optional(annotation: Any) -> Any:
+    """Expose a field's type to fixture selection and adversarial probes.
+
+    Python's two optional spellings have distinct origins. Missing the
+    union operator here hid optional bar counts from the numeric probes.
+    """
+    while True:
+        origin = get_origin(annotation)
+        if origin is Annotated:
+            annotation = get_args(annotation)[0]
+            continue
+        if origin in (typing.Union, UnionType):
+            choices = [item for item in get_args(annotation) if item is not type(None)]
+            if len(choices) == 1:
+                annotation = choices[0]
+                continue
+        return annotation
 
 
 #: Business dates covering a period long enough for every minimum-length
@@ -417,7 +437,7 @@ def _value(annotation: Any, info: Any, name: str, length: int, salt: int = 0) ->
     annotation, _, _ = _unwrap_annotated(annotation)
     origin = get_origin(annotation)
 
-    if origin in (typing.Union, getattr(__import__("types"), "UnionType", None)):
+    if origin in (typing.Union, UnionType):
         options = [a for a in get_args(annotation) if a is not type(None)]
         if not options:
             raise Unsynthesizable(f"{name}: Optional[None]")
@@ -429,10 +449,7 @@ def _value(annotation: Any, info: Any, name: str, length: int, salt: int = 0) ->
     if origin in (list, List):
         (inner,) = get_args(annotation) or (float,)
         inner, item_min, item_max = _unwrap_annotated(inner)
-        if get_origin(inner) in (
-            typing.Union,
-            getattr(__import__("types"), "UnionType", None),
-        ):
+        if get_origin(inner) in (typing.Union, UnionType):
             # `List[Stat]`: an Optional item is synthesized as its type.
             options = [a for a in get_args(inner) if a is not type(None)]
             if len(options) == 1:
@@ -507,10 +524,7 @@ def _value(annotation: Any, info: Any, name: str, length: int, salt: int = 0) ->
         # finite-float alias -- and `Optional`; what is synthesized is the
         # type underneath, as it already is for a list's items.
         value_type, _low, _high = _unwrap_annotated(value_type)
-        if get_origin(value_type) in (
-            typing.Union,
-            getattr(__import__("types"), "UnionType", None),
-        ):
+        if get_origin(value_type) in (typing.Union, UnionType):
             # A union of shapes -- HRP's returns per asset, a list or a
             # dated mapping -- is synthesized as its first, as a top-level
             # union is.

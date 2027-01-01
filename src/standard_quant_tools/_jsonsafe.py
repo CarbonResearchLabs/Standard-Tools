@@ -16,12 +16,23 @@ result.
 
 Lives at the top level rather than inside either agent package because
 both need it and neither should import the other: the modeling runtime is
-deliberately independent of the 46-tool surface.
+deliberately independent of the analysis registry.
 """
 
 import math
 import numbers
-from typing import Any
+from typing import Any, Optional
+
+
+def finite_float(value: Any) -> Optional[float]:
+    """A numeric statistic or null if it is unavailable or unrepresentable."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def sanitize_for_json(obj: Any) -> Any:
@@ -34,7 +45,7 @@ def sanitize_for_json(obj: Any) -> Any:
     kind = type(obj)
     if kind is float:
         return obj if obj - obj == 0.0 else None
-    if kind is str or obj is None:
+    if kind is str or kind is int or obj is None:
         return obj
     if kind is dict and all(type(v) is float for v in obj.values()):
         return {k: (v if v - v == 0.0 else None) for k, v in obj.items()}
@@ -48,7 +59,12 @@ def sanitize_for_json(obj: Any) -> Any:
     if isinstance(obj, (list, tuple, set, frozenset)):
         return [sanitize_for_json(v) for v in obj]
     if hasattr(obj, "tolist") and callable(obj.tolist):  # numpy array/scalar
-        return sanitize_for_json(obj.tolist())
+        converted = obj.tolist()
+        # NumPy can preserve an extended-precision scalar when there is
+        # no lossless Python equivalent. Calling tolist again would loop.
+        if type(converted) is kind and isinstance(obj, numbers.Real):
+            return finite_float(obj)
+        return sanitize_for_json(converted)
     # numbers.Real covers np.float32 as well as np.float64 (which happens to
     # subclass float) and plain floats.
     if isinstance(obj, numbers.Real) and not isinstance(obj, bool):

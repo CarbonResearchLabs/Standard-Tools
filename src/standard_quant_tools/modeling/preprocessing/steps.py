@@ -31,6 +31,9 @@ from standard_quant_tools.modeling.estimators.bounds import (
     ParamBound,
 )
 from standard_quant_tools.modeling.features.transforms import (
+    _column_moments,
+    _column_quantiles,
+    _infinite_columns,
     _ranks_and_counts,
     _refuse_infinite_training_values,
     standardize_cross_sectional,
@@ -40,28 +43,12 @@ from .base import FoldContext, Preprocessor, PreprocessorDefinition
 from .registry import register_preprocessor
 
 
-def _refuse_infinite_rows(X: pd.DataFrame, func: str) -> None:
-    """
-    Refuse +/-inf in the rows a fitted step is about to transform, worded
-    as the default fit's refusal (`_refuse_infinite_training_values`) is.
-
-    The fit refuses an infinity among the training rows; this is the same
-    door at transform, where an infinity would come out of `zscore` as an
-    infinite feature value and out of `winsorize` clipped to a bound, as
-    though it were an ordinary extreme.
-    """
-    numeric = X.select_dtypes(include="number")
-    if numeric.shape[1] == 0:
-        return
-    bad = np.isinf(numeric.to_numpy(dtype=np.float64))
-    if not bad.any():
-        return
-    per_column = bad.sum(axis=0)
-    named = [
-        f"{col!r} ({int(count)})"
-        for col, count in zip(numeric.columns, per_column)
-        if count
-    ]
+def _transform_values(X: pd.DataFrame, func: str) -> np.ndarray:
+    """Check the same numeric array the step will transform."""
+    values = X.to_numpy(dtype=np.float64)
+    named = _infinite_columns(X, values)
+    if not named:
+        return values
     raise ValidationError(
         f"{func}: the rows to transform hold infinite values in column(s) "
         f"{', '.join(named[:5])}{' and more' if len(named) > 5 else ''}. An "
@@ -75,51 +62,6 @@ def _refuse_infinite_rows(X: pd.DataFrame, func: str) -> None:
 def _per_column(state: Dict[str, Any], key: str, columns) -> np.ndarray:
     """One state entry per column, in the frame's column order."""
     return np.array([state[key][c] for c in columns], dtype=np.float64)
-
-
-def _column_quantiles(X: pd.DataFrame, lower: float, upper: float):
-    """
-    `{c: float(X[c].quantile(lower))}` and the same for `upper`, every
-    column, the doubles those per-column calls return -- from one
-    `X.quantile([lower, upper])`.
-
-    Two `Series.quantile` calls per column were the whole of the fit; one
-    frame call does every column and both bounds in one pass. pandas
-    computes each column's quantiles with one numpy percentile call over
-    that column, and with both bounds in the call the column is partitioned
-    at both positions at once. That puts the same value at each position,
-    but values that compare equal -- -0.0 and +0.0, or two NaNs -- can land
-    in a different order, and an interpolated bound can then differ in its
-    bits, though only when it is zero or NaN. Those bounds are recomputed
-    the per-column way, so the state is the per-column state to the bit.
-
-    Frames the frame call might treat differently from a column at a time
-    -- repeated labels, where `X[c]` is itself a frame, or any column that
-    is not float64 -- keep the per-column calls.
-    """
-    columns = X.columns
-    one_call = (
-        len(columns) > 0
-        and columns.is_unique
-        and all(dtype == np.float64 for dtype in X.dtypes)
-    )
-    if not one_call:
-        return (
-            {c: float(X[c].quantile(lower)) for c in columns},
-            {c: float(X[c].quantile(upper)) for c in columns},
-        )
-    bounds = X.quantile([lower, upper]).to_numpy(dtype=np.float64)
-    lo: Dict[Any, float] = {}
-    hi: Dict[Any, float] = {}
-    for k, c in enumerate(columns):
-        low, high = bounds[0, k], bounds[1, k]
-        if low == 0.0 or np.isnan(low):
-            low = X[c].quantile(lower)
-        if high == 0.0 or np.isnan(high):
-            high = X[c].quantile(upper)
-        lo[c] = float(low)
-        hi[c] = float(high)
-    return lo, hi
 
 
 class Winsorize(Preprocessor):
@@ -149,10 +91,9 @@ class Winsorize(Preprocessor):
         return {"lo": lo, "hi": hi}
 
     def transform(self, X: pd.DataFrame, state: Dict[str, Any], ctx: FoldContext):
-        _refuse_infinite_rows(X, "winsorize")
+        values = _transform_values(X, "winsorize")
         lo = _per_column(state, "lo", X.columns)
         hi = _per_column(state, "hi", X.columns)
-        values = X.to_numpy(dtype=np.float64)
         # np.clip with NaN bounds (an all-NaN training column) would clip
         # everything to NaN; pandas' clip treats a NaN bound as no bound,
         # which is the behaviour fit_preprocessing had. Reproduce that.
@@ -179,19 +120,14 @@ class ZScore(Preprocessor):
         mean: Dict[str, float] = {}
         std: Dict[str, float] = {}
         for c in X.columns:
-            column_mean = float(X[c].mean())
-            column_std = float(X[c].std())
-            if not column_std or pd.isna(column_std):
-                column_std = 1.0
-            mean[c] = column_mean
-            std[c] = column_std
+            mean[c], std[c] = _column_moments(X[c])
         return {"mean": mean, "std": std}
 
     def transform(self, X: pd.DataFrame, state: Dict[str, Any], ctx: FoldContext):
-        _refuse_infinite_rows(X, "zscore")
+        values = _transform_values(X, "zscore")
         mean = _per_column(state, "mean", X.columns)
         std = _per_column(state, "std", X.columns)
-        values = (X.to_numpy(dtype=np.float64) - mean) / std
+        values = (values - mean) / std
         return pd.DataFrame(values, index=X.index, columns=X.columns)
 
 

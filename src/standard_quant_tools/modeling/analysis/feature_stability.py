@@ -40,6 +40,7 @@ from standard_quant_tools.modeling.validation.metrics import (
     check_ic_method,
 )
 
+from ..features.base import require_predictor_columns
 from ..validation.metrics import _rank_rows, cross_sectional_ic
 from .feature_report import _boundary_date, _MeanIC, _panel_dates
 
@@ -67,6 +68,7 @@ def _finite(values: np.ndarray) -> np.ndarray:
 
 
 def _require(panel: pd.DataFrame, feature: str) -> None:
+    require_predictor_columns([feature], "feature stability")
     missing = [c for c in ("date", "entity", "target") if c not in panel.columns]
     if missing:
         raise ValidationError(f"panel is missing required columns: {missing}")

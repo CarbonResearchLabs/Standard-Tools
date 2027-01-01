@@ -101,6 +101,17 @@ class TestTheToolIndexIsGenerated:
             + "\n".join(problems)
         )
 
+    def test_default_mcp_count_matches_the_server(self, all_tools):
+        from standard_quant_tools.mcp.config import ServerConfig
+        from standard_quant_tools.mcp.server import build_server
+
+        _, handlers = build_server(ServerConfig())
+        claim = (
+            f"A default MCP session advertises {len(handlers.tools)} "
+            f"of the {len(all_tools)} tools."
+        )
+        assert claim in INDEX.read_text(encoding="utf-8")
+
     def test_a_stale_description_fails_the_check(self, index_generator):
         """The slack is in the schema costs only: one word of one description
         that no longer matches the registry is drift."""
@@ -244,17 +255,20 @@ class TestCountsInProseAreReal:
         about one category holding twelve tools is a different claim, and
         is checked separately below.
         """
+        from standard_quant_tools.mcp.server import LONG_RUNNING
+
+        without_long_running = len(all_tools - LONG_RUNNING)
         stale = []
         for doc in sorted(DOCS.glob("*.md")) + [README]:
             text = doc.read_text(encoding="utf-8", errors="ignore")
             for phrase in re.findall(
                 r"(?:The|Every one of the|Serving all) (\d{2,3}) tools", text
             ):
-                if int(phrase) not in (len(all_tools), len(all_tools) - 2):
+                if int(phrase) not in (len(all_tools), without_long_running):
                     stale.append(f"{doc.name}: 'the {phrase} tools'")
         assert not stale, (
             f"stale whole-surface counts; the registry has {len(all_tools)} "
-            f"({len(all_tools) - 2} served by default): {stale}"
+            f"({without_long_running} with all runtimes and long-running tools off): {stale}"
         )
 
     def test_every_runtime_count_quoted_in_a_command_is_current(self, runtimes):

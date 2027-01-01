@@ -155,6 +155,10 @@ class TestModelingDispatch:
             # to fetch and nothing to compute -- and the horizon it
             # requires is not inferable from the file.
             "register_external_panel",
+            # Raw event tapes need their own decision clock and label rules
+            # before a complete matrix can enter the external dataset store.
+            "build_execution_panel",
+            "implied_realized_variance_panel",
             # A decision, not plumbing: whether several models are better
             # together, and on what scale they are combined -- a level
             # average of models on different scales is dominated by

@@ -169,9 +169,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="sqt-mcp",
         description=(
             "Serve Standard Tools over the Model Context Protocol, on stdio "
-            "or over streamable HTTP. Tools are selected by category because "
-            "the full set of 281 costs roughly 190,000 tokens of a client's "
-            "context at connect."
+            "or over streamable HTTP. Select runtimes and categories to fit "
+            "your client's context. Use --print-budget to see current costs."
         ),
     )
     parser.add_argument(
@@ -236,10 +235,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-schemas",
         action="store_true",
         help=(
-            "Declare outputSchema for every tool. Costs about 106%% more "
-            "context (787 KB across all 281 tools) and is off by default: "
-            "structuredContent is returned either way, and the declaration "
-            "only helps clients that validate against it."
+            "Declare outputSchema for every tool. This increases context cost "
+            "and is off by default. Enable it for clients that validate the "
+            "structuredContent returned on every call."
         ),
     )
     parser.add_argument(
@@ -750,7 +748,7 @@ def report(config: ServerConfig, tool_count: int, schema_bytes_total: int) -> No
         f"  output schemas    : {'declared' if config.include_output_schemas else 'omitted (structuredContent still sent)'}",
         f"  inline limit      : {config.inline_limit_bytes} bytes",
         f"  long-running tools: {'enabled' if config.enable_long_running else 'hidden'}",
-        f"  heartbeat: "
+        "  heartbeat: "
         + (
             f"every {config.heartbeat_seconds:g}s when a client asks"
             if config.heartbeat_seconds > 0

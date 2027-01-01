@@ -138,11 +138,11 @@ def _to_anthropic_tools(openai_tools: list[dict[str, Any]]) -> list[ToolParam]:
 # This library exposes THREE agent-tool registries and deliberately does
 # not merge them (see Documentation/15_modeling.md):
 #
-#   "analysis"     standard_quant_tools.agent          232 tools, 17 categories
-#   "modeling"     standard_quant_tools.modeling.agent  39 tools, one pipeline
+#   "analysis"     standard_quant_tools.agent          233 tools, 17 categories
+#   "modeling"     standard_quant_tools.modeling.agent  41 tools, one pipeline
 #   "feature_lab"  standard_quant_tools.modeling.agent  11 tools, exploratory
 #
-# 232 + 39 + 11 is the 282-tool whole surface. The analysis surface is itself
+# 233 + 41 + 11 is the 285-tool whole surface. The analysis surface is itself
 # divided into eleven RUNTIMES -- data, research, backtest, portfolio,
 # microstructure, meta, derivatives, delta_one, allocation, finance, equity --
 # and naming one of those instead gives a dispatch table
@@ -208,7 +208,7 @@ def _registry_tools(registry: str, categories=None):
     A registry's tool schemas in OpenAI format, optionally narrowed to a set
     of router categories.
 
-    Category routing is an ANALYSIS-registry idea: it exists because 232
+    Category routing is an ANALYSIS-registry idea: it exists because 233
     similarly-shaped tools cause selection ambiguity. The modeling runtime is
     one ordered pipeline with no taxonomy to route across, so
     a category filter here is a caller mistake rather than a harmless no-op
@@ -285,9 +285,9 @@ def run_agent(
     user/tool payloads (see the module docstring) while keeping status-line
     output.
 
-    registry: which tool registry to load -- "analysis" for the 232-tool
+    registry: which tool registry to load -- "analysis" for the 233-tool
     analysis/backtest surface (the default, and this function's behavior
-    before the parameter existed), or "modeling" for the separate 39-tool
+    before the parameter existed), or "modeling" for the separate 41-tool
     model-construction pipeline. The registry also decides which dispatch
     function executes the calls, so the two never mix.
 

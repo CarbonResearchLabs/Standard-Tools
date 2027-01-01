@@ -452,6 +452,23 @@ class TestOrderFlowImbalance:
 
 
 class TestVpin:
+    def test_rounding_short_last_bucket_keeps_its_directional_volume(self):
+        frame = _bars(100, 4)
+        frame["close"] = np.arange(100.0, 200.0)
+        frame["volume"] = 1.0
+        frame.iloc[1, frame.columns.get_loc("volume")] = 1e9
+        result = estimate_vpin(frame, n_buckets=2500)
+        assert result["n_buckets"] == 2500
+        assert result["residual_volume"] == 0.0
+        assert result["current_vpin"] == pytest.approx(1.0)
+
+    @pytest.mark.parametrize("volume", [np.inf, np.nextafter(0.0, 1.0)])
+    def test_unrepresentable_bucket_size_is_rejected(self, volume):
+        frame = _bars(100, 4)
+        frame["volume"] = volume
+        with pytest.raises(ValidationError, match="bucket size"):
+            estimate_vpin(frame, n_buckets=500)
+
     @staticmethod
     def _frame(n=500, seed=8):
         return pd.DataFrame(

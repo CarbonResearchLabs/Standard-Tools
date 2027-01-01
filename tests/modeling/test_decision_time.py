@@ -17,7 +17,10 @@ from standard_quant_tools.modeling.dataset.membership import (
     aligned_returns,
     membership_periods,
 )
-from standard_quant_tools.modeling.dataset.point_in_time import asof_join
+from standard_quant_tools.modeling.dataset.point_in_time import (
+    asof_join,
+    stamped_by_date,
+)
 from standard_quant_tools.modeling.dataset.target import (
     build_label_end_dates,
     build_target,
@@ -73,6 +76,9 @@ def test_later_timed_record_cannot_release_another_symbols_filing_early():
             "x": [1.0, 2.0],
         }
     )
+    assert stamped_by_date(r["available_time"].iloc[:1])
+    assert not stamped_by_date(r["available_time"])
+    assert not stamped_by_date(r["available_time"].iloc[::-1])
     full = asof_join(p, r, fields=["x"])
     np.testing.assert_equal(full.x.to_numpy(), [np.nan, 1.0, 2.0])
     assert_frame_equal(full.iloc[:2], asof_join(p.iloc[:2], r.iloc[:1], fields=["x"]))
@@ -85,6 +91,8 @@ def test_date_only_release_observes_source_calendar_midnight_across_dst(day):
     release = zoned + pd.DateOffset(days=1)
     p = pd.DataFrame({"date": [release - pd.Timedelta(minutes=1), release]})
     r = pd.DataFrame({"event_time": [zoned], "available_time": [zoned], "x": [4.0]})
+    assert stamped_by_date(r["available_time"])
+    assert not stamped_by_date(r["available_time"].dt.tz_convert("UTC"))
     out = asof_join(p, r, fields=["x"], by_entity=False)
     np.testing.assert_equal(out.x.to_numpy(), [np.nan, 4.0])
 

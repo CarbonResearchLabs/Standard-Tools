@@ -33,6 +33,7 @@ downstream estimate toward looking more informed than it was.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -532,15 +533,36 @@ def trade_size_profile(trades: pd.DataFrame, buckets: int = 5) -> Dict[str, Any]
     }
 
 
-def _session_minutes(session) -> "tuple[int, int]":
-    def _minutes(label: str) -> int:
-        hours, minutes = str(label).split(":")
-        return int(hours) * 60 + int(minutes)
+def session_minute(label: str, *, strict: bool = False, end: bool = False) -> int:
+    """Clock minutes for both trade and bar profiles. A Python session may
+    end at 24:00. Tool inputs use a zero-padded 00:00 through 23:59."""
+    text = str(label).strip()
+    if not strict and end and text == "24:00":
+        return 24 * 60
+    pattern = r"(?:[01]\d|2[0-3]):[0-5]\d" if strict else r"(?:[01]?\d|2[0-3]):[0-5]\d"
+    if not re.fullmatch(pattern, text):
+        raise ValidationError(
+            f"{label!r} is not a session time. Give HH:MM on a 24-hour "
+            "clock, zero-padded, for example '09:30'."
+        )
+    hours, minutes = text.split(":")
+    return int(hours) * 60 + int(minutes)
 
-    lo, hi = _minutes(session[0]), _minutes(session[1])
+
+def session_minutes(session) -> tuple[int, int]:
+    """Validate a same-day session before constructing the volume buckets."""
+    if isinstance(session, (str, bytes)):
+        raise ValidationError("session must contain two clock times (HH:MM, HH:MM).")
+    try:
+        start, end = session
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(
+            "session must contain two clock times (HH:MM, HH:MM)."
+        ) from exc
+    lo, hi = session_minute(start), session_minute(end, end=True)
     if hi <= lo:
         raise ValidationError(
-            f"session={tuple(session)!r} must end after it starts (HH:MM, HH:MM)."
+            f"session={(start, end)!r} must end after it starts (HH:MM, HH:MM)."
         )
     return lo, hi
 
@@ -602,7 +624,7 @@ def intraday_volume_profile(
     trades = _require_frame(trades, _TRADE_COLUMNS, "trades")
     size = trades["size"].astype(float)
     step = _bucket_seconds(freq)
-    lo_m, hi_m = _session_minutes(session)
+    lo_m, hi_m = session_minutes(session)
     lo, hi = lo_m * 60.0, hi_m * 60.0
     # A tape stamped with a timezone is bucketed over the REGULAR SESSION
     # in the exchange's clock, and the extended-hours share is reported

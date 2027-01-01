@@ -52,7 +52,8 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from standard_quant_tools._resampling import block_indices, circular_block_scale
+from standard_quant_tools._resampling import circular_block_scale
+from standard_quant_tools._resampling import draw_block_resamples as _draw_resamples
 from standard_quant_tools._special import kolmogorov_sf
 from standard_quant_tools.analysis._series import clean_series
 from standard_quant_tools.constants import TRADING_DAYS_PER_YEAR
@@ -157,13 +158,6 @@ def _statistic(values: np.ndarray, name: str, periods: int = TRADING_DAYS) -> fl
     )
 
 
-def _block_indices(n: int, block_size: int, rng: np.random.Generator) -> np.ndarray:
-    """See `_resampling.block_indices`. This module measured the cost of
-    the concatenating version and fixed its own copy; three other call
-    sites kept it until the helper was shared."""
-    return block_indices(n, block_size, rng)
-
-
 #: The statistics whose draws `bootstrap_statistic` does not widen by
 #: `circular_block_scale`. The factor is derived for a mean and holds for a
 #: smooth function of means; a maximum drawdown is a running minimum over
@@ -182,42 +176,6 @@ _STATISTIC_BOUNDS = {"win_rate": (0.0, 1.0), "std": (0.0, math.inf)}
 #: measured at 2,030 observations, one 32 MB pass was slower than the
 #: per-resample loop it replaced, and 512 KB passes were the fastest.
 _PASS_ELEMENTS = 1 << 16
-
-
-def _draw_resamples(
-    array: np.ndarray,
-    block_size: int,
-    count: int,
-    rng: np.random.Generator,
-    *,
-    circular: bool = False,
-) -> np.ndarray:
-    """
-    `count` block resamples of `array`, one per row: moving blocks, or with
-    `circular` the series bent into a circle.
-
-    Row for row, the same values `array[_block_indices(n, block_size, rng)]`
-    gives when called `count` times -- `circular_block_indices` with
-    `circular`. The block starts come from one `rng.integers` call with the
-    same bounds rather than `count` calls, and numpy draws them one after
-    another from the same stream either way, so every start -- and every
-    seeded interval -- is the loop's. The blocks are then read as rows of a
-    sliding-window view instead of through an index array, which measured
-    4.7x faster than building one; the circular draw reads them from the
-    series with its first `span - 1` values appended, so a window that
-    starts near the end runs on into the beginning.
-    """
-    n = array.size
-    span = min(block_size, n)
-    n_blocks = int(math.ceil(n / span))
-    if circular:
-        starts = rng.integers(0, n, (count, n_blocks))
-        source = np.concatenate([array, array[: span - 1]])
-    else:
-        starts = rng.integers(0, n - span + 1, (count, n_blocks))
-        source = array
-    windows = np.lib.stride_tricks.sliding_window_view(source, span)
-    return np.ascontiguousarray(windows[starts].reshape(count, -1)[:, :n])
 
 
 def _pandas_std_is_numpy() -> bool:

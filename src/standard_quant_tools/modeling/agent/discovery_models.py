@@ -36,7 +36,7 @@ from typing import Dict, List, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..specs import FeatureSpec
+from ..specs import DerivedFeatureSpec, FeatureSpec
 from .models import Stat
 
 # ── describe_exchange_calendar ─────────────────────────────────────────
@@ -436,11 +436,20 @@ class EstimateFeatureWarmupInput(BaseModel):
             "The features to price. Each is a spec exactly as "
             "DatasetSpec.features would carry it -- id, params, alias and "
             "lags -- or a name. With dataset_id or model_id a name is one of "
-            "that dataset's columns (its output name: the alias where it has "
-            "one), priced at the parameters it was built with, and omitting "
+            "that dataset's output columns, including an alias, a derived "
+            "column or an explicit lag such as mom__lag3, and omitting "
             "features prices every column; without one a name is a catalog "
             "id at its default parameters. Nothing is fetched and nothing "
             "is built."
+        ),
+    )
+    derived: List[DerivedFeatureSpec] = Field(
+        default_factory=list,
+        description=(
+            "Optional expressions from DatasetSpec.derived when supplying "
+            "features directly. Each inherits the history of its inputs and "
+            "can have its own lags. A dataset_id or model_id supplies its "
+            "recorded expressions automatically."
         ),
     )
     dataset_id: Optional[str] = Field(
@@ -488,6 +497,11 @@ class EstimateFeatureWarmupInput(BaseModel):
 
     @model_validator(mode="after")
     def _one_source_of_features(self) -> "EstimateFeatureWarmupInput":
+        if self.derived and (self.dataset_id is not None or self.model_id is not None):
+            raise ValueError(
+                "Supply derived with explicit features only. A dataset_id or "
+                "model_id already specifies the recorded expressions."
+            )
         if self.dataset_id is not None and self.model_id is not None:
             raise ValueError(
                 "pass dataset_id or model_id, not both: each names a recorded "

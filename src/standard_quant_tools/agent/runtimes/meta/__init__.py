@@ -2,31 +2,39 @@
 can execute. The two are built from one list, so a tool cannot be
 advertised without being dispatchable or the reverse."""
 
+from standard_quant_tools.agent.models import ArgumentProblem as ArgumentProblem
 from standard_quant_tools.agent.models import (
-    ArgumentProblem,
     CompareDataSourcesInput,
     CompareDecisionsInput,
     ConvertReferenceInput,
-    ConvertReferenceResult,
     DataCapabilitiesInput,
     DescribeArtifactInput,
     DescribeReferenceInput,
-    DescribeReferenceResult,
     DescribeToolInput,
-    DescribeToolResult,
     ExplainDecisionInput,
     ExportAuditBundleInput,
     ListReferenceKindsInput,
-    ListReferenceKindsResult,
     ListStrategiesInput,
     ListStressScenariosInput,
     ReadReferenceInput,
-    ReferenceKind,
     ReplayDecisionInput,
     TemporalContractInput,
     ValidateToolCallInput,
-    ValidateToolCallResult,
     VerifyAuditIntegrityInput,
+)
+from standard_quant_tools.agent.models import (
+    ConvertReferenceResult as ConvertReferenceResult,
+)
+from standard_quant_tools.agent.models import (
+    DescribeReferenceResult as DescribeReferenceResult,
+)
+from standard_quant_tools.agent.models import DescribeToolResult as DescribeToolResult
+from standard_quant_tools.agent.models import (
+    ListReferenceKindsResult as ListReferenceKindsResult,
+)
+from standard_quant_tools.agent.models import ReferenceKind as ReferenceKind
+from standard_quant_tools.agent.models import (
+    ValidateToolCallResult as ValidateToolCallResult,
 )
 
 from .artifact_tools import ListArtifactsInput, list_artifacts
@@ -242,4 +250,7 @@ __all__ = [
     "list_stress_scenarios",
     "replay_decision",
     "verify_audit_integrity",
+    "compare_data_sources",
+    "describe_temporal_contract",
+    "read_reference",
 ]

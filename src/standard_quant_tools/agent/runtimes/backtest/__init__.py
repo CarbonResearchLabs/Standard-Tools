@@ -12,7 +12,6 @@ from standard_quant_tools.agent.models import (
     CompareStrategiesInput,
     CustomSignalBacktestInput,
     DrawdownTableInput,
-    MatrixCell,
     MonteCarloSimulationInput,
     PairTradeBacktestInput,
     PortfolioSimulationInput,
@@ -21,8 +20,11 @@ from standard_quant_tools.agent.models import (
     RobustnessDiagnosticsInput,
     SignalPanelBacktestInput,
     StrategyMatrixInput,
-    StrategyMatrixResult,
     WalkForwardInput,
+)
+from standard_quant_tools.agent.models import MatrixCell as MatrixCell
+from standard_quant_tools.agent.models import (
+    StrategyMatrixResult as StrategyMatrixResult,
 )
 
 from .futures_tools import (  # noqa: F401
@@ -315,4 +317,5 @@ __all__ = [
     "run_signal_panel_backtest",
     "run_sma_backtest",
     "run_walk_forward_backtest",
+    "run_terminal_monte_carlo",
 ]

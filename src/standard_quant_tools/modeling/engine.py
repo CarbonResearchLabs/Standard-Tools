@@ -52,6 +52,7 @@ from .estimators.trees import (
     prepare_early_stopping,
     refuse_early_stopping_without_validation_set,
 )
+from .features.base import require_predictor_columns
 from .folds import FoldExecutor
 from .intervals import validate_interval_features
 from .monitoring import feature_profile, reference_sample
@@ -1785,6 +1786,10 @@ def run_experiment(
             )
 
     panel = dataset["panel"]
+    feature_ids = dataset["feature_ids"]
+    require_predictor_columns(feature_ids, "run_model_experiment")
+    if len(set(feature_ids)) != len(feature_ids) or not panel.columns.is_unique:
+        raise ValidationError("Panel columns and feature_ids must each be unique.")
     refuse_duplicate_entity_dates(panel, "run_model_experiment")
     _check_task_target_compatibility(model_spec.task, dataset.get("target_id"))
     if model_spec.estimator.type == "variance_log_link" and (
@@ -1811,7 +1816,6 @@ def run_experiment(
     run_warnings.extend(auxiliary_notes)
     run_warnings.extend(_gradient_boosting_advice(model_spec, len(panel)))
     run_warnings.extend(_random_forest_advice(model_spec, len(panel), budget))
-    feature_ids = dataset["feature_ids"]
     validate_interval_features(model_spec.intervals, feature_ids, panel)
     if model_spec.intervals is not None and model_spec.search is not None:
         run_warnings.append(

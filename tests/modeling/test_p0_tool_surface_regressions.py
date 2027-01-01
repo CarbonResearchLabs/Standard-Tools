@@ -8,9 +8,6 @@ tool that was registered, dispatchable and documented, and whose answer was
 either wrong or unreachable in a way no existing test could see.
 """
 
-import json
-from pathlib import Path
-
 import pandas as pd
 import pytest
 
@@ -31,7 +28,6 @@ from standard_quant_tools.modeling.agent.tools import (
     check_leakage,
     list_datasets,
     run_model_experiment,
-    score_model,
     validate_model_spec,
 )
 from standard_quant_tools.modeling.specs import (
@@ -349,6 +345,13 @@ class TestHeadlineMetricIsCrossSectional:
     def test_a_manifest_from_before_the_family_existed_still_ranks(self):
         """The fallbacks are for older manifests, not a second opinion."""
         assert _headline("regression", {"ic": 0.9, "r2": 0.5}) == ("ic", 0.9)
+
+    @pytest.mark.parametrize(
+        "value", [float("nan"), float("inf"), -float("inf"), None, "bad"]
+    )
+    def test_unavailable_headline_is_unranked_even_with_a_pooled_score(self, value):
+        metrics = {"cs_concordance_mean": value, "concordance": 0.8}
+        assert _headline("survival", metrics) == ("cs_concordance_mean", None)
 
     def test_an_explicit_metric_still_wins(self):
         metrics = {"ic": 0.9, "cs_rank_ic_mean": 0.03}

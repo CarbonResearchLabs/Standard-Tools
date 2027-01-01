@@ -753,7 +753,7 @@ def _rc_bootstrap_means(
 
     THE RESAMPLE IS `circular_block_indices`'s (with `circular=False`,
     `block_indices`'s), summed rather than gathered. Each draw takes the
-    same block starts from the same generator calls -- ceil(n / block_size)
+    same block starts from the same generator stream -- ceil(n / block_size)
     blocks, the last cut to n rows -- but adds up precomputed block sums
     instead of gathering n rows per column, which is what makes 20,000
     draws over a few hundred candidates affordable. The tests hold it to
@@ -821,17 +821,15 @@ def _rc_bootstrap_means(
     rng = np.random.default_rng(int(seed))
     draws = np.empty((n_bootstrap, k))
     errors = np.empty((n_bootstrap, k)) if studentise else None
-    if HAS_CPP:
-        # The same starts from the same generator calls, one per draw; the
-        # kernel runs the loop below with numpy's summation order, so every
-        # draw and error is the same double. Chunked only to bound the
-        # starts held at once.
-        chunk = max(1, 4_000_000 // n_blocks)
-        for low in range(0, n_bootstrap, chunk):
-            high = min(low + chunk, n_bootstrap)
-            starts = np.stack(
-                [rng.integers(0, n_starts, n_blocks) for _ in range(high - low)]
-            )
+    # The kernel only stores starts. The fallback also gathers every
+    # candidate's sums. A single matrix draw consumes the same stream, in
+    # row order, as drawing each row separately and stacking the results.
+    cells_per_draw = n_blocks if HAS_CPP else n_blocks * k
+    chunk = max(1, 4_000_000 // cells_per_draw)
+    for low in range(0, n_bootstrap, chunk):
+        high = min(low + chunk, n_bootstrap)
+        starts = rng.integers(0, n_starts, (high - low, n_blocks))
+        if HAS_CPP:
             native_draws, native_errors = _cpp_core.reality_check_draws(
                 block_sums,
                 tail_sums,
@@ -846,13 +844,7 @@ def _rc_bootstrap_means(
             draws[low:high] = native_draws
             if errors is not None:
                 errors[low:high] = native_errors
-        return draws, errors
-    chunk = max(1, 4_000_000 // (n_blocks * k))
-    for low in range(0, n_bootstrap, chunk):
-        high = min(low + chunk, n_bootstrap)
-        starts = np.stack(
-            [rng.integers(0, n_starts, n_blocks) for _ in range(high - low)]
-        )
+            continue
         totals = block_sums[starts[:, :-1]].sum(axis=1) + tail_sums[starts[:, -1]]
         draws[low:high] = scale * totals / n
         if errors is not None:

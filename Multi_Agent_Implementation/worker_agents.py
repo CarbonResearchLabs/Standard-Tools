@@ -113,6 +113,8 @@ _MODEL_RESEARCH_TOOLS = [
     "list_modeling_capabilities",
     "list_features",
     "build_model_dataset",
+    "build_execution_panel",
+    "implied_realized_variance_panel",
     "register_external_panel",
     "validate_pit_records",
     "join_point_in_time",
@@ -1154,6 +1156,12 @@ build_model_dataset: fetch OHLCV, compute the requested features and
 target, and persist the panel. Returns a dataset_id. THAT ID IS THE
 HANDOFF — report it verbatim, because the Model Builder Agent cannot fit
 anything without it.
+build_execution_panel derives fill probability, time to fill or markouts
+from local order and fill tapes. Report the exclusions and hand off the
+dataset_id. Markouts also require quotes and an explicit markout delay.
+implied_realized_variance_panel compares option quotes to a scheduled
+underlying price path. Supply horizon and interval together to register
+the per-bar variance label and obtain a dataset_id for fitting.
 register_external_panel: the same handoff for a feature matrix computed
 somewhere else — a C++ pipeline, a warehouse, another system. Nothing is
 fetched and nothing is computed; the panel is not copied. `horizon` is
@@ -1235,7 +1243,9 @@ performance number — a headline IC hides how unevenly it was earned across
 folds, and a signal carried by two folds out of ten is a different claim
 from the same average earned steadily.
 score_model: predictions for a universe as of a date, from a registered
-model.
+model. For external panels, supply a separate scoring_dataset_id with the
+same features and interval. predict_survival_curve uses that same input
+to estimate the probability that an order remains unfilled.
 evaluate_model_portfolio: turn a model's out-of-sample predictions into a
 shared-cash portfolio backtest with real costs. This is the only honest
 answer to "would this have made money". Out-of-sample IC is not that
@@ -1266,7 +1276,7 @@ in-sample number as out-of-sample.""",
 def _first_sentence(text: str, limit: int = 160) -> str:
     """The opening claim of a tool description, capped.
 
-    The full descriptions are written for a model choosing between 282
+    The full descriptions are written for a model choosing between 285
     tools and run to paragraphs. What a scope listing needs is the one
     line that says whether this is the tool you want; the rest is already
     in the schema the worker is handed.
