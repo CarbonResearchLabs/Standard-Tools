@@ -1,17 +1,35 @@
-from .cointegration import cointegration_test, compute_spread, half_life, spread_zscore
-from .correlation import diversification_ratio, pairwise_correlation_summary
-from .factor_model import estimate_factor_model
-from .factor_screen import screen_factor_candidates
-from .garch import garch_volatility_forecast
-from .hurst import hurst_exponent, rolling_hurst
-from .multi_factor import multi_factor_regression, rolling_factor_loadings
-from .option_book import aggregate_option_book
-from .options import black_scholes_greeks, black_scholes_price, implied_volatility
-from .options_batch import (
-    black_scholes_greeks_batch,
-    implied_volatility_batch,
-    zero_gamma_spot,
-)
-from .pca import factor_contributions, pca_returns
-from .rally import detect_rally
-from .regression import calculate_beta, rolling_beta
+"""Public analysis functions, re-exported from their implementation modules."""
+
+from .book_risk import attribute_option_pnl as attribute_option_pnl
+from .book_risk import find_gamma_crossings as find_gamma_crossings
+from .book_risk import stress_option_book as stress_option_book
+from .cointegration import cointegration_test as cointegration_test
+from .cointegration import compute_spread as compute_spread
+from .cointegration import half_life as half_life
+from .cointegration import spread_zscore as spread_zscore
+from .correlation import diversification_ratio as diversification_ratio
+from .correlation import pairwise_correlation_summary as pairwise_correlation_summary
+from .factor_model import estimate_factor_model as estimate_factor_model
+from .factor_screen import screen_factor_candidates as screen_factor_candidates
+from .garch import garch_volatility_forecast as garch_volatility_forecast
+from .hurst import hurst_exponent as hurst_exponent
+from .hurst import rolling_hurst as rolling_hurst
+from .multi_factor import multi_factor_regression as multi_factor_regression
+from .multi_factor import rolling_factor_loadings as rolling_factor_loadings
+from .option_book import aggregate_option_book as aggregate_option_book
+from .option_chain import build_option_chain as build_option_chain
+from .option_strip import analyze_implied_distribution as analyze_implied_distribution
+from .option_strip import estimate_implied_variance as estimate_implied_variance
+from .option_strip import screen_option_contracts as screen_option_contracts
+from .option_surface import analyze_option_surface as analyze_option_surface
+from .options import black_scholes_greeks as black_scholes_greeks
+from .options import black_scholes_price as black_scholes_price
+from .options import implied_volatility as implied_volatility
+from .options_batch import black_scholes_greeks_batch as black_scholes_greeks_batch
+from .options_batch import implied_volatility_batch as implied_volatility_batch
+from .options_batch import zero_gamma_spot as zero_gamma_spot
+from .pca import factor_contributions as factor_contributions
+from .pca import pca_returns as pca_returns
+from .rally import detect_rally as detect_rally
+from .regression import calculate_beta as calculate_beta
+from .regression import rolling_beta as rolling_beta

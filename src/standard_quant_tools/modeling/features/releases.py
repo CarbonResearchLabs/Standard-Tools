@@ -91,6 +91,19 @@ def eps_revision(records: pd.DataFrame, context: FeatureContext) -> pd.DataFrame
     return frame[_COLUMNS].assign(value=change)
 
 
+def _estimate_cutoff(first: pd.DataFrame) -> pd.Series:
+    """Exclusive end of the forecast history for each first disclosure.
+
+    With no release time the whole filing date is ambiguous. A prior
+    date's forecast may become actionable exactly at the start of this
+    date under next_day. Include that instant, never a later update.
+    Timed disclosures exclude any simultaneous forecast.
+    """
+    cutoff = first["_raw"].copy()
+    cutoff.loc[first["_known"] > first["_raw"]] += pd.Timedelta(nanoseconds=1)
+    return cutoff
+
+
 def _inputs(records: pd.DataFrame, context: FeatureContext):
     estimates = context.estimate_records
     if estimates is None:
@@ -99,6 +112,7 @@ def _inputs(records: pd.DataFrame, context: FeatureContext):
         )
     filings = _versions(records, context)
     first = filings.drop_duplicates(_KEYS, keep="first").copy()
+    first["_cutoff"] = _estimate_cutoff(first)
     forecasts = _versions(estimates, context, estimates=True)
     return first, forecasts
 
@@ -117,14 +131,6 @@ def eps_surprise(
 ) -> pd.DataFrame:
     """First-reported EPS less the latest strictly prior consensus for that period."""
     first, forecasts = _inputs(records, context)
-    # A dated filing may have reached the market at any time that day.
-    # Stop at the *start* of its date even when its result only becomes
-    # usable tomorrow. Include a previous date's forecast that first
-    # became actionable at precisely that midnight under next_day.
-    cutoff = first["_raw"].copy()
-    dated = first["_known"] > first["_raw"]
-    cutoff.loc[dated] += pd.Timedelta(nanoseconds=1)
-    first["_cutoff"] = cutoff
     matched = pd.merge_asof(
         first.sort_values("_cutoff", kind="stable"),
         forecasts[[*_KEYS, "_known", CONSENSUS]].rename(
@@ -148,10 +154,9 @@ def eps_estimate_revision(
 ) -> pd.DataFrame:
     """Last pre-disclosure forecast change, measured within a single period."""
     first, forecasts = _inputs(records, context)
-    release = first.set_index(_KEYS)["_known"]
-    forecasts = forecasts.join(release.rename("_reported"), on=_KEYS)
+    forecasts = forecasts.join(first.set_index(_KEYS)["_cutoff"], on=_KEYS)
     forecasts = forecasts.loc[
-        forecasts["_reported"].isna() | (forecasts["_known"] < forecasts["_reported"])
+        forecasts["_cutoff"].isna() | (forecasts["_known"] < forecasts["_cutoff"])
     ]
     periods = forecasts.groupby(_KEYS, sort=False)
     current = periods["_known"].diff() <= pd.Timedelta(days=max_estimate_age_days)

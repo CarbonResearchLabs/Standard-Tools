@@ -124,9 +124,69 @@ def test_skipped_events_carry_their_reasons():
 def test_weekend_event_maps_to_next_trading_day():
     frame, _, _ = _returns(5)
     saturday = pd.Timestamp("2022-06-04")
-    assert saturday.dayofweek == 5
+    assert saturday.day_of_week == 5
     out = event_study(frame, [("S01", "2022-06-04")], benchmark="MKT")
     assert out["per_event"][0]["day0"] == "2022-06-06"
+
+
+@pytest.mark.parametrize("zone", ["UTC", "America/New_York", "Asia/Tokyo"])
+def test_calendar_labels_preserve_local_days_on_zoned_panels(zone):
+    frame, _, _ = _returns(5)
+    events = [("S01", "2022-06-04"), ("S02", "2022-06-06")]
+    expected = event_study(frame, events, benchmark="MKT")
+    zoned = frame.tz_localize(zone)
+    assert event_study(zoned, events, benchmark="MKT") == expected
+    zoned.index += pd.Timedelta(hours=16)
+    assert event_study(zoned, events, benchmark="MKT") == expected
+
+
+@pytest.mark.parametrize("date", ["NaT", "", None, pd.NaT, "2022-06-06T16:35-04:00"])
+def test_missing_or_intraday_events_are_refused_before_window_lookup(date):
+    frame, _, _ = _returns()
+    with pytest.raises(ValidationError, match="YYYY-MM-DD"):
+        event_study(frame, [("S01", date)], benchmark="MKT", event_window=(-3, -1))
+
+
+def test_two_bars_on_one_day_cannot_be_two_sessions():
+    frame, _, _ = _returns()
+    extra = frame.iloc[[357]].copy()
+    extra.index += pd.Timedelta(minutes=30)
+    with pytest.raises(ValidationError, match="one daily return"):
+        event_study(pd.concat([frame, extra]).sort_index(), [("S01", "2022-06-06")])
+
+
+@pytest.mark.parametrize(
+    "model,benchmark", [("market", "MKT"), ("market_adjusted", None)]
+)
+def test_runtime_reports_resolved_day_and_fitted_beta(
+    tmp_path, monkeypatch, model, benchmark
+):
+    from standard_quant_tools.agent.runtimes import handoff, resolve
+
+    monkeypatch.setenv("SQT_RUNS_DIR", str(tmp_path))
+    frame, _, _ = _returns(5)
+    events = [("S01", "2022-06-04")]
+    expected = event_study(frame, events, benchmark=benchmark, model=model)[
+        "per_event"
+    ][0]
+    ref = handoff.publish(
+        frame, kind="returns_panel", run_id="study_calendar", name="returns"
+    )
+    result = resolve("equity").dispatch(
+        "run_event_study",
+        {
+            "returns_ref": ref,
+            "events": [{"ticker": "S01", "date": "2022-06-04"}],
+            "benchmark": benchmark,
+            "model": model,
+        },
+    )
+    assert result["benchmark"] == (benchmark or "equal_weight")
+    [row] = result["per_event"]
+    assert row["date"] == "2022-06-04"
+    assert row["day0"] == "2022-06-06"
+    assert row["car"] == pytest.approx(expected["car"])
+    assert row["beta"] == pytest.approx(expected["beta"])
 
 
 def test_clustering_warning_counts_shared_dates():

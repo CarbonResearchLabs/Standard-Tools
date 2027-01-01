@@ -34,9 +34,9 @@ from .specs import (
     EstimatorSpec,
     PreprocessingSpec,
     SearchSpec,
-    TargetSpec,
     ValidationSpec,
 )
+from .specs import TargetSpec as TargetSpec
 from .targets.registry import list_targets
 from .validation import search as _search
 
@@ -375,8 +375,9 @@ def modeling_capabilities() -> Dict[str, Any]:
 #: rolling price-factor windows (rolling_low_volatility, rolling_low_beta,
 #: rolling_residual_momentum, rolling_high_52w_proximity). 52 with
 #: garch11_fit (the GARCH(1,1) fit) and garch11_neg_loglik_grad_hess. 53
-#: with libm_exp (the C library's exp, elementwise).
-_EXPECTED_NATIVE_EXPORTS = 53
+#: with libm_exp (the C library's exp, elementwise). 55 with
+#: rolling_equity_liquidity and option_surface_grid.
+_EXPECTED_NATIVE_EXPORTS = 55
 
 
 def _importable(module: str) -> bool:

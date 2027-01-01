@@ -14,6 +14,31 @@ The [benchmark guide](../tests/bench/README.md)
 lists the runnable harnesses and the [changelog](../CHANGELOG.md) records
 the implementation changes.
 
+## Equity liquidity and option surfaces
+
+Median milliseconds over seven calls per path after one warm-up, alternating
+which path ran first on Windows and Python 3.12. The timings include panel
+validation, calculations and construction of the result frames. They exclude
+file reads, reference publishing and, for surfaces, the initial IV solve.
+
+| Calculation | Python and NumPy | Native enabled | Speedup |
+|---|---:|---:|---:|
+| 20-session liquidity and $5 million ADV floor | 78.12 | 58.40 | 1.34× |
+| 30, 60 and 90 day surface and consistency checks | 24.98 | 9.64 | 2.59× |
+
+The first input used 316,743 cached Databento daily bars for 338 names
+from 2023-01-03 through 2026-09-30. Selecting XNYS session dates left
+939 labels out of 1,001. This filters dates only. The source bars retain
+their original hours. Both paths produced the same eligibility decisions
+and ADV values, including 332 eligible names on the final date. The
+universe and floor describe this timing exercise.
+
+The surface used 20,100 synthetic observations with flat 25% IV, 100 weekly
+expiries and 201 log strikes per expiry from −0.2 to 0.2 relative to forward.
+The features agreed within numerical tolerance and the diagnostics matched.
+The native path also uses compiled batch pricing for the consistency checks.
+These measurements describe this machine and these inputs.
+
 ## December 2026 workflow timings
 
 A shared gap can change the cost of an entire correlation matrix. Taking
@@ -93,7 +118,7 @@ The pass above timed a few workflows end to end. This one profiled every
 runtime the same way and removed work that one call repeated: a covariance
 re-estimated for each candidate rule on the same window, a quoted spread
 computed three times in one summary, a column list rebuilt once per asset,
-output schemas built for all 285 tools to describe one. Most of the changes
+output schemas built for all 298 tools to describe one. Most of the changes
 are in Python. One is native: Engle–Granger lag selection now runs four
 pairs at a time, one per AVX2 lane, each lane in the scalar order.
 

@@ -18,8 +18,6 @@ import pytest
 from standard_quant_tools.audit.context import _data_sources_var
 from standard_quant_tools.data import _cache as cache_module
 from standard_quant_tools.data.databento import (
-    DATASET_CONSOLIDATED,
-    DATASET_DEPTH,
     DATASET_FUTURES,
     DATASET_NASDAQ_BASIC,
     DATASET_OPTIONS,
@@ -30,7 +28,7 @@ from standard_quant_tools.data.quality import (
     detect_missing_bars,
     detect_volume_anomalies,
 )
-from standard_quant_tools.error import ValidationError
+from standard_quant_tools.error import NonRetryableAPIError, ValidationError
 
 from .test_databento_provider import (
     BASIC,
@@ -39,6 +37,7 @@ from .test_databento_provider import (
     SINCE_2023,
     WIDE,
     StubClient,
+    _bars,
     _provider,
 )
 
@@ -197,6 +196,72 @@ class TestD5AFuturesRootIsNotAnEquity:
         _provider(client).get_ohlcv("AAPL  240119C00190000", "2024-01-02", "2024-01-05")
         assert client.datasets_called() == [DATASET_OPTIONS]
         assert client.calls[0]["stype_in"] == "raw_symbol"
+
+
+class TestOHLCVRequiresOneSeries:
+    @pytest.mark.parametrize(
+        "symbol,interval,remedy",
+        [
+            ("AAPL.OPT", "1d", "OSI option"),
+            (" aapl.opt ", "1m", "OSI option"),
+            ("ES.FUT", "1d", "continuous future"),
+            ("es.fut", "1h", "dated future"),
+        ],
+    )
+    def test_parent_refused_before_caches_or_vendor(
+        self, monkeypatch, symbol, interval, remedy
+    ):
+        from standard_quant_tools.data import databento_provider as module
+
+        # An old parent entry has no contract identifiers left to check.
+        # Even a cache hit with one row per timestamp is ambiguous.
+        def unexpected(*args, **kwargs):
+            pytest.fail("A parent OHLCV request reached the bar cache")
+
+        for name in ("_session_cache_get", "_session_cache_set", "_read_cached_ohlcv"):
+            monkeypatch.setattr(module, name, unexpected)
+        client = StubClient({DATASET_OPTIONS: WIDE, DATASET_FUTURES: WIDE})
+        provider = _provider(client)
+        with pytest.raises(ValidationError, match=remedy):
+            provider.get_ohlcv(symbol, "2024-01-02", "2024-01-05", interval)
+        assert client.calls == []
+
+    def test_mixed_contracts_in_an_outright_reply_are_never_cached(self):
+        requested = "AAPL  240419C00190000"
+        other = "AAPL  240419C00185000"
+        bars = _bars(rows=2)
+        client = StubClient(
+            {DATASET_OPTIONS: WIDE}, default=bars.assign(symbol=[requested, other])
+        )
+        provider = _provider(client)
+        # Distinct timestamps alone do not make this a single contract.
+        with pytest.raises(NonRetryableAPIError, match="multiple contracts"):
+            provider.get_ohlcv(requested, "2024-03-01", "2024-03-02")
+        client.default = bars.assign(symbol=requested)
+        assert len(provider.get_ohlcv(requested, "2024-03-01", "2024-03-02")) == 2
+        assert len(client.calls) == 2
+
+    def test_continuous_futures_can_roll_between_raw_contracts(self):
+        bars = _bars(rows=2).assign(symbol=["ESH4", "ESM4"])
+        client = StubClient({DATASET_FUTURES: WIDE}, default=bars)
+        frame = _provider(client).get_ohlcv("ES.c.0", "2024-03-01", "2024-03-02", "1h")
+        assert frame["Close"].tolist() == [100.0, 101.0]
+
+    @pytest.mark.parametrize(
+        "symbol,stype",
+        [("ESZ6", "raw_symbol"), ("ES.c.0", "continuous")],
+    )
+    def test_outright_and_continuous_futures_keep_their_own_routes(self, symbol, stype):
+        client = StubClient({DATASET_FUTURES: WIDE})
+        provider = _provider(client)
+        frame = provider.get_ohlcv(symbol, "2025-03-03", "2025-03-07", "1h")
+        assert not frame.empty
+        assert frame.index.is_unique
+        assert client.calls[0]["stype_in"] == stype
+        pd.testing.assert_frame_equal(
+            frame, provider.get_ohlcv(symbol, "2025-03-03", "2025-03-07", "1h")
+        )
+        assert len(client.calls) == 1
 
 
 class TestD11OneTapeForBarsAndTicks:

@@ -5,6 +5,7 @@ package only needs Open/High/Low/Close)."""
 import numpy as np
 import pandas as pd
 
+from standard_quant_tools._liquidity import bar_impact
 from standard_quant_tools.indicators.volume import mfi as _mfi
 from standard_quant_tools.indicators.volume import obv as _obv
 from standard_quant_tools.indicators.volume import vwap as _vwap
@@ -59,9 +60,7 @@ def _volume_amihud_illiquidity(
     bars, times 1e6 -- the price move per million traded. A bar with no
     volume is left out of the mean; a window with fewer than half its
     bars traded is NaN."""
-    returns = ohlcv["Close"].astype(float).pct_change(fill_method=None).abs()
-    dollar = ohlcv["Close"].astype(float) * ohlcv["Volume"].astype(float)
-    ratio = (returns / dollar.where(dollar > 0)) * 1e6
+    ratio, _ = bar_impact(ohlcv["Close"], ohlcv["Volume"])
     return ratio.rolling(period, min_periods=max(1, period // 2)).mean()
 
 

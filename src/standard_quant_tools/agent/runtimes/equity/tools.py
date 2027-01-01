@@ -495,7 +495,7 @@ def run_event_study(input_data: EventStudyInput) -> EventStudyResult:
     caar = {int(c["day"]): c.get("value") for c in out.get("caar", [])}
     return EventStudyResult(
         model=input_data.model,
-        benchmark=str(out.get("benchmark", input_data.benchmark or "equal_weight")),
+        benchmark=out["benchmark"] or "equal_weight",
         n_events=int(out.get("n_events", 0) or 0),
         n_used=int(out.get("n_used", 0) or 0),
         car_mean=out.get("car_mean"),
@@ -511,12 +511,7 @@ def run_event_study(input_data: EventStudyInput) -> EventStudyResult:
             )
             for a in out.get("aar", [])
         ],
-        per_event=[
-            EventCar(
-                ticker=str(e["ticker"]), date=_day(e["date"]) or "", car=e.get("car")
-            )
-            for e in out.get("per_event", [])
-        ],
+        per_event=[EventCar(**e) for e in out["per_event"]],
         skipped=[
             SkippedEvent(
                 ticker=str(s["ticker"]), date=str(s["date"]), reason=str(s["reason"])

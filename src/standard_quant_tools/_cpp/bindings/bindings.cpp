@@ -36,7 +36,10 @@
 #include "sqt/reality_check.hpp"
 #include "sqt/price_factors.hpp"
 
+#include "equity_liquidity.hpp"
+
 namespace py = pybind11;
+void bind_option_surface(pybind11::module_& m);
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -465,6 +468,8 @@ static py::dict hurst_result_to_dict(const sqt::HurstResult& r) {
 // touched a Python object once past argument extraction.
 
 PYBIND11_MODULE(_sqt_core, m) {
+    bind_equity_liquidity(m);
+    bind_option_surface(m);
     m.doc() =
         "SQT C++ core — high-performance implementations of computationally "
         "intensive functions.  Import via the public Python modules; do not "

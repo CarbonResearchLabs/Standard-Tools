@@ -63,6 +63,7 @@ import numpy as np
 import pandas as pd
 
 from standard_quant_tools._blas import single_threaded_blas
+from standard_quant_tools._liquidity import bar_impact
 from standard_quant_tools.error import ValidationError
 
 from .microstructure import session_minutes as _session_bounds
@@ -554,16 +555,21 @@ def amihud_illiquidity(
     """
     frame = _require_columns(ohlcv, ["close", "volume"], "amihud_illiquidity")
     frame, order_note = _in_time_order(frame, "amihud_illiquidity")
-    frame = frame.dropna()
-    frame = frame[(frame["close"] > 0) & (frame["volume"] > 0)]
-    _enough(len(frame), "amihud_illiquidity")
-
-    returns = frame["close"].pct_change(fill_method=None).abs()
-    dollar_volume = frame["close"] * frame["volume"]
-    ratio = (returns / dollar_volume).dropna()
-    # Scaled by 1e6 so the numbers are readable; the scaling is stated rather
-    # than silently applied, because published values use several conventions.
-    scaled = ratio * 1e6
+    # Removing a zero-volume row before computing changes attributes a
+    # multi-session move to just the first session that traded again.
+    close = frame["close"].where(frame["close"] > 0)
+    scaled, dollar_volume = bar_impact(close, frame["volume"])
+    dollar_volume = dollar_volume[dollar_volume > 0]
+    _enough(len(dollar_volume), "amihud_illiquidity")
+    scaled = scaled.dropna()
+    if (
+        scaled.empty
+        or not np.isfinite(scaled).all()
+        or not np.isfinite(dollar_volume).all()
+    ):
+        raise ValidationError(
+            "amihud_illiquidity needs finite impact observations from adjacent closes."
+        )
 
     # `max(2, int(window))` stood here, which turned window=-5 into a 2-bar
     # average and said nothing. The tool boundary declares `ge=2` and the
@@ -614,7 +620,7 @@ def amihud_illiquidity(
         )
 
     return {
-        "n_observations": int(len(ratio)),
+        "n_observations": int(len(scaled)),
         "window": window,
         "current_illiquidity": current,
         "current_percentile": percentile,

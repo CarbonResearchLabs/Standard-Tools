@@ -1101,6 +1101,7 @@ def zero_gamma_spot(
     reference_spot: Optional[float] = None,
     n_grid: int = 201,
     xtol: float = 1e-10,
+    include_profile: bool = False,
 ) -> Dict[str, Any]:
     """
     The spot at which a book's aggregate signed gamma crosses zero inside
@@ -1137,7 +1138,8 @@ def zero_gamma_spot(
     returned so that is checkable, and a finer `n_grid` resolves them. When
     several crossings are found, `zero_gamma_spot` is the one nearest
     `reference_spot` (the bracket's midpoint if none is given) and every
-    one is listed in `crossings`.
+    one is listed in `crossings`. With `include_profile=True`, the result
+    also carries `profile_spots` and `profile_gamma` from that very scan.
 
     Raises:
         ValidationError: a contract outside the pricing domain, a quantity
@@ -1145,6 +1147,8 @@ def zero_gamma_spot(
             that is not 0 < spot_low < spot_high <= 1e12, or n_grid < 3.
     """
     fn = "zero_gamma_spot"
+    if type(include_profile) is not bool:
+        raise ValidationError(f"{fn}: include_profile must be a boolean.")
     low = _setting(spot_low, "spot_low", fn)
     high = _setting(spot_high, "spot_high", fn)
     if not 0.0 < low < high <= _MAX_PRICE:
@@ -1196,7 +1200,13 @@ def zero_gamma_spot(
         # Summed row by row down each column, a fixed order: a BLAS dot
         # would be free to split it by thread, and the two paths' identical
         # gammas would no longer give identical sums.
-        return (qty[:, None] * gamma.reshape(k.size, spots.size)).sum(axis=0)
+        with np.errstate(over="ignore", invalid="ignore"):
+            net = (qty[:, None] * gamma.reshape(k.size, spots.size)).sum(axis=0)
+        if not np.isfinite(net).all():
+            raise ValidationError(
+                f"{fn}: net gamma is not finite. Check positions and contract inputs."
+            )
+        return net
 
     grid = np.linspace(low, high, n_grid)
     path = "C++" if _native("black_scholes_greeks_batch") is not None else "python"
@@ -1256,9 +1266,9 @@ def zero_gamma_spot(
         nonzero = signs[signs != 0]
         if nonzero.size == 0:
             reason = (
-                "Net gamma is exactly zero at every scanned spot: every "
-                "contract's gamma underflows across the bracket, so there is "
-                "no gamma to change sign. Move the bracket toward the strikes."
+                "Net gamma is exactly zero at every scanned spot. Opposing "
+                "positions can cancel or gamma can underflow away from the "
+                "strikes. No sign change could be identified."
             )
         else:
             side = (
@@ -1275,6 +1285,7 @@ def zero_gamma_spot(
 
     return {
         "zero_gamma_spot": None if chosen is None else float(chosen),
+        **({"profile_spots": grid, "profile_gamma": values} if include_profile else {}),
         "crossing_found": bool(crossings),
         "crossings": [float(x) for x in crossings],
         "n_crossings": len(crossings),

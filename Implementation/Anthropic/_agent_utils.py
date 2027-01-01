@@ -186,11 +186,11 @@ def route_request(
 # This library exposes THREE agent-tool registries and deliberately does
 # not merge them (see Documentation/15_modeling.md):
 #
-#   "analysis"     standard_quant_tools.agent          233 tools, 17 categories
+#   "analysis"     standard_quant_tools.agent          246 tools, 17 categories
 #   "modeling"     standard_quant_tools.modeling.agent  41 tools, one pipeline
 #   "feature_lab"  standard_quant_tools.modeling.agent  11 tools, exploratory
 #
-# 233 + 41 + 11 is the 285-tool whole surface. The analysis surface is itself
+# 246 + 41 + 11 is the 298-tool whole surface. The analysis surface is itself
 # divided into eleven RUNTIMES -- data, research, backtest, portfolio,
 # microstructure, meta, derivatives, delta_one, allocation, finance, equity --
 # and naming one of those instead gives a dispatch table
@@ -256,7 +256,7 @@ def _registry_tools(registry: str, categories=None):
     A registry's tool schemas in OpenAI format, optionally narrowed to a set
     of router categories.
 
-    Category routing is an ANALYSIS-registry idea: it exists because 233
+    Category routing is an ANALYSIS-registry idea: it exists because 246
     similarly-shaped tools cause selection ambiguity. The modeling runtime is
     one ordered pipeline with no taxonomy to route across, so
     a category filter here is a caller mistake rather than a harmless no-op
@@ -341,7 +341,7 @@ def run_agent(
     None (the default) loads every tool, identical to this function's
     behavior before this parameter existed.
 
-    registry: which tool registry to load -- "analysis" for the 233-tool
+    registry: which tool registry to load -- "analysis" for the 246-tool
     analysis/backtest surface (the default, and this function's behavior
     before the parameter existed), or "modeling" for the separate 41-tool
     model-construction pipeline. The registry also decides which dispatch

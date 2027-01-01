@@ -439,6 +439,49 @@ def _call(runtime: str, tool: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     return resolve(runtime).dispatch(tool, arguments)
 
 
+def _publish_option_chain(directory: str, fx: Dict[str, Any]) -> None:
+    """A planted flat smile across three expiries, through the real tape reader."""
+    from standard_quant_tools.analysis.options_batch import black_scholes_greeks_batch
+
+    clock = pd.Timestamp("2020-07-30T14:30:00Z")
+    days = np.repeat([20, 40, 100], 18)
+    strikes = np.tile(np.repeat(np.arange(88, 113, 3), 2), 3)
+    calls = np.tile([True, False], len(days) // 2)
+    prices = black_scholes_greeks_batch(
+        100.0, strikes, days / 365.0, 0.30, 0.0, 0.0, calls, greeks=["price"]
+    )["price"]
+    frame = pd.DataFrame(
+        {
+            "contract_id": [f"opt_{i}" for i in range(len(days))],
+            "underlying": SYMBOLS[0],
+            "quote_time": clock - pd.Timedelta(seconds=2),
+            "available_time": clock - pd.Timedelta(seconds=1),
+            "expiry_time": clock + pd.to_timedelta(days, unit="D"),
+            "strike": strikes,
+            "option_type": np.where(calls, "call", "put"),
+            "exercise_style": "european",
+            "multiplier": 100,
+            "bid": prices * 0.99,
+            "ask": prices * 1.01,
+        }
+    )
+    path = os.path.join(directory, "chain.parquet")
+    frame.to_parquet(path, index=False)
+    inputs = {
+        "quotes_path": path,
+        "as_of": clock.isoformat(),
+        "risk_free_rate": 0.0,
+        "spot": 100.0,
+        "underlying": SYMBOLS[0],
+        "max_quote_age": "30s",
+    }
+    fx["chain_inputs"] = inputs
+    result = _call(
+        "derivatives", "build_option_chain", dict(inputs, run_id="fx", name="chain")
+    )
+    fx["refs"]["option_chain"] = result["ref"]
+
+
 def _publish_modeling_tapes(
     directory: str, fx: Dict[str, Any], quotes: pd.DataFrame
 ) -> None:
@@ -781,6 +824,17 @@ def publish_fixtures(directory: str) -> Dict[str, Any]:
     paths["tape_csv"] = os.path.join(directory, "tape.csv")
     tape.reset_index().to_csv(paths["tape_csv"], index=False)
     step("modeling_tapes", lambda: _publish_modeling_tapes(directory, fx, quotes))
+    step("option_chain", lambda: _publish_option_chain(directory, fx))
+    # Explicit raw closes for the shareholder return example. The ordinary
+    # bars are adjusted by their provider and must never be credited twice.
+    raw = pd.DataFrame(
+        {"Close": [100.0, 50.0, 49.0], "Volume": [100, 200, 200], "entity": SYMBOLS[0]},
+        index=pd.date_range("2020-07-27", periods=3),
+    )
+    raw.attrs.update(split_adjusted=False, dividend_adjusted=False)
+    refs["raw_prices"] = step(
+        "raw_prices", lambda: handoff.publish(raw, "price_panel", "fx", "raw_prices")
+    )
     step("survival_model", lambda: _publish_survival_model(directory, fx))
     for kind, path, name in (
         ("order_book_panel", paths["book"], "book"),
@@ -1387,6 +1441,134 @@ def _hand_written(
             "solve_for": "financing_rate",
             "dividend_yield": 0.01,
             "borrow_rate": 0.0,
+        }
+    if tool == "build_option_chain":
+        return {
+            **fx.get("chain_inputs", {}),
+            "definitions_path": _DELETE,
+            "max_relative_spread": 0.5,
+            "min_contracts": 1,
+            "dividend_yield": 0.0,
+        }
+    if tool in {
+        "screen_option_contracts",
+        "analyze_implied_distribution",
+        "estimate_implied_variance",
+    }:
+        return {
+            "chain_ref": refs.get("option_chain"),
+            "expiry_days": 20,
+            "tenor_days": 30,
+        }
+    if tool in {"stress_option_book", "find_gamma_crossings", "attribute_option_pnl"}:
+        return {
+            "spots": {"ABC": 100.0},
+            "options": [
+                {
+                    "underlying": "ABC",
+                    "strike": 100.0,
+                    "option_type": "call",
+                    "quantity": 1.0,
+                    "multiplier": 100.0,
+                    "time_to_expiry": 0.25,
+                    "volatility": 0.2,
+                }
+            ],
+            "spot_low": 75.0,
+            "spot_high": 130.0,
+            "spot_shocks": [-0.1, 0.0, 0.1],
+            "volatility_shifts": [0.0, 0.05],
+            "end_spots": {"ABC": 103.0},
+            "end_volatilities": [0.22],
+            "elapsed_days": [0.0, 1.0] if tool == "stress_option_book" else 1.0,
+            "shares": _DELETE,
+            "stock": _DELETE,
+        }
+    if tool == "analyze_market_breadth":
+        return {
+            "price_panel_ref": refs["price_panel"],
+            "trend_window": 20,
+            "high_window": 60,
+            "thrust_window": 10,
+            "eligibility_ref": _DELETE,
+            "calendar": _DELETE,
+            "as_of": _DELETE,
+        }
+    if tool == "measure_sector_rotation":
+        return {
+            "returns_ref": refs["returns_panel"],
+            "window": 20,
+            "min_members": 1,
+            "groups": {s: "A" if i % 2 else "B" for i, s in enumerate(SYMBOLS)},
+            "sector_history": _DELETE,
+            "eligibility_ref": _DELETE,
+            "benchmark": _DELETE,
+            "as_of": _DELETE,
+        }
+    if tool == "analyze_earnings_drift":
+        return {
+            "returns_ref": refs["returns_panel"],
+            "benchmark": _DELETE,
+            "as_of": _DELETE,
+            "events": [
+                {
+                    "ticker": SYMBOLS[0],
+                    "date": "2020-03-02",
+                    "timing": "before_open",
+                    "surprise": 0.05,
+                },
+                {
+                    "ticker": SYMBOLS[1],
+                    "date": "2020-02-03",
+                    "timing": "after_close",
+                    "surprise": -0.03,
+                },
+            ],
+            "horizons": [1, 5, 20],
+        }
+    if tool == "analyze_option_surface":
+        return {
+            "chain_ref": refs.get("option_chain"),
+            "tenors_days": [30, 60, 90],
+            "log_moneyness_step": 0.05,
+        }
+    if tool == "build_equity_total_returns":
+        return {
+            "price_panel_ref": refs.get("raw_prices"),
+            "price_basis": "raw",
+            "dividend_basis": "ex_date",
+            "calendar": _DELETE,
+            "symbol": _DELETE,
+            "as_of": _DELETE,
+            "actions": [
+                {
+                    "symbol": SYMBOLS[0],
+                    "splits": [{"date": "2020-07-28", "ratio": 2.0}],
+                    "dividends": [{"date": "2020-07-29", "amount": 1.0}],
+                }
+            ],
+        }
+    if tool == "compute_equity_liquidity":
+        return {
+            "price_panel_ref": refs.get("price_panel"),
+            "symbol": _DELETE,
+            "as_of": _DELETE,
+            "calendar": _DELETE,
+            "window": 20,
+        }
+    if tool == "join_point_in_time":
+        return {
+            "market_refs": _DELETE,
+            "entity_scoped": True,
+            "fields": ["estimate"],
+            "records": [
+                {
+                    "entity": SYMBOLS[0],
+                    "event_time": "2019-05-01",
+                    "available_time": "2019-06-01",
+                    "estimate": 1.0,
+                }
+            ],
         }
     if tool == "analyze_option_strategy":
         return {

@@ -229,15 +229,10 @@ def list_features(input_data: ListFeaturesInput) -> ListFeaturesResult:
                 scope=d.scope.value,
                 requires=d.requires,
                 lookback=d.lookback,
-                # The two fields that say a feature reads RECORDS rather
-                # than bars. The registry has carried them since
-                # point-in-time features existed and the catalog dropped
-                # them, so the one thing an agent could not learn from
-                # `list_features` was that `fundamental.*` needs a provider
-                # serving that record set -- which it found out from a
-                # build failure instead.
+                # Filings and estimate vintages are distinct inputs.
                 frame_kind=d.frame_kind,
                 fields=list(d.fields),
+                estimate_fields=list(d.estimate_fields),
             )
             for d in defs
         ]
@@ -3885,23 +3880,49 @@ def join_point_in_time(input_data: JoinPointInTimeInput) -> JoinPointInTimeResul
         coverage_report,
     )
 
+    panel, _meta, _dir = _load_dataset_panel(input_data.dataset_id)
+    date_stamps = input_data.date_stamps
+    days = input_data.max_staleness_days
+    if input_data.market_refs:
+        from ..dataset.market_records import market_feature_records
+
+        records = market_feature_records(
+            input_data.market_refs, fields=input_data.fields
+        )
+        if records[AVAILABLE_TIME].dt.tz is not None:
+            # A surface carries an exact timestamp, even at UTC midnight.
+            date_stamps = "same_day"
+        elif date_stamps != "next_day":
+            raise ValidationError(
+                "Closing liquidity metrics require next_day availability."
+            )
+        days = days or 1
+    else:
+        records = _pit_frame(input_data.records, input_data.entity_scoped)
     logger.debug(
         "[join_point_in_time] dataset_id=%s n_records=%d",
         input_data.dataset_id,
-        len(input_data.records),
+        len(records),
     )
-    panel, _meta, _dir = _load_dataset_panel(input_data.dataset_id)
-    records = _pit_frame(input_data.records, input_data.entity_scoped)
 
     reserved = {EVENT_TIME, AVAILABLE_TIME, ENTITY}
     fields = input_data.fields or sorted(
         c for c in records.columns if c not in reserved
     )
-    staleness = (
-        pd.Timedelta(days=input_data.max_staleness_days)
-        if input_data.max_staleness_days
-        else None
-    )
+    from ..features.base import require_predictor_columns
+
+    if len(set(fields)) != len(fields) or reserved.intersection(fields):
+        raise ValidationError(
+            "Select distinct value fields without the entity or timestamp keys."
+        )
+    added = [f"{input_data.prefix}{f}" for f in fields]
+    require_predictor_columns(added, "join_point_in_time")
+    try:
+        staleness = pd.Timedelta(days=days) if days else None
+    except (ValueError, OverflowError) as exc:
+        raise ValidationError(
+            "max_staleness_days exceeds the supported duration."
+        ) from exc
 
     joined = asof_join(
         panel,
@@ -3910,9 +3931,8 @@ def join_point_in_time(input_data: JoinPointInTimeInput) -> JoinPointInTimeResul
         by_entity=input_data.entity_scoped,
         prefix=input_data.prefix,
         max_staleness=staleness,
-        date_stamps=input_data.date_stamps,
+        date_stamps=date_stamps,
     )
-    added = [f"{input_data.prefix}{f}" for f in fields]
     coverage = {column: float(joined[column].notna().mean()) for column in added}
 
     # `coverage_report` is the one implementation of this. A copy used to
@@ -3984,8 +4004,45 @@ def _register_joined_panel(uri: str, meta: Dict[str, Any], joined: Any):
         "path": str(uri),
         "interval": str(meta.get("interval") or "1d"),
     }
+    from ..features.base import reserved_panel_column
+
+    # The persisted panel carries canonical target columns and aliases for
+    # the primary label. None may enter the feature list on a second join.
+    kwargs["feature_columns"] = [
+        c for c in joined.columns if not reserved_panel_column(c)
+    ]
     if declared:
-        kwargs["targets"] = [ExternalTarget(**target) for target in declared]
+        from ..dataset.external_panel import (
+            event_column_for,
+            label_end_column_for,
+            target_column_for,
+        )
+
+        targets = []
+        for target in declared:
+            name = target["name"]
+            label = target_column_for(name)
+            ends = label_end_column_for(name)
+            event = event_column_for(name)
+            if label not in joined.columns:
+                raise ValidationError(f"Joined dataset is missing label {label!r}.")
+            if target.get("event_column") and event not in joined.columns:
+                raise ValidationError(
+                    f"Joined dataset is missing event indicator {event!r}."
+                )
+            if target.get("label_end_column") and ends not in joined.columns:
+                raise ValidationError(f"Joined dataset is missing label end {ends!r}.")
+            targets.append(
+                ExternalTarget(
+                    **{
+                        **target,
+                        "column": label,
+                        "label_end_column": ends if ends in joined.columns else None,
+                        "event_column": event if event in joined.columns else None,
+                    }
+                )
+            )
+        kwargs["targets"] = targets
     else:
         target_type, _, horizon = str(target_id).partition(":")
         kwargs["target_type"] = target_type
@@ -4037,7 +4094,7 @@ _MODELING_ENTRIES = [
     ),
     (
         join_point_in_time,
-        "Attach point-in-time records to a built dataset, each panel row getting the most recent record AVAILABLE by then. Strictly backward and inclusive: a filing released before a bar's close is usable on it, one released after is not, and a row with nothing available yet gets NaN rather than zero or the eventual value. A restatement is a second row with the same event_time and a later available_time, and the join returns whichever version was current at each date.",
+        "Attach inline records or published equity liquidity and option surface measurements to a dataset. Each row receives the most recent record available by its decision time. Strictly backward and inclusive: a filing released before a bar's close is usable on it, one released after is not, and a row with nothing available yet gets NaN rather than zero or the eventual value. A restatement is a second row with the same event_time and a later available_time, and the join returns whichever version was current at each date.",
         JoinPointInTimeInput,
     ),
     (

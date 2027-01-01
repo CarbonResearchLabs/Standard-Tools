@@ -153,6 +153,10 @@ _BUNDLE_KINDS: Dict[str, tuple] = {
     "signal_panel": (),
     "weight_panel": (),
     "score_panel": (),
+    # These frames include calculated measurements. Bundle the sources.
+    "equity_liquidity": (),
+    "option_chain": (),
+    "option_surface": (),
     "predictions": (),
     "analytic_series": (),
     "analytic_frame": (),

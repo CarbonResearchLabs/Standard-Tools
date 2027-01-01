@@ -1948,11 +1948,11 @@ class TestUserVisibleCountsAreReal:
 
         runtimes = _build()
         assert len(runtimes) == 13
-        assert sum(len(r.tool_names) for r in runtimes.values()) == 285
-        assert len(build_catalog()) == 285
-        # 285 minus the 41 modeling and 11 feature_lab tools, which are
+        assert sum(len(r.tool_names) for r in runtimes.values()) == 298
+        assert len(build_catalog()) == 298
+        # 298 minus the 41 modeling and 11 feature_lab tools, which are
         # deliberately outside the analysis facade.
-        assert len(TOOL_CATEGORY) == 233
+        assert len(TOOL_CATEGORY) == 246
 
     def test_every_long_running_name_is_a_real_tool(self):
         """The help text named one that is not."""

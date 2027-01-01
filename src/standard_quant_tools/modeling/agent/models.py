@@ -116,6 +116,14 @@ class FeatureCatalogEntry(BaseModel):
             "a panel row is still allowed to use."
         ),
     )
+    estimate_fields: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Additional columns required from DatasetSpec.estimate_source, "
+            "besides entity, event_time and available_time. An empty list "
+            "means the feature requires no separate estimate history."
+        ),
+    )
 
 
 class ListFeaturesResult(BaseModel):
@@ -2638,12 +2646,16 @@ class JoinPointInTimeInput(BaseModel):
     dataset_id: str = Field(
         ..., description="A dataset_id returned by build_model_dataset."
     )
-    records: List[Dict[str, Any]] = Field(
-        ...,
+    records: Optional[List[Dict[str, Any]]] = Field(
+        None,
         min_length=1,
         max_length=MAX_INLINE_PIT_RECORDS,
-        description="Point-in-time records -- see validate_pit_records, "
-        "which checks the same input without joining anything.",
+        description="Inline point-in-time records, as in validate_pit_records. Supply records or market_refs.",
+    )
+    market_refs: Optional[List[str]] = Field(
+        None,
+        min_length=1,
+        description="One or more equity_liquidity references or option_surface snapshots. Join each kind separately. Daily closes become usable the next day. Surfaces use their precise as_of. Market values expire one day after availability unless max_staleness_days is set.",
     )
     fields: Optional[List[str]] = Field(
         None,
@@ -2659,9 +2671,8 @@ class JoinPointInTimeInput(BaseModel):
     max_staleness_days: Optional[int] = Field(
         None,
         ge=1,
-        description="Refuse to carry a record older than this. Without it, a "
-        "series that stops updating supplies its last value forever and the "
-        "model learns from a number that stopped being a measurement.",
+        description="Maximum age in days since availability. Market references "
+        "default to one day. Inline records have no age limit by default.",
     )
     date_stamps: Literal["next_day", "same_day"] = Field(
         "next_day",
@@ -2672,6 +2683,14 @@ class JoinPointInTimeInput(BaseModel):
             "Timed stamps are joined on their times."
         ),
     )
+
+    @model_validator(mode="after")
+    def _one_source(self):
+        if (self.records is None) == (self.market_refs is None):
+            raise ValueError("Supply exactly one of records or market_refs.")
+        if self.market_refs is not None and not self.entity_scoped:
+            raise ValueError("Market observations always belong to a specific entity.")
+        return self
 
 
 class JoinPointInTimeResult(BaseModel):

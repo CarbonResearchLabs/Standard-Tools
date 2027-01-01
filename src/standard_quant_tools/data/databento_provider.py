@@ -2020,7 +2020,10 @@ class DatabentoProvider(DataProvider):
         interval: str = "1d",
     ) -> pd.DataFrame:
         """
-        OHLCV bars, UNADJUSTED.
+        Unadjusted OHLCV bars for one instrument or continuous future.
+
+        A parent can resolve to many contracts. The OHLCV index holds
+        only a timestamp, so it cannot represent each contract separately.
 
         Databento serves what the venue published, so a split is a real
         -50% bar and a dividend is a real gap. That is the correct raw
@@ -2036,6 +2039,20 @@ class DatabentoProvider(DataProvider):
                 "resampled from daily by the caller rather than requested, "
                 "because Databento has no such schema and inventing one here "
                 "would hide that."
+            )
+        # A cached parent response may already have lost the identities.
+        # Reject it before either cache, even for a window where the bars
+        # happened to have disjoint timestamps.
+        route = self.resolve_symbol(symbol)
+        if route.stype_in == "parent":
+            choice = (
+                "an individual OSI option such as 'AAPL  240119C00190000'"
+                if route.family == "option"
+                else "a dated future such as 'ESZ6' or a continuous future such as 'ES.c.0'"
+            )
+            raise ValidationError(
+                f"get_ohlcv needs one time series. Parent symbol {symbol!r} "
+                f"can mix contracts in the same series. Specify {choice}."
             )
         # The same seams every other provider passes: the session cache
         # (keyed per instance), the retry layer, the Parquet cache keyed by
@@ -2070,7 +2087,7 @@ class DatabentoProvider(DataProvider):
             served = self._sessions_only(served, symbol, interval)
             return disclose_served(served, symbol, interval, _bar_clock(symbol, served))
         result, preferred, complete = self._fetch_ohlcv_uncached(
-            symbol, start_date, end_date, interval, schema, start_str, end_str
+            symbol, start_date, end_date, interval, schema, start_str, end_str, route
         )
         if preferred:
             # An answer from a lesser feed because a better one failed (or
@@ -2121,6 +2138,7 @@ class DatabentoProvider(DataProvider):
         schema: str,
         start_str: str,
         end_str: str,
+        route: SymbolRoute,
     ) -> Tuple[pd.DataFrame, bool, bool]:
         """
         The bars; whether they came from the feed the routing prefers for
@@ -2163,7 +2181,6 @@ class DatabentoProvider(DataProvider):
         the whole window returns: the same rows, dtypes and attrs, the
         dropped-bar disclosures included.
         """
-        route = self.resolve_symbol(symbol)
         start = _to_utc(start_date, end_of_day=False)
         end = _to_utc(end_date, end_of_day=True)
         trade_dates = route.family == "future" and interval == "1d"
@@ -2702,6 +2719,20 @@ class DatabentoProvider(DataProvider):
     @staticmethod
     def _to_ohlcv(frame: pd.DataFrame, symbol: str) -> pd.DataFrame:
         columns = {c.lower(): c for c in frame.columns}
+        # A response to an outright request must also be a single contract.
+        # Continuous futures can legitimately roll between raw symbols.
+        # Instrument IDs alone are not a durable contract key across dates.
+        if "symbol" in columns:
+            route = DatabentoProvider.resolve_symbol(symbol)
+            if (
+                route.family in ("future", "option")
+                and route.stype_in != "continuous"
+                and frame[columns["symbol"]].nunique() > 1
+            ):
+                raise NonRetryableAPIError(
+                    f"Databento returned multiple contracts for {symbol!r}. "
+                    "OHLCV requires a single series."
+                )
         missing = [
             c for c in ("open", "high", "low", "close", "volume") if c not in columns
         ]

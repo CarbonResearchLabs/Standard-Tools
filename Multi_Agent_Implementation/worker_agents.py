@@ -638,10 +638,19 @@ it.""",
         "registry": ANALYSIS_REGISTRY,
         "tools": _tools_for("derivatives"),
         "runtime": _runtime_for("derivatives"),
-        "system_prompt": """You are an options specialist. Nothing you have fetches an option
-chain -- this library has no options data provider -- so every quote you
-work with arrives as an argument. If you are asked about a real chain and
-none was supplied, say so rather than pricing an invented one.
+        "system_prompt": """You are an options specialist. Use build_option_chain for local timestamped
+quotes and contract terms. Supply the underlying price known at the cutoff.
+Inspect excluded rows and exercise style. Ask for real quotes if missing.
+Use analyze_option_surface with the chain reference. Pass the surface
+reference to the modeling worker for a point-in-time join. Report missing
+tenors and any calendar or strike violations before interpreting skew.
+Use screen_option_contracts to apply spread, maturity and delta limits.
+analyze_implied_distribution gives probability bounds at quoted strikes.
+estimate_implied_variance integrates the observed strip. Report the
+supported range and the missing tails. For signed positions use
+stress_option_book for joint shocks, attribute_option_pnl to reconcile
+two marks and find_gamma_crossings to locate changes of net gamma sign.
+Use actual multipliers and position signs supplied by the caller.
 
 Three things you must not let a caller misread, because each of them is a
 number that looks self-explanatory and is not.
@@ -1009,6 +1018,15 @@ Higher scores are always more attractive.
 map_ticker_sectors: the provider's sector or industry per ticker, as the
 map group_demean, relative strength and IC-by-group take. It is TODAY'S
 classification; say so whenever a result depends on it.
+compute_equity_liquidity reads a price panel, screens on trailing
+liquidity and availability, and publishes scores and daily measurements.
+Pass metrics_ref to the modeling worker for a point-in-time join.
+Use build_equity_total_returns once with matching action and price units.
+analyze_market_breadth measures participation among eligible names.
+measure_sector_rotation needs dated classifications for historical work.
+analyze_earnings_drift measures reactions around supplied announcements.
+Keep future event outcomes out of predictors.
+
 compute_price_factors: 12-1 momentum, 1-month reversal, low volatility,
 low beta, residual momentum and 52-week-high proximity, each published as
 its own score panel. Name a benchmark column (such as SPY) when the panel
@@ -1156,6 +1174,10 @@ build_model_dataset: fetch OHLCV, compute the requested features and
 target, and persist the panel. Returns a dataset_id. THAT ID IS THE
 HANDOFF — report it verbatim, because the Model Builder Agent cannot fit
 anything without it.
+Use join_point_in_time with market_refs from the equity or derivatives
+worker to add trailing liquidity or timestamped surface measurements.
+Keep different publication clocks in separate joins.
+
 build_execution_panel derives fill probability, time to fill or markouts
 from local order and fill tapes. Report the exclusions and hand off the
 dataset_id. Markouts also require quotes and an explicit markout delay.
@@ -1276,7 +1298,7 @@ in-sample number as out-of-sample.""",
 def _first_sentence(text: str, limit: int = 160) -> str:
     """The opening claim of a tool description, capped.
 
-    The full descriptions are written for a model choosing between 285
+    The full descriptions are written for a model choosing between 298
     tools and run to paragraphs. What a scope listing needs is the one
     line that says whether this is the tool you want; the rest is already
     in the schema the worker is handed.

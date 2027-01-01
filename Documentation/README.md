@@ -16,7 +16,7 @@ The map: every module's API, the runtimes an agent is served, and every tool wit
 |---|---|
 | [00 · Module reference](00_module_reference.md) | Every public module's API surface in one place |
 | [19 · Runtimes and the Handoff Interconnect](19_runtimes.md) | The thirteen parallel runtimes and why scoping is enforced at dispatch rather than advertised; the typed handoff references that carry bulk values between them; pre-flight tool validation |
-| [20 · Tool index](20_tool_index.md) | **Generated** index of all 285 tools by runtime, with the description the model sees and every argument name |
+| [20 · Tool index](20_tool_index.md) | **Generated** index of all 298 tools by runtime, with the description the model sees and every argument name |
 
 ## <img src="assets/chip-02.svg" height="22" alt=""> Data
 
@@ -47,7 +47,7 @@ Options, the instruments that move one-for-one, and what the market charges to t
 | Guide | What it covers |
 |---|---|
 | [12 · Options Pricing, Greeks & Implied Volatility](12_options.md) | Black-Scholes-Merton option pricing, Greeks, implied volatility (European options only) |
-| [21 · Derivatives](21_derivatives.md) | The derivatives runtime: second-order greeks, multi-leg payoffs, smile and term-structure fitting with arbitrage checks, put-call parity, delta-hedge simulation, revaluation grids |
+| [21 · Derivatives](21_derivatives.md) | The derivatives runtime covers quote snapshots, contract screening, implied distributions and variance, book stress, P&L attribution, gamma crossings, second-order greeks, multi-leg payoffs, smile and term-structure fitting with arbitrage checks, put-call parity, delta-hedge simulation, revaluation grids |
 | [28 · Delta One](28_delta_one.md) | Carry and basis against a quoted future, futures curves and roll economics, beta translated into contracts, and why the holding horizon reverses which instrument is cheapest |
 | [22 · Microstructure](22_microstructure.md) | The microstructure runtime: spreads measured from ticks, and the eight bar-based estimators (Roll, Corwin-Schultz, Amihud, Kyle, order flow, VPIN, volume profile, implementation shortfall) for when there is no tick feed |
 
@@ -79,7 +79,7 @@ Turning a view into positions, capital across return streams, and what holding t
 | [05 · Portfolio Analysis](05_portfolio.md) | Multi-asset metrics, correlation, optimization |
 | [31 · Capital Allocation](31_allocation.md) | The allocation runtime: return streams on one calendar, allocating across sleeves with how much of the split the sample chose, the walk-forward test of an allocation rule, Kelly leverage, volatility-target and CPPI overlays, the capacity curve, Brinson attribution and time- against money-weighted returns |
 | [32 · Finance](32_finance.md) | The finance runtime: financing and borrow on positions, Reg T and FINRA 4210 margin and the margin runway under a stress path, currency exposure after hedges, carry, the FX forward by covered interest parity, and NPV, IRR, duration, cost of capital and DCF |
-| [33 · Equity Selection](33_equity.md) | The equity runtime: price factors, relative strength, sector maps, winsorizing, neutralizing and combining score panels, whether a score predicted forward returns (IC, quantiles, Fama-MacBeth), event studies, and one company's statements, 25 ratios, Piotroski/Altman/Beneish scores and peer comparison, each with what its universe, sector map and restated figures cannot promise |
+| [33 · Equity Selection](33_equity.md) | The equity runtime covers shareholder returns, liquidity filters, market breadth, sector rotation, earnings drift, price factors, relative strength, sector maps, winsorizing, neutralizing and combining score panels, whether a score predicted forward returns (IC, quantiles, Fama-MacBeth), event studies, and one company's statements, 25 ratios, Piotroski/Altman/Beneish scores and peer comparison, each with what its universe, sector map and restated figures cannot promise |
 
 ## <img src="assets/chip-08.svg" height="22" alt=""> Agents and MCP
 
@@ -87,7 +87,7 @@ The LLM surface: the tools, how agents are routed and orchestrated, and the MCP 
 
 | Guide | What it covers |
 |---|---|
-| [07 · Agent Tools](07_agent_tools.md) | Core 14 LLM tools, the full 233-tool analysis registry, Pydantic models, end-to-end agent loop |
+| [07 · Agent Tools](07_agent_tools.md) | Core 14 LLM tools, the full 246-tool analysis registry, Pydantic models, end-to-end agent loop |
 | [09 · Advanced Agent Tools](09_advanced_agent_tools.md) | 35 advanced/supplementary/custom-signal/analytics/options/diagnostic tools: regime-adaptive (full-sample and leakage-free walk-forward), pair scanner, walk-forward, risk attribution, portfolio optimization, constrained optimization with shadow prices, factor and tail risk decomposition, position sizer, fundamentals, optimization, advanced indicators, rolling beta, extended risk, backtest diagnostics, true portfolio simulation, pair trade backtest, robustness diagnostics, capacity report, data quality report, compact backtest result, volatility estimators, correlation analysis, Monte Carlo simulation, stress test, liquidity metrics, GARCH volatility forecast, Kalman hedge ratio, EVT tail risk, option pricing/Greeks, implied volatility |
 | [13 · Agent Orchestration](13_agent_orchestration.md) | Tool-category taxonomy, the lightweight router, and the multi-agent orchestrator-workers architecture |
 | [18 · MCP server](18_mcp.md) | The MCP server: install, runtime and category scoping, the context budget, resources, prompts, and the audit trail over the protocol |

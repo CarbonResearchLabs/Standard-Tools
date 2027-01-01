@@ -5,14 +5,14 @@ Claude drives the MODELING runtime end to end: catalog the features, build a
 panel, judge those features before fitting anything, fit and walk-forward
 validate a model, then evaluate its out-of-sample predictions as a portfolio.
 
-This is the one example script that does not use the 233-tool analysis
+This is the one example script that does not use the 246-tool analysis
 surface. `standard_quant_tools.modeling.agent` is a separate 41-tool registry
 that the library never merges into the other one (Documentation/15_modeling.md
 explains why), so this script passes registry="modeling" to run_agent() and
 gets those tools and their own dispatch function together.
 
 There is no route_request() call here either, and that is not an oversight:
-the router exists to narrow 233 similarly-shaped tools down to the relevant
+the router exists to narrow 246 similarly-shaped tools down to the relevant
 category. The modeling tools are one ordered pipeline rather than a taxonomy
 of look-alikes, so there is nothing to narrow, and routing would be overhead
 with no selection ambiguity to remove.

@@ -156,6 +156,32 @@ def test_surprise_keeps_period_and_entity_separate_and_expires():
     assert fn(_filings(), context, max_estimate_age_days=2).value.isna().all()
 
 
+@pytest.mark.parametrize("policy", ["next_day", "same_day"])
+def test_revisions_follow_the_surprise_cutoff_for_a_dated_filing(policy):
+    estimates = _estimates()
+    # Give the April 7 estimate a predecessor for the same fiscal period.
+    estimates.loc[3, "period_end"] = pd.Timestamp("2022-03-31")
+    estimates.loc[3, "consensus_eps"] = 1.75
+    context = FeatureContext(estimate_records=estimates, pit_date_stamps=policy)
+    result = get_feature("fundamental.eps_estimate_revision").fn(_filings(), context)
+    # April 8 at 09:00 is on the filing date, with no known ordering.
+    assert result.iloc[-1].value == pytest.approx(0.25)
+    expected = "2022-04-08" if policy == "next_day" else "2022-04-07"
+    assert result.iloc[-1].available_time == pd.Timestamp(expected)
+    surprise = get_feature("fundamental.eps_surprise").fn(_filings(), context)
+    assert surprise.iloc[-1].value == pytest.approx(0.5)
+
+
+def test_timed_disclosure_excludes_simultaneous_revision_but_keeps_prior_one():
+    estimates = _estimates().iloc[:3].copy()
+    estimates.loc[1, "available_time"] = pd.Timestamp("2022-01-11 11:59:59")
+    context = FeatureContext(estimate_records=estimates)
+    fn = get_feature("fundamental.eps_estimate_revision").fn
+    revisions = fn(_filings(), context)
+    assert len(revisions) == 2
+    assert revisions.iloc[-1].value == pytest.approx(0.1)
+
+
 def test_unavailable_estimates_fail_before_bars(tmp_path, provider):
     spec = _spec(tmp_path, _filings())
     with pytest.raises(ValidationError, match="estimate_source"):

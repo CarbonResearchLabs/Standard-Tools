@@ -54,10 +54,10 @@ shipped, generalized to the rest of the surface.
 | `portfolio` | 23 | `portfolio_risk` | Turn a view into a position and price what it costs. |
 | `allocation` | 11 | `allocation` | How much capital each strategy, sleeve or model deserves, read from its return stream rather than from tickers. Takes streams or registered models and can net sleeve targets into a single account. |
 | `finance` | 9 | `finance` | What holding a set of positions costs — financing, margin, currency exposure, carry, the FX forward that hedges it — and what a stream of cash is worth. Every rate, FX rate and day count is the caller's; nothing is fetched. |
-| `equity` | 15 | `stock_selection`, `fundamentals` | Which stocks, and why: price factors, relative strength, sector maps, cleaning and combining score panels, whether a score predicted forward returns, and event studies; and per company, its statements, ratios, accounting scores, peers, corporate actions and earnings dates, all today's restated figures. Does not build portfolios or run backtests. |
+| `equity` | 20 | `stock_selection`, `fundamentals` | Shareholder returns, liquidity screens, participation, rotation, earnings reactions, price factors, sector maps, scoring, evaluation and company fundamentals. |
 | `modeling` | 41 | (one ordered pipeline) | Build, validate and score a model, and join point-in-time records onto its panel. Lives in `modeling/agent`. |
 | `microstructure` | 17 | `microstructure` | What the market will charge you to trade — measured from ticks, or estimated from bars. |
-| `derivatives` | 13 | `derivatives` | What an option is worth and what holding it does to you. Takes quotes as arguments; there is no options provider. |
+| `derivatives` | 21 | `derivatives` | Local option chains, screening, volatility surfaces, implied distributions and variance, pricing, hedging, scenario risk, P&L attribution and gamma crossings. |
 | `delta_one` | 18 | `delta_one` | Which instrument is the cheapest way to own or hedge an exposure: carry, basis, curves, rolls, hedge sizing and instrument comparison. Takes quotes as arguments; there is no futures provider. |
 | `feature_lab` | 11 | (one exploratory surface) | Interrogate the features of a built dataset, before and independently of fitting. Lives in `modeling/agent`. |
 
@@ -86,11 +86,9 @@ and `price_fx_forward_hedge` in `finance` rather than `delta_one`, because
 in either of those it would have made `auto` thin one more tool that is
 described in full today.
 
-`equity`, the newest, sits apart from `research` and `portfolio` for the
-same reason from the other side: it takes a universe's returns or score
-panels and publishes score panels, so what it produces goes straight into
-`construct_weights_from_scores` or a signal backtest without either of
-those runtimes holding a stock-selection tool.
+`equity` takes daily prices, returns and scores. It publishes panel
+references for factor research, portfolio construction and backtesting.
+The liquidity measurements can also feed the modeling runtime directly.
 
 `feature_lab` and `modeling` both live under `modeling/agent`, which is
 where the analysis they call lives. The runtime boundary and the package
@@ -187,7 +185,7 @@ a changelog nobody reads, embedded in an error message everybody does.
 same partition, over the protocol. This is not only a context-budget
 decision, though the budget forced it: at roughly 3,000 bytes per tool over
 the wire at full detail, the 180,000-byte session ceiling the server used to
-enforce buys about 59 tools and the library has 285, so the whole surface
+enforce buys about 59 tools and the library has 298, so the whole surface
 stopped fitting in one session well before it stopped growing.
 
 What it buys beyond the bytes is that the boundary now holds in three
@@ -255,6 +253,9 @@ trade log.
 | `trade_log` | One row per completed trade |
 | `signal_panel` | `{ticker: {date: -1/0/+1}}` — what `run_signal_panel_backtest` consumes |
 | `weight_panel` | `{ticker: {date: weight}}` — what `run_portfolio_simulation` consumes |
+| `equity_liquidity` | Daily per-name trading activity, eligibility and coverage for point-in-time joins |
+| `option_chain` | One underlying at one cutoff, with quote quality, contract terms and fitted vols |
+| `option_surface` | Timestamped term and skew measurements for modeling |
 | `score_panel` | `{ticker: {date: score}}` — unrestricted alpha scores |
 | `returns_panel` | Wide frame of per-asset returns |
 | `analytic_series` | One per-bar analytic series: a state curve, a rolling statistic, a label sequence |
@@ -373,7 +374,7 @@ Two `meta` tools exist because of the same concern the runtimes address.
 
 `describe_tool` reports one tool's arguments, result fields, owning runtime,
 and whether calling it fetches or writes. The alternative was loading all
-285 schemas — which is exactly what the MCP category budget exists to avoid,
+298 schemas — which is exactly what the MCP category budget exists to avoid,
 so a narrowly-scoped agent could not learn about a tool it had heard of
 without paying for every tool it had not. It answers for any runtime,
 because describing a tool is not calling it.

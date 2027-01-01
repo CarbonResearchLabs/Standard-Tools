@@ -155,3 +155,19 @@ class TestTheStrategyResultSaysHowItWasValued:
         )
         assert result["payoff_basis"] == "expiry"
         assert result["evaluated_at_years"] == pytest.approx(0.25)
+
+    def test_long_put_is_bounded_on_an_explicit_grid_including_zero(self):
+        result = _dispatch(
+            "analyze_option_strategy",
+            {
+                "spot": 100.0,
+                "spot_range": [0, 100, 200],
+                "legs": [
+                    dict(self.LEG, option_type="put", quantity=1, time_to_expiry=0.5)
+                ],
+            },
+        )
+        assert not result["max_profit_unbounded"]
+        assert not result["max_loss_unbounded"]
+        assert [p["spot"] for p in result["payoff_curve"]] == [0, 100, 200]
+        assert result["max_profit"] == pytest.approx(100 - result["net_premium"])

@@ -216,6 +216,37 @@ def _option_lines(
     return lines
 
 
+def _leg_groups(
+    lines: Sequence[Mapping[str, Any]], units: Mapping[str, float]
+) -> Dict[str, List[int]]:
+    """Index each underlying once in input order, including stock-only hedges."""
+    groups: Dict[str, List[int]] = {}
+    for index, line in enumerate(lines):
+        groups.setdefault(line["underlying"], []).append(index)
+    for name in units:
+        groups.setdefault(name, [])
+    return groups
+
+
+def _leg_arrays(
+    lines: Sequence[Mapping[str, Any]],
+    spots: Mapping[str, float],
+    rates: Mapping[str, float],
+    yields: Mapping[str, float],
+) -> tuple[np.ndarray, ...]:
+    """Aligned batch-pricer arguments in kernel order, then signed exposure units."""
+    return (
+        np.array([spots[x["underlying"]] for x in lines], dtype=float),
+        np.array([x["strike"] for x in lines], dtype=float),
+        np.array([x["time_to_expiry"] for x in lines], dtype=float),
+        np.array([x["volatility"] for x in lines], dtype=float),
+        np.array([rates.get(x["underlying"], 0.0) for x in lines], dtype=float),
+        np.array([yields.get(x["underlying"], 0.0) for x in lines], dtype=float),
+        np.array([x["option_type"] == "call" for x in lines], dtype=bool),
+        np.array([x["quantity"] * x["multiplier"] for x in lines], dtype=float),
+    )
+
+
 def _shocks(spot_shocks: Optional[Sequence[float]]) -> List[float]:
     if spot_shocks is None:
         return list(DEFAULT_SPOT_SHOCKS)
@@ -330,11 +361,8 @@ def aggregate_option_book(
             f"{_WHO}: there is no position: options and underlying_units are "
             "both empty."
         )
-    held: List[str] = []
-    for u in [line["underlying"] for line in lines] + list(units):
-        if u not in held:
-            held.append(u)
-    optioned = {line["underlying"] for line in lines}
+    held = _leg_groups(lines, units)
+    optioned = {name for name, idx in held.items() if idx}
     rate_map = _map(rates, "rates")
     yield_map = _map(dividend_yields, "dividend_yields")
     beta_map = _map(betas, "betas") if betas is not None else None
@@ -370,14 +398,7 @@ def aggregate_option_book(
         )
 
     n_lines = len(lines)
-    S = np.array([spot_map[x["underlying"]] for x in lines], dtype=float)
-    K = np.array([x["strike"] for x in lines], dtype=float)
-    T = np.array([x["time_to_expiry"] for x in lines], dtype=float)
-    V = np.array([x["volatility"] for x in lines], dtype=float)
-    R = np.array([rate_map.get(x["underlying"], 0.0) for x in lines], dtype=float)
-    Q = np.array([yield_map.get(x["underlying"], 0.0) for x in lines], dtype=float)
-    C = np.array([x["option_type"] == "call" for x in lines], dtype=bool)
-    size = np.array([x["quantity"] * x["multiplier"] for x in lines], dtype=float)
+    S, K, T, V, R, Q, C, size = _leg_arrays(lines, spot_map, rate_map, yield_map)
 
     line_rows: List[Dict[str, Any]] = []
     full_by_line = approx_by_line = np.zeros((0, len(shocks)))
@@ -452,9 +473,8 @@ def aggregate_option_book(
         return rows
 
     by_underlying: List[Dict[str, Any]] = []
-    for u in held:
-        rows = [r for r in line_rows if r["underlying"] == u]
-        idx = [i for i, x in enumerate(lines) if x["underlying"] == u]
+    for u, idx in held.items():
+        rows = [line_rows[i] for i in idx]
         spot = spot_map[u]
         held_units = units.get(u, 0.0)
         stock_pnl = held_units * (spot * (1.0 + shock_array) - spot)

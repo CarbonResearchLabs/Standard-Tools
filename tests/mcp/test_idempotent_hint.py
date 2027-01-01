@@ -48,6 +48,13 @@ from tests.modeling.conftest import make_ohlcv, make_provider_mock
 PUBLISH_AT_RUN_ID = frozenset(
     {
         "analyze_basis_history",
+        "analyze_option_surface",
+        "build_option_chain",
+        "compute_equity_liquidity",
+        "build_equity_total_returns",
+        "analyze_market_breadth",
+        "measure_sector_rotation",
+        "analyze_earnings_drift",
         "attach_model_outcomes",
         "backtest_model_signal",
         "build_continuous_futures_series",
@@ -116,11 +123,11 @@ def _dispatch_tables():
 
 
 class TestTheHintFollowsWhatACallWrites:
-    def test_the_33_publishers_are_no_longer_advertised_idempotent(self, catalog):
+    def test_publishers_are_not_advertised_idempotent(self, catalog):
         """The pinned list: every one of them was `true` before, but for
         estimate_covariance, which took no run_id until it learned to publish
         its matrix as a `covariance` reference."""
-        assert len(PUBLISH_AT_RUN_ID) == 33
+        assert len(PUBLISH_AT_RUN_ID) == 40
         wrong = sorted(n for n in PUBLISH_AT_RUN_ID if catalog[n].idempotent)
         assert not wrong, f"advertised idempotent but refuse a repeat: {wrong}"
 

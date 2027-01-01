@@ -191,11 +191,18 @@ def test_sanitized_floats_are_copies_not_the_input():
     assert sanitize_for_json(row) is not row
 
 
-def test_a_huge_integer_is_still_refused_as_before():
+def test_large_json_integers_round_trip_without_float_conversion():
+    import json
+
+    # The old numeric walk overflowed on integers beyond the float range.
+    # Preserve exact integers in the audit output, as in the public dispatcher.
+    integer = 10**400
     with pytest.raises(OverflowError):
-        _sanitize_reference(10**400)
-    with pytest.raises(OverflowError):
-        sanitize_for_json(10**400)
+        _sanitize_reference(integer)
+    payload = {"values": [integer, -integer]}
+    assert (
+        json.loads(json.dumps(sanitize_for_json(payload), allow_nan=False)) == payload
+    )
 
 
 @pytest.mark.parametrize("name", sorted(_payloads()))

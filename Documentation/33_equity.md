@@ -7,24 +7,16 @@
 
 # <img src="assets/chip-33.svg" height="28" alt=""> Equity Selection
 
-Fifteen tools for the questions a stock picker asks. Across a universe:
-which names score well on a price factor, how they rank on relative
-strength, how a score should be cleaned before it is trusted, how several
-scores combine and why a name ranks where it does, whether a score
-predicted anything, and what the market did around a known date. Of one
-company: what its statements say, what its ratios and accounting scores
-are, how it compares with its peers, and when its dividends, splits and
-earnings fall.
+Twenty tools connect daily bars and corporate actions to returns, stock
+selection, market participation, sector leadership and event studies.
+The seven company fundamentals tools describe current provider data.
+Historical research requires a dated universe and the information available
+at each decision.
 
-The runtime takes a **returns panel** or **score panels** and publishes
-**score panels**; the seven fundamentals tools take a ticker and fetch
-today's statements (section 7). That is what separates it from `research`, which
-describes one asset or a universe's statistical structure, and from
-`portfolio`, which turns scores into weights. A score panel is
-`{ticker: {date: score}}` with higher always more attractive, so whatever
-this runtime produces goes straight into `construct_weights_from_scores`,
-`optimize_portfolio`, `convert_reference` and a signal backtest, and every
-evaluation tool here reads what every other one writes.
+The equity runtime accepts price, return and score panels. A score panel
+maps ticker to date to value. In sector rotation, each column represents
+a sector. Check the units and the universe before passing scores to
+`construct_weights_from_scores`, `optimize_portfolio` or a signal backtest.
 
 ---
 
@@ -32,6 +24,11 @@ evaluation tool here reads what every other one writes.
 
 | Tool | What it answers |
 |---|---|
+| `build_equity_total_returns` | How a shareholder fared after ex-date cash and changes in share count |
+| `compute_equity_liquidity` | Which stocks met the activity, price and coverage constraints on each date |
+| `analyze_market_breadth` | How many eligible stocks participated in a move or made new highs and lows |
+| `measure_sector_rotation` | Which sectors led the benchmark and when leadership changed |
+| `analyze_earnings_drift` | How earnings reactions and subsequent abnormal returns differ across surprise groups |
 | `map_ticker_sectors` | Which sector or industry the data provider puts each ticker in, as the ticker -> group map the group-aware tools here take, with the size of each group and the names it could not classify |
 | `compute_price_factors` | Each name's 12-1 momentum, one-month reversal, low volatility, low beta, residual momentum and 52-week-high proximity on every date, each published as its own score panel, with the leaders and laggards on the last date |
 | `rank_relative_strength` | How each name's return over several windows compares with a benchmark and with its sector's median, ranked across the universe on the last date, and optionally the per-date relative-strength score panel |
@@ -74,6 +71,88 @@ Each arrow is a reference, so nothing bulk crosses the conversation, and
 each stop is a place to look before going on.
 
 ---
+
+### From daily bars to a research universe
+
+Use daily bars with comparable currencies and consistent price and volume
+units. Split-adjusted closes avoid treating splits as price moves in
+breadth and return-based liquidity statistics. Verify the price basis of
+each source. A daily session label cannot reconstruct a regular-hours
+close from a bar that includes other hours.
+
+```python
+from standard_quant_tools.agent.runtimes import resolve
+
+
+def study_universe(prices, actions, history, run_id):
+    call = resolve("equity").dispatch
+    bars = {"price_panel_ref": prices, "run_id": run_id}
+    ret = call("build_equity_total_returns", {
+        **bars, "name": "holder", "calendar": "XNYS", "actions": actions,
+        "price_basis": "split_adjusted", "dividend_basis": "split_adjusted",
+    })
+    screen = call("compute_equity_liquidity", {
+        **bars, "name": "activity", "calendar": "XNYS",
+        "window": 20, "min_coverage": 0.90, "min_adv": 5_000_000.0,
+    })
+    mask = screen["eligibility_ref"]
+    breadth = call("analyze_market_breadth", {
+        **bars, "name": "breadth", "eligibility_ref": mask,
+    })
+    rotation = call("measure_sector_rotation", {
+        "returns_ref": ret["returns_ref"], "run_id": run_id,
+        "sector_history": history, "eligibility_ref": mask,
+        "window": 20, "min_members": 2, "name": "sectors",
+    })
+    return ret, screen, breadth, rotation
+```
+
+**Cash and share counts.** Supply one `get_corporate_actions`-shaped
+schedule per symbol, including empty schedules for names without events.
+A split ratio is new shares per old share. On raw closes the daily gross
+return equals `ratio × (close + cash) / previous_close`. Use
+`dividend_basis="ex_date"` for cash per share after any same-day split.
+With split-adjusted closes the ratio is already reflected and cash must
+use the same split adjustment horizon. Yahoo's per-share history reflects
+later splits, even beyond a requested end date. For example, an original
+$2 distribution followed by a two-for-one split can appear as $1. Applying
+$1 directly to the original $100 close understates that day's return by
+one percentage point. Dividend-adjusted prices would double count cash
+and are refused. Missing adjacent closes leave missing returns.
+
+**Eligibility.** `metrics_ref` holds average daily traded value, absolute
+return per million traded (Amihud), zero-return and zero-volume fractions,
+coverage, observation counts and exclusion reasons. `scores_ref` ranks
+qualified names by traded value when any qualify. `eligibility_ref` is the
+binary mask. The calculation includes the completed session. Use
+[point-in-time joins](15_modeling.md#using-market-measurements) for
+predictors. Liquidity measured at today's close cannot justify trading
+at the start of today.
+
+The Amihud calculation is shared with modeling, backtesting and
+microstructure. A no-volume session has no impact measurement. A missing
+close breaks adjacent returns. The equity screen reports the number of
+usable observations within each session window. The microstructure
+summary rolls over valid observations, while the backtest requires a
+complete window. Compare the denominators before comparing levels.
+
+**Participation and rotation.** Breadth uses the current close and its
+eligible names. Read the denominators alongside advances, declines,
+trend participation, breakout counts and the smoothed breadth signal.
+Rotation applies eligibility to the next return. Dated membership needs
+`entity`, `sector`, `effective_date` and `available_date`. A classification
+must be effective at the open and available by the previous calendar day. A null sector
+removes the name. A fixed `groups` map applies to the entire sample.
+The default benchmark is the equal-weighted mapped and eligible universe.
+Sector scores give compounded return less compounded benchmark return.
+
+**Earnings.** Pass `returns_ref` and events with `ticker`, `date`, signed
+`surprise` and `timing` to `analyze_earnings_drift`. A before-open release
+can affect that day's close. After-close and unknown times move to the
+first later session. The event study separates the reaction from later
+cumulative abnormal returns for positive, inline and negative surprises.
+Use point-in-time estimates to construct surprises. The post-event outcomes
+are evaluation data and would leak future information as predictors.
 
 ## 3. Price factors
 

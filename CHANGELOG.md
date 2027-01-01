@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-31 — Equity research and option books
+
+- Connected shareholder returns, liquidity screens, breadth, sector rotation
+  and earnings drift to shared equity panels. Dated classifications respect
+  publication times. Cash distributions require a matching share basis.
+- Added local option chain snapshots, contract screening, constant-maturity
+  surfaces, probability bounds, strip variance, joint book stress, P&L
+  attribution and gamma crossings. Shared batch valuation and position
+  grouping across the book tools.
+- Shared the per-bar Amihud calculation across four paths. A missing close
+  or zero-volume row no longer shifts its price move into a later day in
+  the microstructure summary.
+- Added C++ liquidity and surface kernels with Python fallbacks. The modeling
+  runtime accepts the published measurements and preserves target roles
+  across repeated joins.
+- Corrected mixed-contract price histories, payoff bounds, event timing and
+  estimate revision cutoffs. Updated the generated index to 298 tools across
+  13 runtimes.
+
 ## 2026-12-31 — Tool coverage, panel scoring and shared calculations
 
 - Restored modeling and feature-lab listings in combined runtimes. The

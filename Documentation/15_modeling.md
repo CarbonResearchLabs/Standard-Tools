@@ -7,8 +7,8 @@
 
 # <img src="assets/chip-15.svg" height="28" alt=""> Modeling Runtime (`standard_quant_tools.modeling`)
 
-A second, independent runtime alongside the 233-tool
-`standard_quant_tools.agent` analysis/backtest surface — not tool #233.
+A second, independent runtime alongside the 246-tool
+`standard_quant_tools.agent` analysis/backtest surface — not tool #246.
 This document explains why that split exists, what is built, and what is
 deliberately deferred.
 
@@ -19,13 +19,13 @@ deliberately deferred.
 `agent/tools.py`'s `TOOL_CATEGORY` router and `Multi_Agent_Implementation/`'s
 worker split (see
 [Documentation/13_agent_orchestration.md](13_agent_orchestration.md))
-exist specifically because handing an LLM 233 similarly-shaped tools on
+exist specifically because handing an LLM 246 similarly-shaped tools on
 every call causes selection ambiguity. Fitting/validating/registering a
 statistical model doesn't fit that surface's shape at all — it isn't a
 point-in-time snapshot (`analyze_stock_risk`) or a single backtest run
 (`run_sma_backtest`); it's a small, ordered pipeline (build data → fit →
 validate → register → score) that needs its own vocabulary. Adding it as
-tool #233 would make the ambiguity problem worse, not better.
+tool #246 would make the ambiguity problem worse, not better.
 
 So `standard_quant_tools.modeling` is a **second registry**:
 `modeling.agent.get_modeling_tools()` / `modeling.agent.modeling_dispatch()`,
@@ -41,7 +41,7 @@ core stays one thing; only the agent-facing vocabulary is separate.
            ┌──────────────┴──────────────┐
            │                              │
      agent.get_agent_tools()      modeling.agent.get_modeling_tools()
-    (233 tools, 11 runtimes)     (41 tools, one pipeline)
+    (246 tools, 11 runtimes)     (41 tools, one pipeline)
            │                              │
            └──────────────┬───────────────┘
                           │
@@ -305,7 +305,7 @@ because the order is the point.
 | `analyze_features` | `dataset_id` → per-feature coverage, turnover, IC/ICIR, decile spread and monotonicity, redundancy clusters, and a lead-lag causality screen. The overview, as one nested report |
 | `explain_dataset_row_loss` | `dataset_id` → which column cost which rows, with `n_sole_missing` beside `n_missing`. The second is the actionable one: a 252-day feature behind a 500-day one has `n_missing` in the hundreds of thousands and `n_sole_missing` of zero, so removing it gives back nothing. `per_entity_rows_dropped` answers the other half — a warning fires when one name carries most of the loss, which is a universe problem rather than a feature one |
 | `validate_pit_records` | point-in-time records → whether they are joinable, checked before anything is joined |
-| `join_point_in_time` | `dataset_id` + records → each panel row gets the most recent record **available by then**, never the one describing that date |
+| `join_point_in_time` | `dataset_id` + records or `market_refs` → each panel row gets the most recent record **available by then**, never the one describing that date |
 | `validate_model_spec` | `ModelSpec` → that the estimator exists for the task, that its parameters are accepted, how many fits the spec implies once a search grid multiplies through every fold, and whether that is under the spec's `budget.max_fits`; with a `dataset_id`, a universe whose keys resolve to one provider symbol is refused here, before any fetch, and a calendar the build adopted from the universe's venue is named in `warnings` |
 | `plan_model_experiment` | `dataset_id` + `ModelSpec` → the split before the fit: every fold's train and test spans, the rows the purge removes, the inner folds the window supports (zero when it is too short, and that fold is then priced at one fit), the fits per estimator that quantiles and conformal blocks multiply, the fold hashes `run_model_experiment` will reproduce, and the candidate grid on request. Over budget is reported with `within_budget=False`, not refused; the run still refuses |
 | `estimate_feature_warmup` | a list of `FeatureSpec` (+ interval, calendar), or a `dataset_id` / `model_id` whose recorded spec is priced — every column, or the ones named by column name, at the interval and calendar it was built with (a contradicting `interval` or `calendar` is refused naming both; an external panel is refused by name) → how many bars the panel burns before its first complete row: each feature's lookback RESOLVED from its requested parameters rather than the catalog's default (`market.momentum` at a 900-bar lookback is 900 bars, not 20) plus the deepest lag, with the binding feature named and a calendar-day estimate. Beside it, `converged` per feature and `bars_required_converged` / `calendar_days_converged` in total: the history after which a recursive feature (RSI, ATR, ADX, MACD, Parabolic SAR) no longer depends on where it started — 139 bars for RSI(14), whose first output is at 14. That second number is the one `score_model(lookback_days=)` needs |
@@ -397,7 +397,7 @@ own worker for the same reason.
 
 `Implementation/{Anthropic,OpenAI,Gemini}/Agent_Model_Builder.py` runs the
 whole pipeline as a single agent, on all three providers. It is the one
-example script that does not use the 233-tool surface: it passes
+example script that does not use the 246-tool surface: it passes
 `registry="modeling"` to `run_agent()`, which loads all thirty-eight
 schemas and `modeling_dispatch` together.
 
@@ -3984,6 +3984,43 @@ Four details that are load-bearing:
 release reaching every entity, from its release time rather than from the
 month it describes.
 
+### Using market measurements
+
+Use `join_point_in_time` with either inline `records` or `market_refs`.
+A single call accepts one kind of market reference across one or more
+dates. The observations are always entity-specific. A chain has several
+contracts per underlying, so first reduce it to a feature row with
+[`analyze_option_surface`](21_derivatives.md#option-chains-and-surfaces).
+
+```python
+from standard_quant_tools.modeling.agent import modeling_dispatch
+
+
+def add_markets(dataset_id, screen, surfaces):
+    liquid = modeling_dispatch("join_point_in_time", {
+        "dataset_id": dataset_id, "market_refs": [screen["metrics_ref"]],
+        "fields": ["adv", "amihud", "coverage"], "prefix": "liq.",
+    })
+    return modeling_dispatch("join_point_in_time", {
+        "dataset_id": liquid["joined_dataset_id"],
+        "market_refs": [row["surface_ref"] for row in surfaces],
+        "fields": ["atm_iv_30d", "skew_30d"], "prefix": "opt.",
+    })
+```
+
+The [equity screen](33_equity.md#from-daily-bars-to-a-research-universe)
+is available from the following calendar day. Each surface uses its precise
+`as_of` time, including an observation at midnight UTC. Market observations
+expire when older than one calendar day since availability unless you set
+`max_staleness_days`. Check coverage after weekends and holidays. Inline
+records retain their original default of no staleness limit.
+
+Choose common fields across different tenor grids and use the same wing
+distance for wing-dependent measures. Repeated entity and availability
+pairs are rejected. Pass each `joined_dataset_id` to the next join or
+experiment. Targets, label end times and survival event flags retain
+their roles on subsequent joins.
+
 ### A point-in-time fundamentals source
 
 The join primitive shipped before any source could feed it. The source is
@@ -5051,7 +5088,7 @@ three-block calibration make one "fit" of the spec cost seven.
 `run_model_experiment` answers "how did this model do out-of-sample."
 It doesn't answer "does this work as a trading strategy" — that requires
 an actual backtest, and this codebase already has one
-(`run_signal_panel_backtest`, in the *other* 233-tool surface).
+(`run_signal_panel_backtest`, in the *other* 246-tool surface).
 `modeling.bridge.oos_predictions_to_signal_panel` connects the two, and
 `backtest_model_signal` is the tool over it: given a `model_id` and
 nothing else about the task, it publishes a `signal_panel` reference that
@@ -5616,13 +5653,13 @@ own `ValidationError`).
 
 Every modeling tool call routed through
 `modeling.agent.modeling_dispatch` writes a `DecisionRecord`, using the
-same `audit._run_and_record` the 233-tool surface uses — no parallel audit
+same `audit._run_and_record` the 246-tool surface uses — no parallel audit
 implementation.
 
 `audit.verify_replay` covers **both** surfaces: it resolves a record's tool
 against the agent registry and then the modeling registry. (Each is looked
 up lazily, since both tool packages import the audit package, and the
-modeling runtime is deliberately independent of the 233-tool surface rather
+modeling runtime is deliberately independent of the 246-tool surface rather
 than importable from it.)
 
 Replay comparison for modeling is **semantic**, not literal. Modeling mints

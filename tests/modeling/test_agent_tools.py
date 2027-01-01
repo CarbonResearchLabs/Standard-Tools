@@ -55,6 +55,20 @@ class TestListFeatures:
         result = list_features(ListFeaturesInput(category=None))
         assert len(result.features) >= 21
 
+    def test_feature_catalog_reports_separate_estimate_requirements(self):
+        from standard_quant_tools.modeling.features import get_feature
+
+        result = list_features(ListFeaturesInput())
+        records = {entry.id: entry for entry in result.features}
+        for feature_id, entry in records.items():
+            assert entry.estimate_fields == get_feature(feature_id).estimate_fields
+        for name in ("eps_surprise", "eps_estimate_revision"):
+            assert records[f"fundamental.{name}"].estimate_fields == [
+                "period_end",
+                "consensus_eps",
+            ]
+        assert records["fundamental.eps_revision"].estimate_fields == []
+
     def test_filters_by_category(self):
         result = list_features(ListFeaturesInput(category="risk"))
         assert {f.id for f in result.features} == {

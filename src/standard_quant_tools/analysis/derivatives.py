@@ -403,12 +403,11 @@ def analyze_strategy(
     works for an arbitrary combination of legs, which is the point of
     accepting a leg list rather than a strategy name.
 
-    THE LIMIT WORTH KNOWING: max profit and max loss are reported over the
-    SCANNED RANGE, not over all possible spots. A short call has unbounded
-    loss and the scan cannot say so by finding it, so the result flags when
-    the extreme sits at the edge of the range -- that is what "unbounded"
-    looks like from inside a numerical scan, and it is reported rather than
-    silently returned as a finite number.
+    Extrema describe the scan. The unbounded flags describe the position
+    as spot grows without limit, independent of the chosen grid. Stock and
+    expiring calls contribute their signed sizes to the limiting slope.
+    Calls with time remaining contribute their dividend-discounted sizes.
+    Puts have zero limiting slope. A spot of zero is a hard floor.
     """
     if not legs:
         raise ValidationError("analyze_strategy: no legs given")
@@ -422,7 +421,14 @@ def analyze_strategy(
                 f"leg {i}: option_type must be 'call', 'put' or 'stock', "
                 f"got {leg.get('option_type')!r}"
             )
-        quantity = float(leg.get("quantity", 1.0))
+        try:
+            quantity = float(leg.get("quantity", 1.0))
+        except (TypeError, ValueError, OverflowError):
+            raise ValidationError(
+                f"leg {i}: quantity must be a finite number"
+            ) from None
+        if not math.isfinite(quantity):
+            raise ValidationError(f"leg {i}: quantity must be finite")
         if quantity == 0:
             raise ValidationError(f"leg {i}: quantity of zero is not a position")
         entry = {"option_type": kind, "quantity": quantity}
@@ -440,20 +446,22 @@ def analyze_strategy(
 
     strikes = [leg["strike"] for leg in parsed if leg["option_type"] != "stock"]
     if spot_range is None:
-        # From ZERO to twice the highest strike. The scan started at half
-        # the lowest strike, so a long put's worst case (spot at zero) was
-        # outside it: max_loss came back at half the true worst case and
-        # a bounded loss was labelled unbounded because it sat at the
-        # scan's edge. Zero is a hard floor for a price, so only the
-        # RIGHT edge can be unbounded.
-        anchor = max([spot] + strikes) if strikes else spot
+        anchor = max([spot] + strikes)
+        if not math.isfinite(anchor * 2.0):
+            raise ValidationError("spot or strike too large for the automatic grid")
         scan = np.linspace(0.0, anchor * 2.0, 801)
     else:
-        scan = np.asarray(sorted(float(x) for x in spot_range), dtype=float)
+        try:
+            if isinstance(spot_range, (str, bytes)):
+                raise TypeError
+            scan = np.asarray(list(spot_range), dtype=float)
+        except (TypeError, ValueError, OverflowError):
+            raise ValidationError("spot_range must be a sequence of prices") from None
+        if scan.ndim != 1 or not np.isfinite(scan).all() or np.any(scan < 0):
+            raise ValidationError("spot_range needs finite, nonnegative prices")
+        scan = np.unique(scan)
         if scan.size < 3:
-            raise ValidationError(
-                "spot_range needs at least 3 points to find a breakeven"
-            )
+            raise ValidationError("spot_range needs at least 3 distinct prices")
     # THE STRIKES ARE GRID POINTS. An expiry payoff is piecewise linear with
     # its kinks at the strikes, so its extrema sit at a strike or an edge;
     # a grid that stepped over a strike missed the kink by up to one step,
@@ -463,7 +471,7 @@ def analyze_strategy(
     # still sampled from the scan points alone, so its length and positions
     # do not move.
     inside = [k for k in strikes if scan[0] <= k <= scan[-1]]
-    grid = np.union1d(scan, inside) if inside else np.unique(scan)
+    grid = np.union1d(scan, inside) if inside else scan
 
     # First-expiry valuation when the option legs do not expire together.
     # Expiries within a relative 1e-9 of the earliest are the same expiry.
@@ -477,10 +485,12 @@ def analyze_strategy(
     # curve sits below the intrinsic curve by exactly this.
     net_premium = 0.0
     totals = {"delta": 0.0, "gamma": 0.0, "vega": 0.0, "theta": 0.0}
+    tail_terms = []
     for leg in parsed:
         if leg["option_type"] == "stock":
             net_premium += leg["quantity"] * spot
             totals["delta"] += leg["quantity"]
+            tail_terms.append(leg["quantity"])
             continue
         greeks = option_greeks(
             spot=spot,
@@ -491,6 +501,15 @@ def analyze_strategy(
             option_type=leg["option_type"],
             dividend_yield=dividend_yield,
         )
+        # Apply the identical expiry tolerance to valuation and the tail.
+        remaining = leg["time_to_expiry"] - horizon
+        leg["remaining"] = (
+            remaining if multi_expiry and remaining > horizon * 1e-9 else 0.0
+        )
+        if leg["option_type"] == "call":
+            tail_terms.append(
+                leg["quantity"] * math.exp(-float(dividend_yield) * leg["remaining"])
+            )
         net_premium += leg["quantity"] * greeks["price"]
         for key in totals:
             totals[key] += leg["quantity"] * greeks[key]
@@ -504,8 +523,8 @@ def analyze_strategy(
             if leg["option_type"] == "stock":
                 payoff += quantity * points
                 continue
-            remaining = leg["time_to_expiry"] - horizon if multi_expiry else 0.0
-            if multi_expiry and remaining > horizon * 1e-9:
+            remaining = leg["remaining"]
+            if remaining:
                 payoff += quantity * _black_scholes_on_grid(
                     points,
                     leg["strike"],
@@ -521,30 +540,41 @@ def analyze_strategy(
                 payoff += quantity * np.maximum(leg["strike"] - points, 0.0)
         return payoff - net_premium
 
-    profit = _profit_at(grid)
+    if not all(math.isfinite(v) for v in (net_premium, *totals.values(), *tail_terms)):
+        raise ValidationError("Strategy quantities produce non-finite values")
+    try:
+        tail_slope = math.fsum(tail_terms)
+    except OverflowError:
+        raise ValidationError("Strategy quantities exceed the finite range") from None
+    # Resolve near-cancellations using the stated decimal sizes. A blanket
+    # tolerance would also erase a small naked leg beside a large hedge.
+    if 0 < abs(tail_slope) <= math.fsum(math.ulp(v) for v in tail_terms):
+        from fractions import Fraction
+
+        tail_slope = float(sum(Fraction(str(v)) for v in tail_terms))
+    with np.errstate(over="ignore", invalid="ignore"):
+        profit = _profit_at(grid)
+    if not np.isfinite(profit).all():
+        raise ValidationError(
+            "Strategy payoff is non-finite over the requested spot range"
+        )
 
     breakevens, plateaus = _find_breakevens(
         grid, profit, refine=_profit_at if multi_expiry else None
     )
     max_profit_i = int(np.argmax(profit))
     max_loss_i = int(np.argmin(profit))
-    # Only the right edge is open: a spot of zero is a floor, not a
-    # horizon, when the default grid is used.
-    open_left = spot_range is not None
-    at_edge = lambda i: i == len(grid) - 1 or (open_left and i == 0)  # noqa: E731
-
     warnings: List[str] = []
-    if at_edge(max_profit_i):
+    if tail_slope != 0.0:
+        side = "profit" if tail_slope > 0 else "loss"
         warnings.append(
-            "Maximum profit sits at the edge of the scanned range, which is "
-            "what an UNBOUNDED payoff looks like from inside a numerical "
-            "scan. Read it as 'unbounded above', not as this number."
+            f"Maximum {side} is unbounded as spot rises. The reported "
+            f"max_{side} is the extreme within the scanned range."
         )
-    if at_edge(max_loss_i):
+    if spot_range is not None and (scan[0] > 0 or any(k > scan[-1] for k in strikes)):
         warnings.append(
-            "Maximum loss sits at the edge of the scanned range -- read it "
-            "as unbounded. A short call or short stock leg has no worst "
-            "case, and the scan cannot find one that does not exist."
+            "The custom range omits zero or one or more strikes. Extrema "
+            "and breakevens cover only the scanned range."
         )
     if not breakevens:
         warnings.append(
@@ -573,7 +603,9 @@ def analyze_strategy(
             "spot. Between now and expiry the position is worth neither."
         )
 
-    scan_positions = np.searchsorted(grid, scan[::20])
+    # Keep all short custom grids and both endpoints of every sampled grid.
+    shown = np.linspace(0, scan.size - 1, min(41, scan.size), dtype=int)
+    scan_positions = np.searchsorted(grid, scan[shown])
     return {
         "n_legs": len(parsed),
         "net_premium": float(net_premium),
@@ -583,10 +615,10 @@ def analyze_strategy(
         "breakevens": [float(b) for b in breakevens],
         "max_profit": float(profit[max_profit_i]),
         "max_profit_at_spot": float(grid[max_profit_i]),
-        "max_profit_unbounded": bool(at_edge(max_profit_i)),
+        "max_profit_unbounded": tail_slope > 0.0,
         "max_loss": float(profit[max_loss_i]),
         "max_loss_at_spot": float(grid[max_loss_i]),
-        "max_loss_unbounded": bool(at_edge(max_loss_i)),
+        "max_loss_unbounded": tail_slope < 0.0,
         "greeks": {k: float(v) for k, v in totals.items()},
         "payoff_curve": [
             {"spot": float(grid[i]), "profit": float(profit[i])} for i in scan_positions
@@ -672,12 +704,17 @@ def _find_breakevens(
                 plateaus.append((float(grid[i]), float(grid[end])))
             i = end + 1
             continue
-        if a * b < 0:
+        if (a < 0 < b) or (b < 0 < a):
             if refine is None:
-                out.append(float(grid[i] - a * (grid[i + 1] - grid[i]) / (b - a)))
+                scale = max(abs(a), abs(b))
+                fraction = (a / scale) / ((a / scale) - (b / scale))
+                out.append(float(grid[i] + fraction * (grid[i + 1] - grid[i])))
             else:
                 out.append(_bisect_root(refine, float(grid[i]), float(grid[i + 1]), a))
         i += 1
+    # A zero plateau ending at the last point was already counted above.
+    if n >= 2 and profit[-1] == 0.0 and profit[-2] != 0.0:
+        out.append(float(grid[-1]))
     return out, plateaus
 
 

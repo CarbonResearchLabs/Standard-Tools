@@ -29,6 +29,9 @@ set(SQT_SOURCES
     src/regimes.cpp
     src/reality_check.cpp
     src/price_factors.cpp
+    src/equity_liquidity.cpp
+    src/option_surface.cpp
+    bindings/option_surface_bindings.cpp
     src/build_info.cpp
     bindings/bindings.cpp
 )

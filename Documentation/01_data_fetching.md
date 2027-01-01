@@ -922,6 +922,13 @@ may start with a digit or carry one — `6EZ5`, `6BH26` and the other CME
 currency roots, `M2KZ5` — which the contract grammar used to refuse while
 `6E.c.0` resolved.
 
+**One OHLCV series represents one instrument.** Parent symbols such as
+`ES.FUT` and `AAPL.OPT` can match many contracts. Preflight can describe
+the request, but `get_ohlcv` rejects it before a cache lookup or vendor
+request. Supply a dated contract, an explicit continuous future or an
+individual option symbol. For a cross-section of quotes, use
+[`build_option_chain`](21_derivatives.md#option-chains-and-surfaces).
+
 **A future's daily bar is a CME trade date.** The vendor's `ohlcv-1d` is a
 UTC day, and a Globex session is not: it opens at 17:00 Chicago on the
 evening before its date and closes by 16:00. So a week came back as six

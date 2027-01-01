@@ -2,6 +2,7 @@ import logging
 
 import pandas as pd
 
+from standard_quant_tools._liquidity import amihud_impact
 from standard_quant_tools.analysis.microstructure_estimators import (
     corwin_schultz_pairs,
     require_tradeable_bars,
@@ -33,9 +34,7 @@ def amihud_illiquidity(
     silently dominate the rolling mean.
     """
     _check_window(window)
-    safe_volume = dollar_volume.where(dollar_volume > 0.0)
-    ratio = (returns.abs() / safe_volume) * 1e6
-    return ratio.rolling(window).mean()
+    return amihud_impact(returns, dollar_volume).rolling(window).mean()
 
 
 @validate_series()

@@ -490,10 +490,15 @@ class DayStat(ExplainsNulls):
 
 class EventCar(ExplainsNulls):
     model_config = ConfigDict(extra="forbid")
+    null_reasons = {"beta": "only the market model estimates a benchmark beta"}
 
     ticker: str
     date: str
+    day0: Optional[str] = Field(
+        None, description="First session on or after the supplied event date."
+    )
     car: Stat = None
+    beta: Stat = Field(None, description="Market beta fitted in the estimation window.")
 
 
 class SkippedEvent(BaseModel):

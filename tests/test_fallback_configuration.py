@@ -49,6 +49,7 @@ NATIVE_AWARE_MODULES = (
     "backtest.portfolio_engine",
     "backtest.strategies",
     "equity.composite",
+    "equity.liquidity",
     "equity.normalize",
     "equity.price_factors",
     "indicators.momentum",

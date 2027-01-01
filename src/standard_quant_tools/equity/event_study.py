@@ -4,7 +4,9 @@ event, their average by event day, cumulative abnormal returns, and the
 tests that say whether the average is distinguishable from zero.
 
 EVENT TIME. Day 0 is the first trading day of the returns panel on or after
-the event's date, so an announcement on a Saturday is day 0 on Monday. The
+the event's date, so an announcement on a Saturday is day 0 on Monday.
+The dates are local calendar labels. Map timed announcements to their
+intended sessions before calling this daily study. The
 estimation window `(e0, e1)` and the event window `(w0, w1)` are trading-day
 offsets from day 0, both ends inclusive, and the estimation window must end
 before the event window starts -- an estimation window that overlaps the
@@ -112,6 +114,27 @@ def _t(values: np.ndarray) -> Optional[float]:
     return float(np.mean(values)) / (sd / math.sqrt(n))
 
 
+def _event_day(ticker: str, date: Any) -> pd.Timestamp:
+    """Read a local date label without shifting it across a UTC boundary."""
+    try:
+        when = pd.Timestamp(date)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValidationError(
+            f"Invalid event date {date!r} for {ticker!r}. Pass YYYY-MM-DD."
+        ) from exc
+    if pd.isna(when) or isinstance(date, (int, float, np.number)):
+        raise ValidationError(
+            f"Invalid event date {date!r} for {ticker!r}. Pass YYYY-MM-DD."
+        )
+    local = when.tz_localize(None)
+    if local != local.normalize():
+        raise ValidationError(
+            f"Event date {date!r} for {ticker!r} includes a time. Choose the "
+            "appropriate trading session for the announcement and pass YYYY-MM-DD."
+        )
+    return local
+
+
 def event_study(
     returns: pd.DataFrame,
     events: Sequence[Tuple[str, str]],
@@ -120,6 +143,8 @@ def event_study(
     estimation_window: Tuple[int, int] = (-250, -30),
     event_window: Tuple[int, int] = (-5, 5),
     min_estimation: int = 100,
+    *,
+    include_paths: bool = False,
 ) -> Dict[str, Any]:
     """
     Abnormal returns around `events` ((ticker, date) pairs) in a wide
@@ -132,7 +157,8 @@ def event_study(
     ([{ticker, date, day0, car, beta}], beta the
     market model's estimate, None for the other models), `model`, `benchmark` and `warnings`. A
     statistic that needs two or more events, or dispersion, is None
-    without them.
+    without them. Set include_paths to retain individual daily abnormal
+    returns for studies of several subwindows of the same event.
     """
     frame = _check_panel(returns, "returns")
     if model not in _MODELS:
@@ -190,7 +216,15 @@ def event_study(
             "for a market the events cannot move."
         )
 
-    index = frame.index
+    # Use the same local calendar as the published returns. A UTC conversion
+    # can put a session in the preceding day, and a timestamp at the close
+    # still labels that day's return.
+    index = frame.index.tz_localize(None).normalize()
+    if index.has_duplicates:
+        raise ValidationError(
+            "event_study requires one daily return per date. Aggregate intraday "
+            "returns to trading sessions before choosing event windows."
+        )
     n_days = len(index)
     L = w1 - w0 + 1
     days = list(range(w0, w1 + 1))
@@ -206,12 +240,7 @@ def event_study(
             raise ValidationError(
                 f"events contains {raw!r}, which is not a (ticker, date) pair."
             ) from exc
-        try:
-            when = pd.Timestamp(date)
-        except (TypeError, ValueError) as exc:
-            raise ValidationError(
-                f"events contains ({ticker!r}, {date!r}), whose date is not a date."
-            ) from exc
+        when = _event_day(ticker, date)
         record = {"ticker": str(ticker), "date": str(when.date())}
 
         def skip(reason: str) -> None:
@@ -319,6 +348,7 @@ def event_study(
                 "day0": u["day0"],
                 "car": u["car"],
                 "beta": u["beta"],
+                **({"abnormal_returns": u["ar"].tolist()} if include_paths else {}),
             }
             for u in used
         ],

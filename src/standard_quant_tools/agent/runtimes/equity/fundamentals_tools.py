@@ -572,7 +572,8 @@ TOOL_DEFS = [
         "get_corporate_actions",
         "Dividends and stock splits of one company over a window, from the "
         "data provider. Each dividend is a per-share amount on its ex-date "
-        "and each split a ratio of new shares per old.",
+        "and each split a ratio of new shares per old. Yahoo dividends already "
+        "reflect later splits and can differ from cash per share at the time.",
         CorporateActionsInput,
     ),
     (

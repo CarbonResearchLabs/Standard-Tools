@@ -111,16 +111,17 @@ class OptionStrategyResult(_Result):
         description="Where the P&L changes sign. A stretch of exactly zero "
         "P&L is one breakeven, at its start, not one per scanned point.",
     )
-    max_profit: Stat = None
+    max_profit: Stat = Field(None, description="Highest P&L within the scanned range.")
     max_profit_at_spot: Stat = None
-    max_profit_unbounded: bool = False
-    max_loss: Stat = None
+    max_profit_unbounded: bool = Field(
+        False, description="True if P&L grows without bound as spot rises."
+    )
+    max_loss: Stat = Field(
+        None, description="Lowest signed P&L within the scanned range."
+    )
     max_loss_at_spot: Stat = None
     max_loss_unbounded: bool = Field(
-        False,
-        description="True when the extreme sits at the edge of the scanned "
-        "range, which is what an unbounded payoff looks like from inside a "
-        "numerical scan. Read the number as unbounded, not as itself.",
+        False, description="True if P&L falls without bound as spot rises."
     )
     greeks: StrategyGreeks = Field(default_factory=StrategyGreeks)
     payoff_curve: List[PayoffPoint] = Field(default_factory=list)

@@ -109,6 +109,30 @@ KINDS: Dict[str, Dict[str, str]] = {
         "storage": "frame",
         "description": "Wide frame of per-asset returns, indexed by date.",
     },
+    "equity_liquidity": {
+        "storage": "frame",
+        "description": (
+            "Daily equity availability, trailing volume and trading costs by "
+            "entity. Join numeric fields to a dataset with join_point_in_time "
+            "using market_refs. Closing observations become usable the next day."
+        ),
+    },
+    "option_chain": {
+        "storage": "frame",
+        "description": (
+            "One underlying at a decision time, one row per option contract. "
+            "Includes bid, mid and ask volatility, Greeks and quote diagnostics. "
+            "Pass this as chain_ref to analyze_option_surface."
+        ),
+    },
+    "option_surface": {
+        "storage": "frame",
+        "description": (
+            "Constant maturity implied volatility, skew and curvature, one "
+            "row per underlying and snapshot. Pass one or more references "
+            "to join_point_in_time as market_refs."
+        ),
+    },
     "tick_tape": {
         "storage": "frame",
         "description": (

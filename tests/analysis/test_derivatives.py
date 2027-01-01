@@ -242,6 +242,94 @@ class TestStrategy:
         assert result["greeks"]["gamma"] < 0
         assert result["greeks"]["delta"] < 1.0
 
+    @pytest.mark.parametrize(
+        "size", [float("nan"), float("inf"), -float("inf"), None, "x", 1e308]
+    )
+    def test_invalid_sizes_are_refused(self, size):
+        with pytest.raises(ValidationError, match="quantit"):
+            analyze_strategy([self._leg("put", 100, size)], spot=100.0)
+
+    @pytest.mark.parametrize(
+        "spots",
+        [
+            [-1, 1, 2],
+            [1, 1, 2],
+            [0, 100, float("nan")],
+            [1, 100, float("inf")],
+            [1, "bad", 100],
+            [[1], [2], [3]],
+            "123",
+        ],
+    )
+    def test_reject_invalid_custom_scan(self, spots):
+        with pytest.raises(ValidationError, match="spot_range"):
+            analyze_strategy([self._leg("put", 100, 1)], spot=100, spot_range=spots)
+
+    @pytest.mark.parametrize(
+        "kind,quantity,up,down",
+        [
+            ("put", 1, False, False),
+            ("put", -1, False, False),
+            ("call", 1, True, False),
+            ("call", -1, False, True),
+            ("stock", 1, True, False),
+            ("stock", -1, False, True),
+        ],
+    )
+    def test_bounds_do_not_depend_on_the_scan(self, kind, quantity, up, down):
+        leg = self._leg(kind, 100, quantity)
+        for scan in (None, [0, 100, 200], [5, 10, 15], [100, 105, 110]):
+            result = analyze_strategy([leg], spot=100, spot_range=scan)
+            assert result["max_profit_unbounded"] is up
+            assert result["max_loss_unbounded"] is down
+
+    def test_offsetting_calls_can_be_bounded_even_on_a_truncated_grid(self):
+        stock = {"option_type": "stock", "quantity": 1}
+        put = self._leg("put", 90, 1)
+        short = self._leg("call", 110, -1)
+        for legs in (
+            [stock, short],
+            [stock, short, put],
+            [self._leg("call", 90, 1), short],
+        ):
+            result = analyze_strategy(legs, spot=100, spot_range=[95, 100, 105])
+            assert not result["max_profit_unbounded"]
+            assert not result["max_loss_unbounded"]
+            assert any("omits" in w for w in result["warnings"])
+
+    def test_fractional_hedge_does_not_mask_a_real_remaining_leg(self):
+        def book(sizes):
+            legs = [self._leg("call", 100, n) for n in sizes]
+            return analyze_strategy(legs, spot=100)
+
+        flat = book([0.1, 0.2, -0.3])
+        assert not flat["max_profit_unbounded"] and not flat["max_loss_unbounded"]
+        assert book([1e10, -1e10, 1e-8])["max_profit_unbounded"]
+
+    def test_first_expiry_uses_the_discounted_slope_of_a_later_call(self):
+        legs = [self._leg("call", 100, -1, t=0.25), self._leg("call", 100, 1, t=0.75)]
+        for q in [-0.04, 0, 0.04]:
+            result = analyze_strategy(legs, spot=100, dividend_yield=q)
+            assert result["max_profit_unbounded"] is (q < 0)
+            assert result["max_loss_unbounded"] is (q > 0)
+
+    def test_a_root_at_the_last_grid_point_is_included_once(self):
+        result = analyze_strategy(
+            [{"option_type": "stock", "quantity": 1}],
+            spot=100,
+            spot_range=[100, 25, 75, 75],
+        )
+        assert result["breakevens"] == [100.0]
+        assert [p["spot"] for p in result["payoff_curve"]] == [25, 75, 100]
+
+    def test_larger_custom_curves_include_both_edges(self):
+        result = analyze_strategy(
+            [self._leg("call", 90, -1)], spot=100, spot_range=range(150)
+        )
+        points = result["payoff_curve"]
+        assert len(points) == 41
+        assert points[0]["spot"] == 0 and points[-1]["spot"] == 149
+
     def test_a_zero_quantity_leg_is_refused_rather_than_ignored(self):
         with pytest.raises(ValidationError, match="not a position"):
             analyze_strategy([self._leg("call", 100, 0)], spot=100.0)

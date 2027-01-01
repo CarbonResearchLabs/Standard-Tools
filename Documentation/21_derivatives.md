@@ -7,7 +7,7 @@
 
 # <img src="assets/chip-21.svg" height="28" alt=""> Derivatives
 
-Thirteen tools for what an option is worth and what holding it does to you.
+Twenty-one tools for what an option is worth and what holding it does to you.
 Pricing under four models, the second-order greeks that explain why a
 delta-hedged book still loses money, the internal consistency of a quoted
 surface, and what a hedge actually costs to run.
@@ -19,21 +19,82 @@ models `get_option_pricing` offers — Black-76, Bachelier, the binomial lattice
 — live in `analysis/pricing.py` and are described here. This document is about
 everything that happens after a price exists.
 
-## Nothing here fetches a chain, and that is deliberate
+## Option chains and surfaces
 
-Every tool takes quotes as arguments: a smile arrives as parallel lists of
-strikes and implied vols, a term structure as a mapping of expiry to
-volatility, an execution as a list of fills.
+Start with a local CSV or Parquet file under `SQT_RUNS_DIR` or a configured
+`SQT_EXTERNAL_DIRS` directory. Use string `contract_id` values. Each quote
+needs `quote_time`, `available_time`, `bid` and `ask`. Prices are per unit.
+Supply `underlying`, `expiry_time`, `strike`, `option_type`, `exercise_style`
+and `multiplier` on each row or in `definitions_path` keyed by contract
+and availability time. Every timestamp needs a timezone.
 
-One option is fetchable — `fetch_ohlcv` with an OSI symbol
-(`AAPL  240119C00190000`) routes to Databento's OPRA feed. A *chain* is not:
-nothing turns an underlying and an expiry into the strikes that exist, so a
-tool that promised one would have to enumerate what no shipped provider
-serves. Passing the quotes in has a second benefit that turns out to matter
-more: the same tools work on a hypothetical surface, which is most of what
-they are used for. Asking "what would this structure be worth if the skew
-steepened" is a more common question than "what is it worth right now", and
-it is one a chain-fetching tool could not answer at all.
+`build_option_chain` takes a single underlying and an explicit decision
+time. Supply spot and continuously compounded annual rates known at that
+instant. The snapshot respects publication times as well as quote times.
+A change in contract terms requires a fresh quote. Review the status
+counts for crossed, stale and unsupported rows before using the results.
+The chain carries bid, midpoint and ask IV, midpoint Greeks, forward and
+log-moneyness. Expiries use ACT/365F.
+
+The batch valuation uses European exercise. For example, [standard US
+equity options](https://www.theocc.com/clearance-and-settlement/clearing/equity-options-product-specifications)
+allow early exercise. American contracts require `approximate_american=True`
+and the resulting IV and Greeks omit that right. Use the actual multiplier
+for each position and check adjusted deliverables separately.
+
+The following function takes a path to prepared European quotes and a
+fresh run ID. The numbers illustrate the input units.
+
+```python
+from standard_quant_tools.agent.runtimes import resolve
+
+
+def inspect_chain(path, run_id):
+    call = resolve("derivatives").dispatch
+    chain = call("build_option_chain", {
+        "quotes_path": str(path), "underlying": "XYZ",
+        "as_of": "2025-06-02T14:30:00Z", "max_quote_age": "30s",
+        "spot": 100.0, "risk_free_rate": 0.04, "dividend_yield": 0.01,
+        "run_id": run_id, "name": "quotes",
+    })
+    ref = chain["ref"]
+    candidates = call("screen_option_contracts", {
+        "chain_ref": ref, "option_type": "put", "target_abs_delta": 0.25,
+        "min_days": 20.0, "max_days": 60.0, "max_relative_spread": 0.10,
+    })
+    surface = call("analyze_option_surface", {
+        "chain_ref": ref, "tenors_days": [30, 60, 90],
+        "run_id": run_id, "name": "surface",
+    })
+    return candidates, surface
+```
+
+The screen ranks the contracts that meet the constraints. Its display
+limit leaves the full chain intact. The surface uses the full chain,
+preferring out-of-the-money quotes. It interpolates total variance at
+fixed log strike over forward and then across adjacent expiries. It
+leaves unsupported values missing. With wing distance `h`, skew is
+`(right_iv - left_iv) / (2h)` and curvature is
+`(right_iv + left_iv - 2 × atm_iv) / h²`. Check calendar, vertical
+spread and butterfly diagnostics before using a row. Pass `surface_ref`
+to [point-in-time modeling](15_modeling.md#using-market-measurements).
+
+Two additional studies use the observed strike grid directly.
+
+- `analyze_implied_distribution` estimates risk-neutral tail probability
+  bounds from adjacent call spreads. It uses the earliest expiry by
+  default. Check the unresolved left and right tails before interpreting
+  interior mass. The bounds describe model prices, not historical odds.
+- `estimate_implied_variance` integrates out-of-the-money premiums over
+  common strike-to-forward coverage. It interpolates total variance to
+  the requested maturity and reports each slice and its weight.
+  Unquoted tails contribute nothing. Short strike ranges can materially
+  understate full-strip variance.
+
+`fetch_ohlcv` can retrieve one option contract by symbol. A parent
+identifies multiple contracts, so the OHLCV route refuses to merge
+them into one price history. The local chain workflow requires quotes
+and terms supplied by the caller.
 
 ## The three misreadings these tools exist to prevent
 
@@ -301,7 +362,7 @@ by 8 when the shock halves.
 
 ## Chains, grids and the gamma flip
 
-Everything above prices one contract per call. A chain is hundreds of
+A chain may contain hundreds of
 contracts and a gamma profile is a chain on a grid of spots, so
 `analysis.options_batch` prices them in one call —
 `implied_volatility_batch`, `black_scholes_greeks_batch` (per contract, or
@@ -335,10 +396,40 @@ seed reproduces the P&L it always did. `analyze_option_strategy` keeps one
 call per leg: a structure has too few legs for a batch to pay. Numbers:
 [16_performance.md](16_performance.md#option-chains).
 
+### Stress, attribution and gamma
+
+All three tools use signed option quantities and a positive multiplier
+per contract. Supply one spot per underlying. Use decimal volatility
+and annual rates, and give each leg a time to expiry in years or an
+expiry date with a common valuation date.
+
+- `stress_option_book` fully reprices each combination of proportional
+  spot shock, additive volatility shift and elapsed days. A shift of
+  `0.05` adds five volatility points. Separate rows report stock P&L,
+  option P&L, exit costs and net P&L. The horizon stops at the first
+  expiry, where expiring options cash-settle at intrinsic value.
+- `attribute_option_pnl` takes end spots and one end volatility per
+  option in input order. Opening delta, gamma, vega and theta plus the
+  residual reconcile to model P&L. Supplying both opening and closing
+  marks adds the change in mark versus model. Transaction costs come
+  off the total once. Positions are held fixed between observations.
+- `find_gamma_crossings` takes one underlying. It returns the same
+  signed gamma profile used to bracket roots, including the reason when
+  the scan finds none. Finer grids help distinguish nearby crossings.
+  The bracket and resolution limit what the scan can detect.
+
 ## The tools
 
 | Tool | Answers |
 |---|---|
+| `build_option_chain` | Which contracts and quotes were usable at the cutoff |
+| `screen_option_contracts` | Which contracts meet the delta, expiry, price, spread and age criteria |
+| `analyze_option_surface` | Which constant maturities have supported ATM, skew and curvature observations |
+| `analyze_implied_distribution` | How tightly the quoted strikes bound the risk-neutral probability above a threshold |
+| `estimate_implied_variance` | How much variance the observed option strip supports |
+| `stress_option_book` | Which joint shock costs the most after liquidation |
+| `attribute_option_pnl` | How much of the move came from Greeks, residual repricing and changes in mark basis |
+| `find_gamma_crossings` | Where net signed gamma changes sign inside a bracket |
 | `get_option_pricing` | What is this option worth, under four models — and only the binomial lattice takes `american=true`. A dividend yield or borrow rate may be negative within plus or minus ten, on every tool here, because a foreign rate or a convenience yield is one |
 | `get_implied_volatility` | What volatility reproduces this price. A price at the no-arbitrage bound has no identifiable volatility: every value at or below the true one reproduces it, so the result carries `at_bound`, `price_error` and a warning that the number is a ceiling |
 | `get_option_greeks` | How does the risk change — vanna, volga, charm, speed |
@@ -355,33 +446,30 @@ call per leg: a structure has too few legs for a batch to pay. Numbers:
 
 Full argument lists: [20_tool_index.md](20_tool_index.md#derivatives--derivatives).
 
-## Unbounded losses are reported as unbounded
+## Reading payoff bounds
 
-`analyze_option_strategy` finds breakevens numerically, by scanning the
-payoff for sign changes. A short call has no worst case, and a numerical
-scan cannot find one that does not exist — so when the extreme sits at the
-open edge of the scanned range the result says `max_loss_unbounded: true`
-rather than returning the edge as though it were a bound.
+`analyze_option_strategy` reports the highest and lowest signed P&L
+observed on the scan. The two unbounded flags use the slope as the spot
+price tends to infinity. Add the signed stock and expiring call sizes.
+For later calls, multiply each signed size by `exp(-dividend_yield * remaining_years)`
+before adding it. Puts contribute zero to this slope.
 
-A finite number standing in for an infinite risk is the single most
-dangerous thing a payoff calculator can return, and it is what returning
-`profit[0]` without the flag would do.
+A positive slope means unbounded profit. A negative slope means unbounded
+loss. A short call therefore has unbounded loss even when the custom scan
+stays below its strike. A long put has bounded profit even if it reaches
+its maximum at the first point of the grid.
 
-**The scan runs from a spot of zero to twice the highest strike** (801
-points, plus every strike inside the range). It used to start at half the
-lowest strike, which put a put's worst case outside it: `max_loss` came back
-at half the true figure and, because the extreme sat at the scan's edge, a
-bounded loss was labelled unbounded. Zero is a floor for a price rather than
-a horizon, so with the default grid only the *right* edge can be open; a
-caller-supplied `spot_range` is scanned as given, with both edges open.
+The default scan covers zero through twice the larger of spot and the
+highest strike, using 801 points. A custom `spot_range` requires at least
+three distinct finite, nonnegative prices. The returned curve includes up
+to 41 evenly spaced grid indices and always includes both endpoints.
 
 **The strikes are scan points.** An expiry payoff is piecewise linear with
 its kinks at the strikes, so its extrema sit at a strike or an edge, and a
 grid that stepped over a strike missed the kink: a 99/100.1/101.2 butterfly
 reported its peak 8.6% low, at the wrong spot. With the strikes added, max
 profit and max loss are exact and a breakeven interpolated between two scan
-points is exact too, since no segment straddles a kink. `payoff_curve` is
-still every 20th of the 801 scan points. **A stretch of exactly zero P&L is
+points is exact too, since no segment straddles a kink. **A stretch of exactly zero P&L is
 one breakeven**, at its start, with a warning naming the stretch: a deep
 out-of-the-money put whose premium underflowed to 0.0 used to report 760.
 
