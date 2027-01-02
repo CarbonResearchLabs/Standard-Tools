@@ -23,11 +23,16 @@ env:
   SQT_EXPECT_NATIVE: "1"
   SQT_CI_NATIVE_LOCATION: source
   SQT_CI_BUILD_TYPE: Debug
+  # Archer annotates OpenMP barriers and reductions for TSan. The system
+  # libgomp lacks these annotations and reports races in generated code.
+  CXX: clang++-18
+  TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1:ignore_noninstrumented_modules=1"
+  OMP_TOOL_LIBRARIES: /usr/lib/llvm-18/lib/libarcher.so
 
 jobs:
   tsan:
     name: C++ extension (ThreadSanitizer, ubuntu)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
 
@@ -38,7 +43,14 @@ jobs:
           cache: pip
 
       - name: Install system dependencies
-        run: sudo apt-get install -y cmake build-essential
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y cmake clang-18 libclang-rt-18-dev libomp-18-dev
+          test -f "$OMP_TOOL_LIBRARIES"
+          runtime=$("$CXX" -print-file-name=libclang_rt.tsan-x86_64.so)
+          test -f "$runtime"
+          echo "TSAN_RUNTIME=$runtime" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$(dirname "$runtime"):${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Install Python dependencies
         run: |
@@ -48,7 +60,7 @@ jobs:
       - name: Build C++ extension with ThreadSanitizer
         env:
           CXXFLAGS: "-fsanitize=thread -fno-omit-frame-pointer -g -O1"
-          LDFLAGS: "-fsanitize=thread"
+          LDFLAGS: "-fsanitize=thread -shared-libsan"
         run: |
           python_exe=$(python -c 'import sys; from pathlib import Path; sys.stdout.write(Path(sys.executable).as_posix())')
           cmake -S . -B build -DPython3_EXECUTABLE="$python_exe" -DCMAKE_BUILD_TYPE=Debug -DSQT_BUILD_TESTS=ON -DSQT_REQUIRE_NATIVE=ON
@@ -58,12 +70,10 @@ jobs:
         # halt_on_error=1: fail the step (not just log) on the first race
         # detected. second_deadlock_stack=1: more actionable output if a
         # deadlock is ever found, at negligible extra cost.
-        env:
-          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
         run: ctest --test-dir build --no-tests=error --output-on-failure -C Debug
 
       - name: Verify extension loaded
-        # libtsan MUST be preloaded, exactly as the ASan job preloads libasan.
+        # The TSan runtime MUST be preloaded, exactly as the ASan job preloads libasan.
         #
         # The previous comment here asserted the opposite -- that TSan, unlike
         # ASan, can be loaded as an ordinary dependency of the sanitized .so
@@ -80,16 +90,14 @@ jobs:
         # same reason; that job's comment records it was silently failing the
         # whole time it was missing the preload.
         run: |
-          export LD_PRELOAD=$(gcc -print-file-name=libtsan.so)
+          export LD_PRELOAD="$TSAN_RUNTIME"
           python tests/check_native_artifact.py source Debug --sanitizers tsan
 
       - name: Run tests under ThreadSanitizer
         # Exercise the entire correctness suite. Parallel panel, signal,
         # portfolio and simulation callers share the process-wide thread
         # policy and CPU dispatch state.
-        env:
-          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
         run: |
-          export LD_PRELOAD=$(gcc -print-file-name=libtsan.so)
+          export LD_PRELOAD="$TSAN_RUNTIME"
           # Instrumentation changes timing ratios. Keep correctness tests.
           python -m pytest -m "not integration and not slow and not benchmark" --tb=short -q -s

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 — 2027-01-02
+
+- Added a portable Python wheel and optimized binary distributions for
+  selected CPython, operating system and architecture combinations. Pip
+  selects the compatible wheel. The source distribution includes the
+  Python package, native sources, build inputs and license notices.
+- Added a Databento installation extra, an offline installation check
+  and a release workflow that verifies the contents of each archive
+  before publishing through PyPI Trusted Publishing.
+
 ## 2027-01-01 — Individual benchmarks and portfolio sizing
 
 - Published [per-tool, native, JIT and function measurements](Documentation/benchmarks/README.md).

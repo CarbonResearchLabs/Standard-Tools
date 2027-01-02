@@ -19,7 +19,7 @@ import pandas as pd
 import pytest
 
 import standard_quant_tools.data._cache as cache_module
-from standard_quant_tools import audit
+from standard_quant_tools import __version__, audit
 from standard_quant_tools.agent import dispatch
 from standard_quant_tools.data._cache import _parquet_path
 from standard_quant_tools.error import DataNotFoundError
@@ -141,7 +141,7 @@ class TestDispatchAudit:
         assert records[0]["git_commit_sha"] is None or isinstance(
             records[0]["git_commit_sha"], str
         )
-        assert records[0]["package_version"] == "0.1.0"
+        assert records[0]["package_version"] == __version__
 
     def test_record_includes_strategy_source_hash_when_applicable(
         self, patched_factory, audit_dir: Path

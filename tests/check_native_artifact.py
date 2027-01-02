@@ -46,8 +46,11 @@ def check_sanitizers(binary, required):
         env=env,
     )
     for library in required:
+        candidates = (f"[lib{library}.so",)
+        if library == "tsan":
+            candidates += ("[libclang_rt.tsan-x86_64.so]",)
         if not any(
-            "NEEDED" in row and f"[lib{library}.so" in row
+            "NEEDED" in row and any(name in row for name in candidates)
             for row in linked.splitlines()
         ):
             raise RuntimeError(f"{binary} does not link lib{library}")

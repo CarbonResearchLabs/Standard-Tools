@@ -1,0 +1,154 @@
+name: Publish to PyPI
+run-name: PyPI ${{ inputs.version }} (upload ${{ inputs.publish }})
+
+# Only a deliberate dispatch against main can request a public upload.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact version in pyproject.toml
+        required: true
+        type: string
+      publish:
+        description: Upload the validated distributions to production PyPI
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pypi-release
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.repository == 'CarbonResearchLabs/Standard-Tools' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build an isolated source archive and universal fallback
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          python -m pip install build twine
+          python -m build --sdist
+          python scripts/check_release.py "$REQUESTED_VERSION" dist
+          python -m build --wheel -Cwheel.cmake=false -Cwheel.platlib=false -o dist dist/*.tar.gz
+          python scripts/check_release.py "$REQUESTED_VERSION" dist
+          python -m twine check --strict dist/*
+          python -m venv "$RUNNER_TEMP/clean"
+          source "$RUNNER_TEMP/clean/bin/activate"
+          python -m pip install --only-binary=:all: dist/*.whl
+          python -m pip check
+          python -I tests/check_release_install.py portable
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-source
+          path: dist/*
+          if-no-files-found: error
+
+  wheels:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Select a single interpreter ABI
+        shell: bash
+        run: |
+          python -c 'import sys; print("CIBW_BUILD=cp%d%d-*" % sys.version_info[:2])' >> "$GITHUB_ENV"
+      - name: Build and repair Linux and macOS wheels
+        if: runner.os != 'Windows'
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
+        env:
+          CIBW_SKIP: "*-musllinux*"
+          CIBW_ARCHS: auto64
+          CIBW_CONFIG_SETTINGS: cmake.define.SQT_REQUIRE_NATIVE=ON cmake.define.SQT_NATIVE_ARCH=OFF
+          CIBW_ENVIRONMENT: CMAKE_BUILD_PARALLEL_LEVEL=3
+        with:
+          output-dir: dist
+      - name: Build Windows wheels with LLVM OpenMP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $python = (Get-Command python.exe).Source
+          & $python -m pip install build ninja
+          . ./scripts/enable_windows_llvm.ps1
+          $env:CXX = $driver.FullName
+          $env:CMAKE_GENERATOR = 'Ninja'
+          $env:CMAKE_BUILD_PARALLEL_LEVEL = '3'
+          & $python -m build --wheel '-Ccmake.define.SQT_REQUIRE_OPENMP_51=ON' '-Ccmake.define.SQT_NATIVE_ARCH=OFF'
+      - name: Verify the installed native distribution
+        shell: bash
+        run: |
+          python -m pip install --only-binary=:all: dist/*.whl
+          python -m pip check
+          python -I tests/check_release_install.py native
+          python -I tests/check_native_artifact.py wheel Release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.os }}-${{ matrix.python }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  verify:
+    needs: wheels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Check every archive against the source revision
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          test "$(find dist -name '*.whl' | wc -l)" -eq 16
+          test "$(find dist -name '*.tar.gz' | wc -l)" -eq 1
+          python scripts/check_release.py "$REQUESTED_VERSION" dist
+          python -m pip install twine
+          python -m twine check --strict dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checked-distributions
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/standard-quant-tools/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checked-distributions
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

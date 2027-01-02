@@ -8,16 +8,17 @@
 # toolchain is present, and skipped gracefully when it is not (see
 # CMakeLists.txt); pass -C cmake.define.SQT_REQUIRE_NATIVE=ON to make a
 # missing toolchain a hard error instead.
-requires = ["scikit-build-core>=0.10", "pybind11>=2.12"]
+requires = ["scikit-build-core>=1.0,<2", "pybind11>=2.12"]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "standard_quant_tools"
 authors = [{name = "Karan Vora", email = "kv2154@nyu.edu"}]
 maintainers = [{name = "Karan Vora", email = "kv2154@nyu.edu"}]
-license = {file = "LICENSE"}
+readme = "PYPI.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 classifiers = [
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -27,7 +28,7 @@ classifiers = [
     "Topic :: Office/Business :: Financial :: Investment",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-version = "0.1.0"
+version = "0.2.0"
 description = "Standard quantitative finance tools for backtesting, analysis, and agent-based trading."
 dependencies = [
     "pandas>=2.0.0",
@@ -63,6 +64,7 @@ dependencies = [
 requires-python = ">=3.10"
 
 [project.urls]
+Documentation = "https://github.com/CarbonResearchLabs/Standard-Tools/tree/main/Documentation"
 Homepage = "https://github.com/CarbonResearchLabs/Standard-Tools"
 Repository = "https://github.com/CarbonResearchLabs/Standard-Tools"
 Issues = "https://github.com/CarbonResearchLabs/Standard-Tools/issues"
@@ -103,6 +105,7 @@ dev = [
     "isort>=5.0.0",
     "mypy>=1.0.0"
 ]
+databento = ["databento>=0.50"]
 bloomberg = [
     "blpapi>=3.24.0"
 ]
@@ -158,18 +161,20 @@ cmake.build-type = "Release"
 # The compiled artifact is the only thing CMake needs to contribute to the
 # wheel; everything else is the pure-Python tree copied by wheel.packages.
 build.verbose = false
-# `build*/`, not `build_*/`. The per-ABI trees are named build311, build312,
-# ... and the PGO tree build-pgo -- none with an underscore, so the old
-# pattern matched not one of the directories it was written to exclude.
-#
-# Nothing leaked because of it: scikit-build-core's sdist is git-driven by
-# default (sdist.cmake/"default" processes .gitignore), and `build*/` there
-# already covered them. That is exactly why it went unnoticed. This list is
-# the backstop for when the git path doesn't apply -- an export with no .git,
-# or a checkout whose .gitignore has drifted -- so it should state the rule
-# rather than silently duplicate a typo. Kept deliberately in sync with the
-# `build*/` line in .gitignore.
-sdist.exclude = ["build*/", "*.pyd", "*.so"]
+# Only build inputs belong in a release. This also applies to local wheels
+# built in a checkout containing compiled extensions for multiple ABIs.
+sdist.inclusion-mode = "explicit"
+sdist.include = [
+    "/pyproject.toml", "/PYPI.md", "/LICENSE", "/NOTICE", "/CMakeLists.txt",
+    "/src/standard_quant_tools/**/*.py",
+    "/src/standard_quant_tools/_cpp/CMakeLists.txt",
+    "/src/standard_quant_tools/_cpp/cmake/*.cmake",
+    "/src/standard_quant_tools/_cpp/bindings/*.cpp",
+    "/src/standard_quant_tools/_cpp/bindings/*.hpp",
+    "/src/standard_quant_tools/_cpp/include/**/*.hpp",
+    "/src/standard_quant_tools/_cpp/src/**/*.cpp",
+]
+sdist.exclude = ["build*/", "*.pyd", "*.so", "*.dll", "__pycache__/"]
 
 [tool.black]
 line-length = 88

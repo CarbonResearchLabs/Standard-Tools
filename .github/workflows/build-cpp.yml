@@ -13,6 +13,7 @@ on:
       - "CMakePresets.json"
       - "CMakeLists.txt"
       - ".github/workflows/build-cpp.yml"
+      - "scripts/enable_windows_llvm.ps1"
   pull_request:
     paths:
       - "src/standard_quant_tools/_cpp/**"
@@ -24,6 +25,7 @@ on:
       - "CMakePresets.json"
       - "CMakeLists.txt"
       - ".github/workflows/build-cpp.yml"
+      - "scripts/enable_windows_llvm.ps1"
   # Parity check: a Python-only change (backtest/**, indicators/**,
   # analysis/**, etc.) can silently break the C++/Python parity these two
   # implementations are supposed to maintain without ever touching _cpp/**
@@ -97,27 +99,7 @@ jobs:
         shell: pwsh
         run: |
           $python = (Get-Command python.exe).Source
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vs) { throw 'Visual Studio C++ toolchain unavailable' }
-          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-          # Runner images have paired LLVM 20 with an STL that requires 22.
-          # Extract the verified toolchain into the job's temporary folder.
-          $llvm = Join-Path $env:RUNNER_TEMP 'sqt-llvm'
-          $msi = Join-Path $env:RUNNER_TEMP 'LLVM-23.1.2-win64.msi'
-          $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.2/LLVM-23.1.2-win64.msi'
-          Invoke-WebRequest -Uri $url -OutFile $msi -MaximumRetryCount 3
-          $expected = 'E9D9141524F2C9FE4BF9F37012EFE34F0AA745617BE9E21FFACE9104703C55E5'
-          if ((Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash -ne $expected) {
-            throw 'Unexpected LLVM installer digest'
-          }
-          $arguments = @('/a', ('"{0}"' -f $msi), '/qn', ('TARGETDIR="{0}"' -f $llvm))
-          $install = Start-Process msiexec.exe -WindowStyle Hidden -Wait -PassThru -ArgumentList $arguments
-          if ($install.ExitCode) { throw "LLVM extraction failed ($($install.ExitCode))" }
-          $driver = Get-ChildItem -LiteralPath $llvm -Filter clang-cl.exe -Recurse -File |
-            Where-Object { Test-Path -LiteralPath (Join-Path $_.DirectoryName 'libomp.dll') } |
-            Select-Object -First 1
-          if (-not $driver) { throw 'Clang or LLVM OpenMP runtime missing' }
+          . ./scripts/enable_windows_llvm.ps1
           cmake --preset windows-openmp "-DCMAKE_CXX_COMPILER=$($driver.FullName)" "-DPython3_EXECUTABLE=$python" -DSQT_NATIVE_ARCH=OFF
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build --preset windows-openmp --parallel

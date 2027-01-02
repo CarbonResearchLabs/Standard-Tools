@@ -15,7 +15,7 @@ cmake_minimum_required(VERSION 3.19)
 # opposite of what shipping it in the build was meant to achieve.
 #
 # So: try to build it, and degrade to pure Python when that is not possible.
-project(sqt_core VERSION 0.1.0 LANGUAGES NONE)
+project(sqt_core VERSION 0.2.0 LANGUAGES NONE)
 
 # Developers and CI want the opposite default -- a silent skip there means a
 # green build that quietly tested only the fallback path. SQT_REQUIRE_NATIVE=ON
