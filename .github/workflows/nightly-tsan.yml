@@ -99,5 +99,10 @@ jobs:
         # policy and CPU dispatch state.
         run: |
           export LD_PRELOAD="$TSAN_RUNTIME"
+          # Python's subprocess probes fork a multithreaded interpreter.
+          # Library fork handlers may start threads before exec, which
+          # otherwise makes TSan terminate the child with status 66.
+          # Each exec starts a fresh instrumented interpreter via LD_PRELOAD.
+          export TSAN_OPTIONS="$TSAN_OPTIONS:die_after_fork=0"
           # Instrumentation changes timing ratios. Keep correctness tests.
           python -m pytest -m "not integration and not slow and not benchmark" --tb=short -q -s
